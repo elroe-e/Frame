@@ -50,8 +50,8 @@ class PipelineTest {
     private fun turn(x: Double, y: Double, a: Double) = (a * 2 * PI).let { doubleArrayOf(cos(it) * x - sin(it) * y, sin(it) * x + cos(it) * y) }
 
     private fun reference(g: Grade, code: DoubleArray, ft: Footage = Footage(), px: Double = .5, py: Double = .5): DoubleArray {
-        val p = GradeParams(g, ft); val b = 95 / 1023.0; val w = doubleArrayOf(.2126, .7152, .0722)
-        var c = (p.lin * DoubleArray(3) { ft.log.decode((code[it] * p.codeScale + p.codeAdd).coerceIn(-.1, 1.1)) }).map { SLog3.encode(it) }.toDoubleArray()
+        val p = GradeParams(g); val inp = InputParams(ft); val b = 95 / 1023.0; val w = doubleArrayOf(.2126, .7152, .0722)
+        var c = (p.lin * inp.matrix * DoubleArray(3) { ft.log.decode((code[it] * inp.codeScale + inp.codeAdd).coerceIn(-.1, 1.1)) }).map { SLog3.encode(it) }.toDoubleArray()
         c = DoubleArray(3) {
             var n = (c[it] - b) / (1 - b) * p.gain[it]
             n += p.lift[it] * (1 - n.coerceIn(0.0, 1.0))
@@ -163,6 +163,46 @@ class PipelineTest {
                 val v = o[i * 4 + k].toDouble(); val x = if (g.look == Look.REC709 && abs(q[k].pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q[k] - v); if (x > e) { e = x; where = i } } }
             assertTrue("grade $n off by ${e * 1023} codes, $ft at ${src.slice(where * 4..where * 4 + 2)} $g", e < 1.5 / 1023)
         }
+    }
+
+    /** Pictures drawn by version 0.2's single shader, kept in a file, must come out of the chain of passes the same. */
+    @Test fun matchesVersion02() {
+        val j = org.json.JSONObject(javaClass.getResource("/v0.2-grades.json")!!.readText()); val w = j.getInt("w"); val h = j.getInt("h")
+        val d = Array<java.nio.ByteBuffer>(3) { p -> java.nio.ByteBuffer.allocateDirect(w * h * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).also { b -> val a = j.getJSONArray("yuv").getJSONArray(p); for (i in 0 until w * h) b.putShort(i * 2, a.getInt(i).toShort()) } }
+        r.load(Planes(w, h, 10, 1, 1, d, IntArray(3) { w * 2 }, 0), YuvToCode(true, false, 10, false))
+        val all = j.getJSONArray("grades"); var most = 0.0
+        for (n in 0 until all.length()) { val o = all.getJSONObject(n); val g = Grade.fromJson(o.getJSONObject("grade")); val a = o.getJSONArray("rgb")
+            val x = draw(w, h) { r.grade(g, Footage(Log.valueOf(o.getString("log")), Levels.valueOf(o.getString("levels")), o.getBoolean("videoRange")), null, 0f, toSurface = false) }
+            for (i in 0 until w * h * 3) { val v = x[i / 3 * 4 + i % 3].toDouble(); val q = a.getInt(i) / 65535.0
+                // Next to black the display curve is so steep that only the difference in light means anything.
+                val e = if (g.look == Look.REC709 && abs(q.pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q - v)
+                most = max(most, e); assertTrue("grade $n is ${e * 1023} codes off", e <= 1.0 / 1023) } }
+        println("largest difference from version 0.2: ${"%.2f".format(most * 1023)} codes")
+    }
+
+    @Test fun passesRunOnlyWhenNeeded() {
+        load(); val a = Grade(exposure = .5f); val b = Grade(contrast = 1.2f, layers = listOf(Layer(exposure = 1f)))
+        val t = Target(64, 64, G.GL_RGBA32F); t.bind()
+        fun passes(f: () -> Unit) = r.drawn.let { f(); r.drawn - it }
+        val f = Footage(Log.VLOG)
+        assertEquals("input, two nodes, look", 4, passes { r.grade(listOf(a, b), f, null, 0f, false) })
+        assertEquals("only the look", 1, passes { r.grade(listOf(a, b.copy(look = Look.LOG)), f, null, 0f, false) })
+        assertEquals("second node and look", 2, passes { r.grade(listOf(a, b.copy(contrast = 1.1f)), f, null, 0f, false) })
+        assertEquals("first node onwards", 3, passes { r.grade(listOf(a.copy(tint = .01f), b.copy(contrast = 1.1f)), f, null, 0f, false) })
+        assertEquals("nothing to do but the look", 1, passes { r.grade(Grade(), Footage(), null, 0f, false) })
+        val x = read(64, 64)
+        load(); t.bind(); r.grade(listOf(a, b), f, null, 0f, false); val y = read(64, 64)
+        assertFalse(x.contentEquals(y))
+        // A graded chain equals its nodes run by hand, one after the other.
+        val src = draw(64, 64) { r.copy(false) }; val o = draw(64, 64) { r.grade(listOf(a, b.copy(look = Look.LOG)), Footage(), null, 0f, false) }
+        for (i in 0 until 4096 step 7) { val one = reference(a.copy(look = Look.LOG), DoubleArray(3) { src[i * 4 + it].toDouble() })
+            val two = reference(b.copy(look = Look.LOG), one, Footage(), (i % 64 + .5) / 64, (i / 64 + .5) / 64)
+            for (k in 0..2) if (one[k] < .99) assertEquals(two[k], o[i * 4 + k].toDouble(), 1.0 / 1023) }
+        // Picking a colour sees the picture before the masks, and leaves the shown picture right.
+        t.bind(); r.pick(listOf(b), 0, Footage(), 0); val p = read(64, 64)
+        val q = split(reference(b.copy(layers = emptyList(), look = Look.LOG), DoubleArray(3) { src[2000 * 4 + it].toDouble() }))
+        assertEquals(q[0], p[2000 * 4 + 2].toDouble(), 1e-3); assertEquals(hue(q), p[2000 * 4].toDouble(), 6e-3)
+        t.release()
     }
 
     @Test fun rec709LookIsSensible() {

@@ -23,7 +23,8 @@ vec2 uv() { return (uUv * vec3((gl_FragCoord.xy - uView.xy) * uView.zw, 1.0)).xy
 uniform mat3 uYuv;
 uniform vec3 uYuvOffset;
 uniform float uYuvAdd;
-vec4 code(vec3 yuv) { return vec4(uYuv * (yuv - uYuvOffset) + uYuvAdd, 1.0); }
+// Impossible colours that YUV can still spell are cut off here, so that no later step meets them.
+vec4 code(vec3 yuv) { return vec4(clamp(uYuv * (yuv - uYuvOffset) + uYuvAdd, -0.1, 1.1), 1.0); }
 """
 
     /** Planes decoded by FFmpeg, read exactly, with chroma interpolated from its left-sited samples. */
@@ -88,29 +89,7 @@ void main() { o = vec4(texture(uTex, uv()).rgb, 1.0); }
     private fun mat(from: Gamut, to: Gamut) = from.to(to).gl().joinToString(prefix = "mat3(", postfix = ")") { glsl(it.toDouble()) }
     private fun glsl(d: Double) = "%.9f".format(java.util.Locale.ROOT, d)
 
-    /** The grade. Works in S-Log3 / S-Gamut3.Cine; [app.frame.color.GradeParams] fills the uniforms. */
-    val GRADE = """#version 300 es
-precision highp float;
-precision highp sampler3D;
-uniform sampler2D uTex;
-uniform highp sampler2D uCurves;
-uniform sampler3D uLut;
-uniform highp sampler2D uTransfer;
-uniform mat3 uLin, uToLut;
-uniform vec3 uLift, uGamma, uGain, uOffset, uLutMin, uLutMax;
-uniform vec2 uCode;
-uniform float uContrast, uPivot, uSaturation, uShadows, uHighlights, uLutMix, uDither;
-uniform int uLook, uLayers, uMatte, uStage;
-uniform bool uHue, uLutOwn;
-uniform float uAspect, uFlip;
-uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uAdjustA[4], uAdjustB[4];
-out vec4 o;
-$UV
-
-const float BLACK = 95.0 / 1023.0;
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-const mat3 TO_709 = ${mat(Gamut.S_GAMUT3_CINE, Gamut.REC709)};
-
+    private const val LOG = """
 vec3 toLinear(vec3 x) {
     vec3 hi = pow(vec3(10.0), (x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01;
     vec3 lo = (x * 1023.0 - 95.0) * (0.01125 / 76.2102946929);
@@ -121,11 +100,50 @@ vec3 toLog(vec3 l) {
     vec3 lo = (l * (76.2102946929 / 0.01125) + 95.0) / 1023.0;
     return mix(lo, hi, greaterThanEqual(l, vec3(0.01125)));
 }
+"""
+
+    private const val TRANSFER = """
+uniform highp sampler2D uTransfer;
 float transfer(float x, float lo, float span, int row) {
     float t = clamp((x - lo) / span, 0.0, 1.0) * 4095.0;
     int i = min(int(t), 4094);
     return mix(texelFetch(uTransfer, ivec2(i, row), 0).r, texelFetch(uTransfer, ivec2(i + 1, row), 0).r, t - float(i));
 }
+"""
+
+    private const val HEAD = """#version 300 es
+precision highp float;
+precision highp sampler2D; // without this, phones may hand back rounded values
+precision highp sampler3D;
+uniform sampler2D uTex;
+out vec4 o;
+$UV
+"""
+
+    /** Input transform: camera codes to S-Log3 / S-Gamut3.Cine, where every grade works. */
+    const val INPUT = """$HEAD$LOG$TRANSFER
+uniform mat3 uLin;
+uniform vec2 uCode;
+void main() {
+    vec3 v = texture(uTex, uv()).rgb * uCode.x + uCode.y;
+    v = vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0));
+    o = vec4(toLog(uLin * v), 1.0);
+}
+"""
+
+    /** One node of the grade. [app.frame.color.GradeParams] fills the uniforms. Alpha carries the mask being shown. */
+    const val NODE = """$HEAD$LOG
+uniform highp sampler2D uCurves;
+uniform mat3 uLin;
+uniform vec3 uLift, uGamma, uGain, uOffset;
+uniform float uContrast, uPivot, uSaturation, uShadows, uHighlights;
+uniform int uLayers, uMatte, uStage;
+uniform bool uBalance, uHue;
+uniform float uAspect;
+uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uAdjustA[4], uAdjustB[4];
+
+const float BLACK = 95.0 / 1023.0;
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 // Brightness and colour difference. The angle of yz is the hue as a vectorscope shows it.
 vec3 split(vec3 c) { float y = dot(c, LUMA); return vec3(y, (c.b - y) / 1.8556, (c.r - y) / 1.5748); }
 vec3 join(vec3 s) {
@@ -171,6 +189,48 @@ vec3 curve(vec3 c) {
     vec3 b = vec3(texelFetch(uCurves, ivec2(i.r + 1, 0), 0).r, texelFetch(uCurves, ivec2(i.g + 1, 0), 0).g, texelFetch(uCurves, ivec2(i.b + 1, 0), 0).b);
     return mix(a, b, t - vec3(i)) + c - x;
 }
+
+void main() {
+    vec4 t = texture(uTex, uv());
+    vec3 c = t.rgb;
+    if (uBalance) c = toLog(uLin * toLinear(c));
+    vec3 n = (c - BLACK) / (1.0 - BLACK) * uGain;
+    n += uLift * (1.0 - clamp(n, 0.0, 1.0));
+    n = mix(pow(max(n, 0.0), uGamma), n, lessThan(n, vec3(0.0)));
+    c = n * (1.0 - BLACK) + BLACK + uOffset;
+    c = uPivot + (c - uPivot) * uContrast;
+    float y = dot(c, LUMA);
+    c += uShadows * 0.15 * (1.0 - smoothstep(BLACK, 0.5, y)) + uHighlights * 0.15 * smoothstep(0.4, 0.8, y);
+    c = curve(c);
+    y = dot(c, LUMA);
+    c = y + (c - y) * uSaturation;
+    if (uHue) c = hueCurves(c);
+    if (uStage == 1) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
+    vec2 pic = (gl_FragCoord.xy - uView.xy) * uView.zw;
+    float matte = t.a;
+    for (int i = 0; i < uLayers; i++) {
+        vec3 k = split(c);
+        float m = mask(i, k, pic);
+        if (i == uMatte) matte = m;
+        vec3 a = c + uAdjustA[i].x + uAdjustB[i].rgb;
+        k = split(uPivot + (a - uPivot) * uAdjustA[i].y);
+        c = mix(c, join(vec3(k.x, turn(k.yz, uAdjustA[i].w) * uAdjustA[i].z)), m);
+    }
+    o = vec4(c, matte);
+}
+"""
+
+    /** Look and output: S-Log3 to Rec.709 or through a LUT, then dither. */
+    val OUTPUT = """$HEAD$LOG$TRANSFER
+uniform sampler3D uLut;
+uniform mat3 uToLut;
+uniform vec3 uLutMin, uLutMax;
+uniform float uLutMix, uDither;
+uniform int uLook;
+uniform bool uLutOwn, uMatte;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const mat3 TO_709 = ${mat(Gamut.S_GAMUT3_CINE, Gamut.REC709)};
 vec3 lut(vec3 c) {
     float n = float(textureSize(uLut, 0).x);
     vec3 x = clamp((c - uLutMin) / (uLutMax - uLutMin), 0.0, 1.0) * (n - 1.0);
@@ -198,32 +258,8 @@ vec3 rec709(vec3 c) {
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 
 void main() {
-    vec3 v = texture(uTex, uv()).rgb * uCode.x + uCode.y;
-    v = vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0));
-    vec3 c = toLog(uLin * v);
-    vec3 n = (c - BLACK) / (1.0 - BLACK) * uGain;
-    n += uLift * (1.0 - clamp(n, 0.0, 1.0));
-    n = mix(pow(max(n, 0.0), uGamma), n, lessThan(n, vec3(0.0)));
-    c = n * (1.0 - BLACK) + BLACK + uOffset;
-    c = uPivot + (c - uPivot) * uContrast;
-    float y = dot(c, LUMA);
-    c += uShadows * 0.15 * (1.0 - smoothstep(BLACK, 0.5, y)) + uHighlights * 0.15 * smoothstep(0.4, 0.8, y);
-    c = curve(c);
-    y = dot(c, LUMA);
-    c = y + (c - y) * uSaturation;
-    if (uHue) c = hueCurves(c);
-    if (uStage == 1) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
-    vec2 pic = (gl_FragCoord.xy - uView.xy) * uView.zw;
-    if (uFlip > 0.5) pic.y = 1.0 - pic.y;
-    float matte = 1.0;
-    for (int i = 0; i < uLayers; i++) {
-        vec3 k = split(c);
-        float m = mask(i, k, pic);
-        if (i == uMatte) matte = m;
-        vec3 a = c + uAdjustA[i].x + uAdjustB[i].rgb;
-        k = split(uPivot + (a - uPivot) * uAdjustA[i].y);
-        c = mix(c, join(vec3(k.x, turn(k.yz, uAdjustA[i].w) * uAdjustA[i].z)), m);
-    }
+    vec4 t = texture(uTex, uv());
+    vec3 c = t.rgb;
     vec3 s = c;
     if (uLook == 0) s = rec709(c);
     if (uLook == 2) {
@@ -234,7 +270,7 @@ void main() {
         }
         s = mix(rec709(c), lut(l), uLutMix);
     }
-    s = mix(vec3(dot(clamp(s, 0.0, 1.0), LUMA) * 0.35), s, matte);
+    if (uMatte) s = mix(vec3(dot(clamp(s, 0.0, 1.0), LUMA) * 0.35), s, t.a);
     o = vec4(clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0);
 }
 """

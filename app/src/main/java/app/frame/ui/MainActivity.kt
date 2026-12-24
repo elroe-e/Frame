@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -24,7 +25,10 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
@@ -61,19 +65,34 @@ import app.frame.media.cameraYuv
 import app.frame.media.canvas
 import app.frame.media.phoneCheck
 
+/** The pages, in the order the work usually goes. [later] says what a page that is still empty will hold. */
+private enum class Page(val label: String, val icon: Int, val later: String = "") {
+    MEDIA("Media", R.drawable.ic_media, "Bins, ratings, card backup and sound sync arrive in version 0.4.\n\nFor now, add clips with + above the timeline."),
+    CUT("Cut", R.drawable.ic_cut, "Fast assembly and multicam arrive in version 0.17.\n\nFor now, cut and trim on the Edit page."),
+    EDIT("Edit", R.drawable.ic_edit),
+    COLOR("Color", R.drawable.ic_color),
+    AUDIO("Audio", R.drawable.ic_audio, "The mixer, voice-over and sound effects arrive in version 0.12.\n\nFor now, set each clip's volume on the Edit page."),
+    DELIVER("Deliver", R.drawable.ic_deliver),
+}
+
 class MainActivity : Activity() {
     private lateinit var project: Project
     /** The timeline as shown, which runs ahead of the saved one while a finger is dragging. */
     private var segs: List<Segment> = emptyList()
     private var posUs = 0L
     private var copied: Grade? = null
-    private val undo = ArrayDeque<List<Segment>>()
-    private val redo = ArrayDeque<List<Segment>>()
+    private var page = Page.COLOR
     private var tab = 0
     private var channel = 0
     private var layerAt = 0
     private var showMask = false
     private var comparing = false
+    /** What the picture shows. These only change the view: the project and exports stay as they are. */
+    private var gradeOn = true
+    private var transformOn = true
+    /** Null until the person chooses: scopes make room for the picture when the clip is upright. */
+    private var scopesOn: Boolean? = null
+    private var full = false
     private var trimFrom: Segment? = null
     private var player: Player? = null
     private var loaded: List<String> = emptyList()
@@ -85,7 +104,10 @@ class MainActivity : Activity() {
 
     private lateinit var root: LinearLayout
     private lateinit var picture: LinearLayout
-    private lateinit var controls: LinearLayout
+    private lateinit var body: LinearLayout
+    private lateinit var controls: FrameLayout
+    private lateinit var pageBar: LinearLayout
+    private lateinit var deliverPage: LinearLayout
     private lateinit var preview: Preview
     private lateinit var viewer: FrameLayout
     private lateinit var shape: ShapeView
@@ -98,6 +120,10 @@ class MainActivity : Activity() {
     private lateinit var splitButton: View
     private lateinit var deleteButton: View
     private lateinit var status: TextView
+    private lateinit var topBar: View
+    private lateinit var scopeRow: View
+    private lateinit var switches: List<TextView>
+    private lateinit var fullButton: ImageButton
     private lateinit var importButton: TextView
     private lateinit var title: TextView
     private lateinit var facts: TextView
@@ -121,9 +147,9 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         project = Project.get(this)
-        if (state == null) project.sweep()
         segs = project.segments
         posUs = state?.getLong("pos") ?: 0
+        page = Page.entries[state?.getInt("page", page.ordinal) ?: page.ordinal]
         preview = Preview(this, { s -> runOnUiThread { surfacesReady(s) } }, { runOnUiThread { say(it) } }, { b, w, h -> scopes.forEach { it.update(b, w, h) } })
         build()
         layoutFor(resources.configuration)
@@ -132,7 +158,7 @@ class MainActivity : Activity() {
         projectChanged()
     }
 
-    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putLong("pos", posUs) }
+    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putLong("pos", posUs); o.putInt("page", page.ordinal) }
     override fun onResume() { super.onResume(); preview.onResume(); refreshJobs() }
     override fun onPause() { setPlaying(false); preview.onPause(); super.onPause() }
     override fun onDestroy() {
@@ -178,16 +204,16 @@ class MainActivity : Activity() {
     private fun build() {
         title = words("Frame", 15f).apply { typeface = Typeface.DEFAULT_BOLD; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
         facts = words("Color", 11f, Ui.DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-        undoButton = icon(R.drawable.ic_undo, "Undo") { step(undo, redo) }
-        redoButton = icon(R.drawable.ic_redo, "Redo") { step(redo, undo) }
+        undoButton = icon(R.drawable.ic_undo, "Undo") { step { undo() } }
+        redoButton = icon(R.drawable.ic_redo, "Redo") { step { redo() } }
         val compare = icon(R.drawable.ic_compare, "Hold to see the ungraded picture") {}
         compare.setOnTouchListener { v, e ->
             if (e.actionMasked == MotionEvent.ACTION_DOWN) comparing = true
             if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) comparing = false
             show(); v.isPressed = comparing; true
         }
-        exportButton = button("Export", true) { exportPressed() }
-        val top = row(
+        exportButton = button("Export", true) { openPage(Page.DELIVER) }
+        topBar = row(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(title); addView(facts)
@@ -198,12 +224,23 @@ class MainActivity : Activity() {
 
         status = words("", 14f).apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(8), dp(24), dp(8)) }
         importButton = button("Import clips", true) { pickClips() }
+        switches = listOf<Pair<String, () -> Unit>>("Scopes" to { scopesOn = !scopesShown() }, "Grade" to { gradeOn = !gradeOn }, "Transform" to { transformOn = !transformOn }).map { (n, f) ->
+            words(n, 12f).apply {
+                gravity = Gravity.CENTER; setPadding(dp(11), 0, dp(11), 0); minHeight = dp(34)
+                setOnClickListener { f(); show() }
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) }
+            }
+        }
+        fullButton = icon(R.drawable.ic_full, "Full screen") { showFull(!full) }
         viewer = FrameLayout(this).apply {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
             shape = ShapeView(context, { l, end -> layer(end) { l } }, ::picked)
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
+            setOnClickListener { if (seg != null) showFull(!full) }
+            addView(row(*switches.toTypedArray()), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
+            addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 addView(status, WRAP_CONTENT, WRAP_CONTENT); addView(importButton, WRAP_CONTENT, dp(44))
@@ -218,14 +255,14 @@ class MainActivity : Activity() {
         track = Track(this, { s -> thumb(s.media) }, { s -> project[s.media]?.name ?: "" }, { t -> seekTo(t) }, ::trim)
         picture = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(top, MATCH_PARENT, dp(52))
+            addView(topBar, MATCH_PARENT, dp(52))
             addView(viewer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(transport, MATCH_PARENT, dp(44))
             addView(track, MATCH_PARENT, dp(64))
         }
 
         scopes = listOf(ScopeView(this, "Parade", "Waveform", "Histogram"), ScopeView(this, "Vectorscope"))
-        tabs = listOf("Edit", "Wheels", "Adjust", "Curves", "Masks", "Look").mapIndexed { i, s ->
+        tabs = listOf("Wheels", "Adjust", "Curves", "Masks", "Look").mapIndexed { i, s ->
             words(s, 13f).apply {
                 gravity = Gravity.CENTER
                 background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, shape(-1, 0))
@@ -287,19 +324,41 @@ class MainActivity : Activity() {
             addView(maskWheel, MATCH_PARENT, dp(190))
         }
         panel = FrameLayout(this)
-        controls = LinearLayout(this).apply {
+        val colorPage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Ui.PANEL)
-            addView(row(*scopes.toTypedArray()).apply {
+            scopeRow = row(*scopes.toTypedArray()).apply {
                 setPadding(dp(4), dp(4), dp(4), 0)
                 scopes[0].layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1.9f)
                 scopes[1].layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(118)))
+            }
+            addView(scopeRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(118)))
             addView(row(*tabs.toTypedArray()).apply { tabs.forEach { it.layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f) } }, MATCH_PARENT, dp(44))
             addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
-        pages = listOf(
-            ScrollView(this).apply { addView(editPage()) },
+        deliverPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(13), dp(8), dp(13), dp(16)) }
+        controls = FrameLayout(this).apply {
+            setBackgroundColor(Ui.PANEL)
+            Page.entries.forEach { p ->
+                addView(when (p) {
+                    Page.EDIT -> ScrollView(context).apply { addView(editPage()) }
+                    Page.COLOR -> colorPage
+                    Page.DELIVER -> ScrollView(context).apply { addView(deliverPage) }
+                    else -> words(p.later, 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), dp(16), dp(32), dp(16)) }
+                }, MATCH_PARENT, MATCH_PARENT)
+            }
+        }
+        pageBar = row(*Page.entries.map { p ->
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, null)
+                addView(android.widget.ImageView(context).apply { setImageResource(p.icon) }, dp(22), dp(22))
+                addView(words(p.label, 11f, Ui.DIM), WRAP_CONTENT, WRAP_CONTENT)
+                contentDescription = "${p.label} page"
+                setOnClickListener { openPage(p) }
+                layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
+            }
+        }.toTypedArray())
+        tabPages = listOf(
             WheelGrid(this).apply { wheels.forEach { addView(it) } },
             ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; sliders.dropLast(1).forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) } }) },
             LinearLayout(this).apply {
@@ -313,8 +372,9 @@ class MainActivity : Activity() {
             ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(maskBar); addView(maskPage) }) },
             ScrollView(this).apply { addView(lookPage) },
         )
-        pages.forEach { panel.addView(it, MATCH_PARENT, MATCH_PARENT) }
+        tabPages.forEach { panel.addView(it, MATCH_PARENT, MATCH_PARENT) }
 
+        body = LinearLayout(this).apply { addView(picture); addView(controls) }
         root = LinearLayout(this).apply {
             setBackgroundColor(Ui.BG)
             setOnApplyWindowInsetsListener { v, i ->
@@ -322,13 +382,31 @@ class MainActivity : Activity() {
                 v.setPadding(s.left, s.top, s.right, s.bottom)
                 WindowInsets.CONSUMED
             }
-            addView(picture); addView(controls)
+            orientation = LinearLayout.VERTICAL
+            addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)); addView(pageBar, MATCH_PARENT, dp(50))
         }
         setContentView(root)
-        openTab(1)
+        openTab(0)
+        openPage(page)
     }
 
-    private lateinit var pages: List<View>
+    private lateinit var tabPages: List<View>
+
+    private fun openPage(p: Page) {
+        page = p
+        Page.entries.forEach { q ->
+            val on = q == p
+            controls.getChildAt(q.ordinal).visibility = if (on) View.VISIBLE else View.GONE
+            (pageBar.getChildAt(q.ordinal) as LinearLayout).let { b ->
+                b.isSelected = on
+                (b.getChildAt(0) as android.widget.ImageView).setColorFilter(if (on) Ui.ACCENT else Ui.DIM)
+                (b.getChildAt(1) as TextView).setTextColor(if (on) Ui.ACCENT else Ui.DIM)
+            }
+        }
+        shape.picking = false
+        show()
+        refreshJobs()
+    }
 
     private fun editPage() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -344,11 +422,58 @@ class MainActivity : Activity() {
         addView(words("Drag the edges of the selected clip to trim it. Pinch the timeline to zoom.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(6), dp(3), 0) })
     }
 
-    private fun layoutFor(c: Configuration) {
-        val wide = c.orientation == Configuration.ORIENTATION_LANDSCAPE
-        root.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        picture.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, 1.15f) else LinearLayout.LayoutParams(MATCH_PARENT, 0, .92f)
+    private fun upright() = media?.info?.let { canvas(it) }?.let { it.second > it.first } == true
+    private fun scopesShown() = scopesOn ?: !upright()
+
+    private fun showFull(on: Boolean) {
+        if (on == full) return
+        full = on
+        window.insetsController?.let {
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (on) it.hide(WindowInsets.Type.systemBars()) else it.show(WindowInsets.Type.systemBars())
+        }
+        if (on) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, leaveFull)
+        else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(leaveFull)
+        show()
+    }
+    private val leaveFull = OnBackInvokedCallback { showFull(false) }
+
+    private var arranged: Any? = null
+    private fun layoutFor(c: Configuration) { arranged = null; arrange(c.orientation == Configuration.ORIENTATION_LANDSCAPE) }
+
+    /** Shares the screen between the picture and the controls. */
+    private fun arrange(wide: Boolean = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+        val color = page == Page.COLOR
+        val roomy = color && !scopesShown()
+        val key = listOf(wide, color, roomy, full, upright())
+        if (key == arranged) return
+        arranged = key
+        fun View.shown(on: Boolean) { visibility = if (on) View.VISIBLE else View.GONE }
+        body.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        val share = if (wide) 1.15f else if (roomy) 2f else if (upright()) 1.25f else .92f
+        picture.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, share) else LinearLayout.LayoutParams(MATCH_PARENT, 0, share)
         controls.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, 1f) else LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+        // Little height to spare in landscape, so the page names go without their icons there.
+        pageBar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(if (wide) 32 else 50))
+        for (i in Page.entries.indices) (pageBar.getChildAt(i) as LinearLayout).getChildAt(0).shown(!wide)
+        topBar.shown(!full); controls.shown(!full); pageBar.shown(!full)
+        track.shown(!full); track.layoutParams = track.layoutParams.apply { height = dp(if (roomy) 48 else 64) }
+        scopeRow.shown(!roomy)
+        fullButton.setImageResource(if (full) R.drawable.ic_unfull else R.drawable.ic_full)
+        fullButton.contentDescription = if (full) "Leave full screen" else "Full screen"
+    }
+
+    private fun showSwitches() {
+        val any = seg != null
+        fullButton.visibility = if (any) View.VISIBLE else View.GONE
+        for ((v, on, there) in listOf(Triple(switches[0], scopesShown(), page == Page.COLOR && !full), Triple(switches[1], gradeOn, page == Page.COLOR || full), Triple(switches[2], transformOn, page == Page.COLOR || full))) {
+            v.visibility = if (any && there) View.VISIBLE else View.GONE
+            v.isSelected = on
+            v.background = shape(if (on) 0xB02A2A30.toInt() else 0xB0101012.toInt(), 17)
+            v.setTextColor(if (on) Ui.TEXT else Ui.DIM)
+            v.paintFlags = if (on) v.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG.inv() else v.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+            v.contentDescription = "${v.text} ${if (on) "on" else "off"}"
+        }
     }
 
     private fun openTab(i: Int) {
@@ -358,7 +483,7 @@ class MainActivity : Activity() {
             t.typeface = if (k == i) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             t.isSelected = k == i
         }
-        pages.forEachIndexed { k, p -> p.visibility = if (k == i) View.VISIBLE else View.GONE }
+        tabPages.forEachIndexed { k, p -> p.visibility = if (k == i) View.VISIBLE else View.GONE }
         shape.picking = false
         show()
     }
@@ -404,13 +529,16 @@ class MainActivity : Activity() {
         }
         if (m != null) {
             section("Levels")
-            options(Levels.entries.map { l -> Triple(l.label, m.levels == l) { project.updateMedia(m.id) { it.copy(levels = l) } } })
+            options(Levels.entries.map { l -> Triple(l.label, m.levels == l) { describe(m) { it.copy(levels = l) } } })
         }
     }
 
     private fun chooseLog(m: Media) = AlertDialog.Builder(this).setTitle("Recorded as")
-        .setSingleChoiceItems(Log.entries.map { it.label }.toTypedArray(), m.log.ordinal) { d, i -> project.updateMedia(m.id) { it.copy(log = Log.entries[i]) }; d.dismiss() }
+        .setSingleChoiceItems(Log.entries.map { it.label }.toTypedArray(), m.log.ordinal) { d, i -> describe(m) { it.copy(log = Log.entries[i]) }; d.dismiss() }
         .setNegativeButton("Cancel", null).show()
+
+    /** A change to how a file is read, which holds for every piece of it. */
+    private fun describe(m: Media, f: (Media) -> Media) { if (project.change { it.withMedia(m.id, f) }) show() }
 
     private var maskShown: Any? = null
 
@@ -423,7 +551,7 @@ class MainActivity : Activity() {
             maskSliders.forEach { (s, get, on) -> s.visibility = if (on(l)) View.VISIBLE else View.GONE; if (s.value != get(l)) s.value = get(l) }
             if (maskWheel.value != l.push) maskWheel.value = l.push
         }
-        shape.layer = if (tab == MASKS && !comparing) l else null
+        shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full) l else null
         placeShape()
         val key = listOf(g.layers.size, layerAt, l?.key, l?.shape, l?.invert, showMask, shape.picking)
         if (key == maskShown) return
@@ -449,7 +577,7 @@ class MainActivity : Activity() {
 
     private fun placeShape() {
         val i = media?.info ?: return
-        shape.picture = fit(viewer.width, viewer.height, frameSize(), canvas(i))
+        shape.picture = fit(viewer.width, viewer.height, if (page == Page.COLOR) canvas(i) else frameSize(), canvas(i))
     }
 
     private fun picked(x: Float, y: Float) = preview.pick(x, y) { (h, s, v) ->
@@ -464,16 +592,13 @@ class MainActivity : Activity() {
 
     // ---- Grade ----
 
-    private fun change(g: Grade, done: Boolean) { seg?.let { s -> apply(segs.replace(s.id) { listOf(it.copy(grade = g)) }, done) } }
+    private fun change(g: Grade, done: Boolean) { seg?.let { s -> apply(segs.replace(s.id) { listOf(it.with(g)) }, done) } }
 
     /** Every edit goes through here: shown at once, and saved with an undo step when it is [done]. */
     private fun apply(l: List<Segment>, done: Boolean) {
         segs = l
-        if (done && l != project.segments) {
-            undo.addLast(project.segments)
-            if (undo.size > 100) undo.removeFirst()
-            redo.clear()
-            project.editSegments { l }
+        if (done) {
+            project.change { it.withSegments(l) }
             segs = project.segments
         }
         posUs = posUs.coerceIn(0, total())
@@ -481,10 +606,8 @@ class MainActivity : Activity() {
         show()
     }
 
-    private fun step(from: ArrayDeque<List<Segment>>, to: ArrayDeque<List<Segment>>) {
-        val l = from.removeLastOrNull() ?: return
-        to.addLast(project.segments)
-        project.editSegments { l }
+    private fun step(f: Project.() -> Boolean) {
+        if (!project.f()) return
         segs = project.segments
         posUs = posUs.coerceIn(0, total())
         syncPlayer()
@@ -500,11 +623,14 @@ class MainActivity : Activity() {
         for (s in segs) {
             val m = project.of(s) ?: continue
             val i = m.info ?: continue
-            val g = if (comparing) s.grade.neutral() else s.grade
-            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, m.footage, g,
-                if (g.look == Look.LUT) project.cube(g.lut) else null)
+            val nodes = s.nodes.map { n -> (if (comparing || !gradeOn) n.grade.neutral() else n.grade).let { if (transformOn) it else it.copy(look = Look.LOG) } }
+            val look = nodes.last()
+            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, m.footage, nodes,
+                if (look.look == Look.LUT) project.cube(look.lut) else null)
         }
-        preview.setPieces(pieces, frameSize(), if (tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing) layerAt else -1)
+        arrange()
+        showSwitches()
+        preview.setPieces(pieces, if (page == Page.COLOR) null else frameSize(), if (page == Page.COLOR && tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing && gradeOn) layerAt else -1)
         listOf(grade.lift, grade.gamma, grade.gain, grade.offset).forEachIndexed { i, w -> if (wheels[i].value != w) wheels[i].value = w }
         sliders.forEach { (s, get) -> if (s.value != get(grade)) s.value = get(grade) }
         curve.tint = if (channel < 4) Ui.CHANNELS[channel] else Ui.TEXT
@@ -515,7 +641,7 @@ class MainActivity : Activity() {
         fillLook()
         fillMasks()
         if (seg != null && volume.value != seg!!.volume) volume.value = seg!!.volume
-        for ((v, on) in listOf(undoButton to undo.isNotEmpty(), redoButton to redo.isNotEmpty(), splitButton to (seg != null), deleteButton to (seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
+        for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to (seg != null), deleteButton to (seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
         if (track.pieces != segs) track.pieces = segs
         track.timeUs = posUs
         showTime()
@@ -536,8 +662,10 @@ class MainActivity : Activity() {
         if (trimFrom == null) segs = project.segments
         for (m in project.media.filter { it.error != null }) {
             say("${m.name} could not be imported.\n${m.error}")
-            project.edit { l, s -> l.filter { it.id != m.id } to s.filter { it.media != m.id } }
+            project.amend { it.without(m.id) }
         }
+        segs = if (trimFrom == null) project.segments else segs
+        project.notice?.let { project.notice = null; say(it) }
         val used = segs.map { it.media }.toSet()
         project.media.filter { it.id in used && !it.ready && it.error == null && Jobs.of(it.id).isEmpty() }.forEach { Jobs.add(this, Prepare(it.id)) }
         syncPlayer()
@@ -635,7 +763,7 @@ class MainActivity : Activity() {
     private fun gradeAll() {
         val g = grade
         AlertDialog.Builder(this).setMessage("Give every clip on the timeline this clip's grade?")
-            .setPositiveButton("Apply to all") { _, _ -> apply(segs.map { it.copy(grade = g) }, true) }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton("Apply to all") { _, _ -> apply(segs.map { it.with(g) }, true) }.setNegativeButton("Cancel", null).show()
     }
 
     private fun refreshJobs() {
@@ -653,6 +781,7 @@ class MainActivity : Activity() {
         val e = (Jobs.current as? Export)
         exportButton.text = if (e != null) "${(e.progress * 100).toInt()}%" else "Export"
         exportButton.alpha = if (e != null || canExport()) 1f else .4f
+        fillDeliver()
         Jobs.message?.let { if (!isFinishing && hasWindowFocus()) { Jobs.message = null; say(it) } }
     }
 
@@ -685,20 +814,33 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun exportPressed() {
+    private var deliverShown: Any? = null
+    private val exportProgress by lazy { words("", 15f) }
+
+    private fun fillDeliver() {
         val e = Jobs.current as? Export
+        val (w, h) = frameSize()
+        exportProgress.text = if (e != null) "Exporting, ${(e.progress * 100).toInt()}%" else ""
+        val key = listOf(e, canExport(), w, h)
+        if (key == deliverShown) return
+        deliverShown = key
+        deliverPage.removeAllViews()
         if (e != null) {
-            AlertDialog.Builder(this).setMessage("Stop this export?").setPositiveButton("Stop") { _, _ -> e.cancelled = true }.setNegativeButton("Keep going", null).show()
+            deliverPage.addView(exportProgress.apply { setPadding(dp(3), dp(12), 0, dp(12)) })
+            deliverPage.addView(button("Stop") { e.cancelled = true }, LinearLayout.LayoutParams(MATCH_PARENT, dp(44)))
+            deliverPage.addView(words("You can leave Frame while this runs.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
             return
         }
-        if (!canExport()) return
-        setPlaying(false)
-        val (w, h) = frameSize()
+        if (!canExport()) {
+            deliverPage.addView(words(if (segs.isEmpty()) "Add clips first. The finished video is made here." else "Some clips are still being prepared.", 14f, Ui.DIM).apply { setPadding(dp(3), dp(12), 0, 0) })
+            return
+        }
+        section("Export the timeline", deliverPage)
         val full = minOf(w, h)
-        val sizes = listOf(full, 1080).filter { it <= full }.distinct()
-        AlertDialog.Builder(this).setTitle("Export the timeline")
-            .setItems(sizes.map { if (it == full) "Full size, $w×$h" else "${it}p" }.toTypedArray()) { _, i -> Jobs.add(this, Export(sizes[i])) }
-            .setNegativeButton("Cancel", null).show()
+        for (side in listOf(full, 1080).filter { it <= full }.distinct()) deliverPage.addView(
+            button(if (side == full) "Full size, $w×$h" else "${side}p", side == full) { setPlaying(false); Jobs.add(this, Export(side)) },
+            LinearLayout.LayoutParams(MATCH_PARENT, dp(46)).apply { topMargin = dp(6) })
+        deliverPage.addView(words("10-bit H.265 with sound, made from the original files and saved to Movies/Frame.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
     }
 
     private fun canExport() = segs.isNotEmpty() && segs.all { project.of(it)?.ready == true }
@@ -731,9 +873,7 @@ class MainActivity : Activity() {
             runCatching { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             Media(newId(), u.toString(), nameOf(u))
         }
-        val before = segs
-        project.edit { m, s -> m + added to s + added.map { Segment(newId(), it.id) } }
-        undo.addLast(before); redo.clear()
+        project.change { d -> d.copy(media = d.media + added).withSegments(d.segments + added.map { Segment(newId(), it.id) }) }
         projectChanged()
     }
 
@@ -741,5 +881,5 @@ class MainActivity : Activity() {
         contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
     }.getOrNull() ?: u.lastPathSegment ?: "Clip"
 
-    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val MASKS = 4 }
+    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val MASKS = 3 }
 }

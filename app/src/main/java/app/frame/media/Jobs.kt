@@ -129,7 +129,7 @@ class JobService : Service() {
             } catch (e: Throwable) {
                 android.util.Log.e("Frame", "job failed", e)
                 val why = if (e is OutOfMemoryError) "The phone ran out of memory." else e.message ?: e.javaClass.simpleName
-                if (j is Prepare) project.updateMedia(clip!!.id) { it.copy(error = why) } else Jobs.message = "Export failed: $why"
+                if (j is Prepare) project.amendMedia(clip!!.id) { it.copy(error = why) } else Jobs.message = "Export failed: $why"
             } finally {
                 lock.release()
                 Jobs.current = null
@@ -218,7 +218,7 @@ private fun prepare(c: Context, project: Project, start: Media, progress: (Float
         // A clip that was already described keeps whatever recording type the person chose.
         val log = if (m.info == null) s.guessLog(notes) else m.log
         m = m.copy(info = s.info, log = log)
-        project.updateMedia(m.id) { it.copy(info = s.info, log = log, error = null) }
+        project.amendMedia(m.id) { it.copy(info = s.info, log = log, error = null) }
         val direct = open(c, m.uri).use { Player.canPlayDirectly(it.fileDescriptor, s.info) }
         if (direct) GlContext(null, false).use {
             val r = Renderer()
@@ -236,8 +236,7 @@ private fun prepare(c: Context, project: Project, start: Media, progress: (Float
                 part.delete()
             }
         }
-        if (project[m.id] == null) project.proxyFile(m.id).delete() // removed meanwhile
-        project.updateMedia(m.id) { it.copy(proxy = !direct, ready = true) }
+        project.amendMedia(m.id) { it.copy(proxy = !direct, ready = true) }
     }
 }
 
@@ -255,7 +254,8 @@ private fun renderTimeline(c: Context, project: Project, segments: List<Segment>
             var n = 0L
             segments.forEachIndexed { k, s ->
                 val m = project.of(s) ?: throw IOException("A clip is missing from the project.")
-                val g = s.grade
+                val nodes = s.nodes.map { it.grade }
+                val g = nodes.last()
                 val cube = if (g.look == Look.LUT) project.cube(g.lut) ?: throw IOException("The LUT \"${g.lut}\" is missing.") else null
                 val end = starts[k] + s.lengthUs
                 if (time(n) < end) reading(c, m) { src ->
@@ -279,7 +279,7 @@ private fun renderTimeline(c: Context, project: Project, segments: List<Segment>
                             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                             GLES30.glViewport((w - pw) / 2, (h - ph) / 2, pw, ph)
                         }
-                        r.grade(g, m.footage, cube, 1f / 1023, rotation = m.info?.rotation ?: i.rotation)
+                        r.grade(nodes, m.footage, cube, 1f / 1023, rotation = m.info?.rotation ?: i.rotation)
                         v.check()
                         gl.present(time(n))
                         progress((time(n).toFloat() / total).coerceIn(0f, 1f))
@@ -310,6 +310,7 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
         put(MediaStore.Video.Media.IS_PENDING, 1)
     }) ?: throw IOException("Android refused to create the file.")
     try {
+        val began = android.os.SystemClock.elapsedRealtime()
         progress(0f)
         val items = project.playables(c)
         if (items.size != segments.size) throw IOException("Some clips are still being prepared.")
@@ -317,7 +318,8 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
         val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (info.fps / 30).coerceAtLeast(1.0)).toInt()
         val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, segments, w, h, info.fps, it.fileDescriptor, bitrate, audio, progress) }
         c.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-        return "Saved to Movies/Frame as $name" + if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)"
+        val took = (android.os.SystemClock.elapsedRealtime() - began) / 1000
+        return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)"
     } catch (e: Throwable) {
         c.contentResolver.delete(uri, null, null)
         throw e

@@ -103,6 +103,9 @@ data class Grade(
     /** The same output with no creative changes, for the compare button. */
     fun neutral() = Grade(look = look, lut = lut, lutMix = lutMix, lutSLog3 = lutSLog3)
 
+    /** True when this step leaves the picture alone, so it need not be drawn. */
+    val neutral get() = this == neutral()
+
     fun toJson(): JSONObject = JSONObject().apply {
         listOf("lift" to lift, "gamma" to gamma, "gain" to gain, "offset" to offset).forEach { (n, w) ->
             put(n, JSONArray(listOf(w.x.toDouble(), w.y.toDouble(), w.master.toDouble())))
@@ -135,13 +138,24 @@ data class Grade(
     }
 }
 
+/** Brings a clip into the space every grade works in, from its recording type and levels. */
+class InputParams(f: Footage) {
+    val matrix = f.log.gamut.to(Gamut.S_GAMUT3_CINE)
+    val codeScale = if (f.expanded) 1023f / 876f else 1f
+    val codeAdd = if (f.expanded) -64f / 876f else 0f
+    /** True when the clip is in that space already. */
+    val nothing = f.log == Log.SLOG3_CINE && !f.expanded
+}
+
 /** The numbers the grading shader needs, worked out once per change. */
-class GradeParams(g: Grade, f: Footage = Footage()) {
+class GradeParams(g: Grade) {
+    /** White balance and exposure, in linear light. */
     val lin: Mat3 = run {
         val wb = whiteBalance(g.temp.toDouble(), g.tint.toDouble())
-        val m = Gamut.S_GAMUT3_CINE.toXyz.inverse() * wb * f.log.gamut.toXyz
+        val m = Gamut.S_GAMUT3_CINE.toXyz.inverse() * wb * Gamut.S_GAMUT3_CINE.toXyz
         Mat3(DoubleArray(9) { m.m[it] * 2.0.pow(g.exposure.toDouble()) })
     }
+    val linOn = g.temp != 0f || g.tint != 0f || g.exposure != 0f
     val lift = g.lift.rgb(.15f, .3f)
     val gamma = g.gamma.rgb(.4f, 1f).map { 2f.pow(-it) }.toFloatArray()
     val gain = g.gain.rgb(.3f, 1f).map { 2f.pow(it) }.toFloatArray()
@@ -151,8 +165,6 @@ class GradeParams(g: Grade, f: Footage = Footage()) {
     val saturation = g.saturation
     val shadows = g.shadows
     val highlights = g.highlights
-    val codeScale = if (f.expanded) 1023f / 876f else 1f
-    val codeAdd = if (f.expanded) -64f / 876f else 0f
 
     /** RGBA rows of [CURVE_SIZE] texels: the master curve followed by each channel's own curve. */
     val curves: FloatArray = run {
@@ -171,9 +183,6 @@ class GradeParams(g: Grade, f: Footage = Footage()) {
         FloatArray(CURVE_SIZE * 4) { val v = if (it % 4 == 3) 0f else s[it % 4][it / 4]; when (it % 4) { 0 -> (v - .5f) / 3; 1 -> v * 2; 2 -> (v - .5f) * .4f; else -> 1f } }
     }
     val hueOn = g.hueCurves.any { c -> c.points.any { !near(it.second, .5f) } }
-
-    /** What a LUT made for the clip's own log expects, from linear S-Gamut3.Cine. */
-    val toLut = Gamut.S_GAMUT3_CINE.to(f.log.gamut)
 
     // Shader arrays, four numbers per layer.
     private fun pack(g: Grade, f: (Layer) -> List<Float>) = FloatArray(Layer.MAX * 4).also { a -> g.layers.take(Layer.MAX).forEachIndexed { i, l -> f(l).forEachIndexed { k, v -> a[i * 4 + k] = v } } }

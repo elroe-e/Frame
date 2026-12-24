@@ -6,11 +6,15 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 ## How a picture travels
 
-1. FFmpeg decodes the camera file (10-bit 4:2:2 included) and `Renderer.load` turns it into S-Log3 code values in half-float.
-2. `Shaders.GRADE` balances and exposes in linear light, grades in S-Log3 / S-Gamut3.Cine, then applies the Rec.709 look or a LUT.
-3. `Log.kt` holds every recording type's published curve. The same shader feeds the screen, the scopes and the exporter, so an export matches the preview.
+1. FFmpeg decodes the camera file (10-bit 4:2:2 included) and `Renderer.load` turns it into the camera's code values.
+2. `Renderer.grade` runs a chain of passes: the input transform brings any recording type to S-Log3 / S-Gamut3.Cine, each node of the grade draws the next picture, and the last pass applies the Rec.709 look or a LUT. A pass runs again only when something before it changed. The pictures in between are 32-bit float, because half float drifted by more than one 10-bit code.
+3. `Log.kt` holds every recording type's published curve. The same passes feed the screen, the scopes and the exporter, so an export matches the preview.
 
 4:2:2 clips play from a 1080p 10-bit proxy that keeps the S-Log3 codes. Exports always read the original.
+
+## The project
+
+`Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
 
 `Player` plays the timeline with two decoders taking turns, so cuts are gapless, and the sound is the clock. `Jobs.kt` makes proxies and exports in the background.
 

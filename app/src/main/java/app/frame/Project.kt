@@ -5,116 +5,91 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.AtomicFile
 import app.frame.color.Cube
-import app.frame.color.Footage
-import app.frame.color.Grade
-import app.frame.color.Levels
-import app.frame.color.Log
 import app.frame.media.FfmpegAudio
 import app.frame.media.Playable
-import app.frame.media.VideoInfo
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.UUID
+import java.util.concurrent.Executors
 
-/** An imported file. The camera file stays where it is; only the proxy and thumbnail are ours. */
-data class Media(
-    val id: String, val uri: String, val name: String, val info: VideoInfo? = null,
-    val proxy: Boolean = false, val ready: Boolean = false, val error: String? = null,
-    val log: Log = Log.SLOG3_CINE, val levels: Levels = Levels.AUTO,
-) {
-    val footage get() = Footage(log, levels, info?.fullRange == false)
-}
-
-/** A piece of a file on the timeline. [outUs] is -1 until the file has been read. */
-data class Segment(val id: String, val media: String, val inUs: Long = 0, val outUs: Long = -1, val grade: Grade = Grade(), val volume: Float = 1f) {
-    val lengthUs get() = maxOf(0L, outUs - inUs)
-}
-
-fun newId() = UUID.randomUUID().toString()
-
-/** Where each piece starts. */
-fun List<Segment>.starts(): List<Long> = runningFold(0L) { t, s -> t + s.lengthUs }.dropLast(1)
-
-/** The piece under a time, or the last one. */
-fun List<Segment>.at(us: Long): Int { val s = starts(); return indices.lastOrNull { us >= s[it] && this[it].lengthUs > 0 } ?: indices.firstOrNull() ?: -1 }
-
-fun List<Segment>.replace(id: String, f: (Segment) -> List<Segment>) = flatMap { if (it.id == id) f(it) else listOf(it) }
-
-/** Cuts the piece under [us] in two, on a frame. Both halves keep the grade. */
-fun List<Segment>.split(us: Long, fps: Double): List<Segment> {
-    val i = at(us)
-    if (i < 0) return this
-    val s = this[i]
-    val cut = snap(s.inUs + us - starts()[i], fps)
-    val frame = (1_000_000 / fps).toLong()
-    return if (cut < s.inUs + frame || cut > s.outUs - frame) this else replace(s.id) { listOf(it.copy(outUs = cut), it.copy(id = newId(), inUs = cut)) }
-}
-
-fun snap(us: Long, fps: Double) = Math.round(Math.round(us * fps / 1e6) * 1e6 / fps)
-
-/** The one open project, saved to disk after every change. */
+/** The one open project. Every change is saved at once, on its own thread. */
 class Project private constructor(private val dir: File) {
     private val file = AtomicFile(File(dir, "project.json"))
+    private val backup = File(dir, "project-backup.json")
     private val listeners = LinkedHashSet<() -> Unit>()
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
-    @Volatile var media: List<Media> = emptyList()
-        private set
-    @Volatile var segments: List<Segment> = emptyList()
-        private set
+    private val writer = Executors.newSingleThreadExecutor()
+    private val history = History(Document())
+    @Volatile private var doc = history.now
+    @Volatile private var saved: Document? = null
+    /** Something to tell the person once, such as a repaired project. */
+    var notice: String? = null
+
+    val media get() = doc.media
+    val segments get() = doc.segments
+    val document get() = doc
+    val canUndo get() = synchronized(this) { history.canUndo }
+    val canRedo get() = synchronized(this) { history.canRedo }
 
     init {
-        if (file.baseFile.exists()) runCatching { read(JSONObject(String(file.readFully()))) }
-            .onFailure { file.baseFile.renameTo(File(dir, "project-unreadable.json")) }
-    }
-
-    private fun read(j: JSONObject) {
-        fun mediaOf(o: JSONObject, log: Log, levels: Levels) = Media(o.getString("id"), o.getString("uri"), o.getString("name"),
-            o.optJSONObject("info")?.let(VideoInfo::fromJson), o.optBoolean("proxy"), o.optBoolean("ready"), o.optString("error").ifEmpty { null }, log, levels)
-        val old = j.optJSONArray("clips")
-        if (old != null) { // version 0.1 kept one grade per file and had no timeline
-            val l = List(old.length()) { old.getJSONObject(it) }
-            media = l.map { val g = it.getJSONObject("grade")
-                mediaOf(it, if (g.optString("gamut") == "S_GAMUT3") Log.SLOG3 else Log.SLOG3_CINE, if (g.optBoolean("expandLevels")) Levels.EXPAND else Levels.AUTO) }
-            // LUTs were always fed S-Log3 / S-Gamut3.Cine then.
-            segments = l.zip(media) { o, m -> Segment(m.id, m.id, 0, m.info?.durationUs ?: -1, Grade.fromJson(o.getJSONObject("grade")).copy(lutSLog3 = true)) }
-            return
+        load()?.let { d ->
+            // Nothing can bring back clips that no timeline uses, because undo starts afresh here.
+            val used = d.used()
+            dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used) it.delete() }
+            // A proxy that is gone, for example after going back to a backup, is made again.
+            history.now = d.copy(media = d.media.filter { it.id in used }.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
+            doc = history.now
         }
-        media = j.getJSONArray("media").let { a -> List(a.length()) { i -> a.getJSONObject(i).let { mediaOf(it, Log.valueOf(it.getString("log")), Levels.valueOf(it.getString("levels"))) } } }
-        segments = j.getJSONArray("segments").let { a -> List(a.length()) { i -> a.getJSONObject(i).let {
-            Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"), Grade.fromJson(it.getJSONObject("grade")), it.optDouble("volume", 1.0).toFloat()) } } }
     }
 
-    operator fun get(id: String?) = media.firstOrNull { it.id == id }
+    private fun load(): Document? {
+        val f = file.baseFile
+        if (!f.exists()) return null
+        fun read(b: ByteArray) = JSONObject(String(b)).let { it to Document.fromJson(it) }
+        return try {
+            val bytes = file.readFully()
+            val (j, d) = read(bytes)
+            // The last file that opened well is the way back if this one is ever damaged. Older formats are kept for good.
+            (if (j.optInt("version") == Document.VERSION) backup else File(dir, "project-before-0.3.json")).writeBytes(bytes)
+            d
+        } catch (e: Exception) {
+            f.renameTo(File(dir, "project-unreadable-${System.currentTimeMillis()}.json"))
+            val d = runCatching { read(backup.readBytes()).second }.getOrNull()
+            notice = "The project could not be opened. ${e.message ?: ""}\n\n" +
+                (if (d != null) "Frame went back to how it was when you last opened the app." else "Frame started a new one.") + " The old file was kept."
+            d
+        }
+    }
+
+    operator fun get(id: String?) = doc[id]
     fun of(s: Segment?) = s?.let { get(it.media) }
 
-    @Synchronized fun edit(change: (List<Media>, List<Segment>) -> Pair<List<Media>, List<Segment>>) {
-        val (m, s) = change(media, segments)
-        media = m
-        // Pieces added before their file was read get their length once it is known.
-        segments = s.map { if (it.outUs < 0) it.copy(outUs = get(it.media)?.info?.durationUs ?: -1) else it }.filter { get(it.media) != null }
-        val j = JSONObject().put("media", JSONArray(media.map { c ->
-            JSONObject().put("id", c.id).put("uri", c.uri).put("name", c.name).put("info", c.info?.toJson())
-                .put("proxy", c.proxy).put("ready", c.ready).put("error", c.error).put("log", c.log.name).put("levels", c.levels.name)
-        })).put("segments", JSONArray(segments.map {
-            JSONObject().put("id", it.id).put("media", it.media).put("in", it.inUs).put("out", it.outUs).put("grade", it.grade.toJson()).put("volume", it.volume.toDouble())
-        }))
-        val out = file.startWrite()
-        try { out.write(j.toString().toByteArray()); file.finishWrite(out) } catch (e: java.io.IOException) { file.failWrite(out) }
+    /** An edit by the person, which undo takes back. */
+    fun change(f: (Document) -> Document) = move { change(f) }
+    /** News about a file, which undo leaves alone. */
+    fun amend(f: (Document) -> Document) { move { amend(f); true } }
+    fun amendMedia(id: String, f: (Media) -> Media) = amend { it.withMedia(id, f) }
+    fun undo() = move { undo() }
+    fun redo() = move { redo() }
+
+    @Synchronized private fun move(f: History.() -> Boolean): Boolean {
+        if (!history.f()) return false
+        doc = history.now
+        writer.execute(::save)
         main.post { listeners.toList().forEach { it() } }
+        return true
     }
 
-    fun editSegments(f: (List<Segment>) -> List<Segment>) = edit { m, s -> m to f(s) }
-    fun updateMedia(id: String, f: (Media) -> Media) = edit { l, s -> l.map { if (it.id == id) f(it) else it } to s }
-
-    /** Forgets files that are on the timeline no more. Only safe when undo cannot bring them back. */
-    fun sweep() {
-        val used = segments.map { it.media }.toSet()
-        val gone = media.filter { it.id !in used }
-        if (gone.isEmpty()) return
-        edit { m, s -> m.filter { it.id in used } to s }
-        gone.forEach { proxyFile(it.id).delete(); thumbFile(it.id).delete() }
+    private fun save() {
+        val d = doc
+        if (d === saved) return // a later change was already written
+        val out = try { file.startWrite() } catch (e: java.io.IOException) { return failed(e) }
+        try { out.write(d.toJson().toString().toByteArray()); file.finishWrite(out); saved = d } catch (e: java.io.IOException) { file.failWrite(out); failed(e) }
     }
+
+    private fun failed(e: java.io.IOException) = main.post { notice = "The project could not be saved. ${e.message ?: ""}"; listeners.toList().forEach { it() } }.let { }
+
+    /** Returns once everything is on disk. */
+    fun flush() { writer.submit(::save).get() }
 
     /** The timeline for playback. Pieces whose file is not ready yet are left out. */
     fun playables(c: Context, segments: List<Segment> = this.segments): List<Playable> {

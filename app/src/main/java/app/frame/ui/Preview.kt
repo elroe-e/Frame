@@ -22,7 +22,7 @@ import javax.microedition.khronos.opengles.GL10
 /** How to draw one piece of the timeline. */
 class PieceView(
     val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
-    val footage: Footage, val grade: Grade, val cube: Cube?,
+    val footage: Footage, val nodes: List<Grade>, val cube: Cube?,
 )
 
 /** Where a picture sits: centred in the canvas, which is centred in the view. */
@@ -53,7 +53,7 @@ class Preview(
     private var drawn = -1
     @Volatile private var active = -1
     @Volatile private var pieces: Map<String, PieceView> = emptyMap()
-    @Volatile private var canvas = 16 to 9
+    @Volatile private var canvas: Pair<Int, Int>? = null
     @Volatile private var matte = -1
 
     init {
@@ -65,7 +65,8 @@ class Preview(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>, matte: Int) {
+    /** Without a [canvas] every piece fills the view by itself. */
+    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>?, matte: Int) {
         pieces = p; this.canvas = canvas; this.matte = matte
         requestRender()
     }
@@ -80,7 +81,7 @@ class Preview(
         val r = r ?: return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        r.grade(p.grade, p.footage, p.cube, 0f, toSurface = false, rotation = p.rotation, pick = true)
+        r.pick(p.nodes, 0, p.footage, p.rotation)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
@@ -139,12 +140,12 @@ class Preview(
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         if (p == null || drawn != i) return
-        val turned = p.rotation % 180 != 0
-        val q = fit(viewW, viewH, canvas, if (turned) p.height to p.width else p.width to p.height)
+        val shape = if (p.rotation % 180 != 0) p.height to p.width else p.width to p.height
+        val q = fit(viewW, viewH, canvas ?: shape, shape)
         GLES30.glViewport(q.left.toInt(), q.top.toInt(), q.width().toInt(), q.height().toInt())
-        r.grade(p.grade, p.footage, p.cube, 1f / 1023, toSurface = true, rotation = p.rotation, matte = matte)
+        r.grade(p.nodes, p.footage, p.cube, 1f / 1023, toSurface = true, rotation = p.rotation, matte = matte)
         small!!.bind()
-        r.grade(p.grade, p.footage, p.cube, 0f, toSurface = false, rotation = p.rotation)
+        r.again(p.nodes, p.footage, p.cube, 0f, toSurface = false)
         pixels.position(0)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, SW, SH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
