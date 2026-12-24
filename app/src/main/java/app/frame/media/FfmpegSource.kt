@@ -1,0 +1,192 @@
+package app.frame.media
+
+import org.bytedeco.ffmpeg.avcodec.AVCodecContext
+import org.bytedeco.ffmpeg.avcodec.AVPacket
+import org.bytedeco.ffmpeg.avformat.AVFormatContext
+import org.bytedeco.ffmpeg.avformat.AVStream
+import org.bytedeco.ffmpeg.avutil.AVChannelLayout
+import org.bytedeco.ffmpeg.avutil.AVDictionary
+import org.bytedeco.ffmpeg.avutil.AVFrame
+import org.bytedeco.ffmpeg.avutil.AVRational
+import org.bytedeco.ffmpeg.global.avcodec.*
+import org.bytedeco.ffmpeg.global.avformat.*
+import org.bytedeco.ffmpeg.global.avutil.*
+import org.bytedeco.ffmpeg.global.swresample.*
+import org.bytedeco.ffmpeg.global.swscale.*
+import org.bytedeco.ffmpeg.swresample.SwrContext
+import org.bytedeco.ffmpeg.swscale.SwsContext
+import org.bytedeco.javacpp.BytePointer
+import org.bytedeco.javacpp.DoublePointer
+import org.bytedeco.javacpp.PointerPointer
+import java.io.Closeable
+import java.io.IOException
+import java.nio.ByteBuffer
+
+private fun Int.check(what: String): Int {
+    if (this >= 0) return this
+    val b = ByteArray(256)
+    av_strerror(this, b, b.size.toLong())
+    throw IOException("$what: ${String(b).trimEnd('\u0000')}")
+}
+
+private val US = AVRational().num(1).den(1_000_000)
+
+/** Opens a stream with FFmpeg. [fd] is an open file descriptor, or -1 to read [path]. The caller keeps the descriptor open. */
+private class Demux(path: String, fd: Int, type: Int) : Closeable {
+    val fmt = AVFormatContext(null)
+    val stream: AVStream
+    val codec: AVCodecContext
+    val packet: AVPacket = av_packet_alloc()
+    val frame: AVFrame = av_frame_alloc()
+    private var draining = false
+
+    init {
+        val opts = AVDictionary(null)
+        if (fd >= 0) av_dict_set(opts, "fd", fd.toString(), 0)
+        avformat_open_input(fmt, if (fd >= 0) "fd:" else path, null, opts).check("Could not open the clip")
+        av_dict_free(opts)
+        avformat_find_stream_info(fmt, null as PointerPointer<*>?).check("Could not read the clip")
+        val i = av_find_best_stream(fmt, type, -1, -1, null as PointerPointer<*>?, 0)
+        if (i < 0) { avformat_close_input(fmt); throw IOException(if (type == AVMEDIA_TYPE_VIDEO) "This file has no video." else "This file has no audio.") }
+        stream = fmt.streams(i)
+        for (k in 0 until fmt.nb_streams()) if (k != i) fmt.streams(k).discard(AVDISCARD_ALL)
+        val dec = avcodec_find_decoder(stream.codecpar().codec_id()) ?: throw IOException("Frame cannot decode this clip's format.")
+        codec = avcodec_alloc_context3(dec)
+        avcodec_parameters_to_context(codec, stream.codecpar())
+        codec.pkt_timebase(stream.time_base())
+        codec.thread_count(if (type == AVMEDIA_TYPE_VIDEO) Runtime.getRuntime().availableProcessors() else 1)
+        avcodec_open2(codec, dec, null as PointerPointer<*>?).check("Could not start the decoder")
+    }
+
+    /** Decodes the next frame into [frame]. False at the end. */
+    fun next(): Boolean {
+        while (true) {
+            val r = avcodec_receive_frame(codec, frame)
+            if (r == 0) return true
+            if (r == AVERROR_EOF) return false
+            if (r != AVERROR_EAGAIN()) r.check("Decoding failed")
+            if (draining) return false
+            val p = av_read_frame(fmt, packet)
+            if (p < 0) {
+                if (p != AVERROR_EOF) p.check("Reading the clip failed")
+                draining = true
+                avcodec_send_packet(codec, null)
+            } else {
+                if (packet.stream_index() == stream.index()) {
+                    val s = avcodec_send_packet(codec, packet)
+                    av_packet_unref(packet)
+                    s.check("Decoding failed")
+                } else av_packet_unref(packet)
+            }
+        }
+    }
+
+    val start get() = stream.start_time().let { if (it == AV_NOPTS_VALUE) 0 else it }
+    fun timeUs() = av_rescale_q(frame.best_effort_timestamp() - start, stream.time_base(), US)
+
+    override fun close() {
+        av_frame_free(frame)
+        av_packet_free(packet)
+        avcodec_free_context(codec)
+        avformat_close_input(fmt)
+    }
+}
+
+/** Decodes any camera file, including the 4:2:2 formats phones often have no hardware decoder for. */
+class FfmpegSource(path: String, fd: Int = -1) : Closeable {
+    private val d = Demux(path, fd, AVMEDIA_TYPE_VIDEO)
+    private var sws: SwsContext? = null
+    private var converted: AVFrame? = null
+    val info: VideoInfo
+
+    init {
+        val c = d.codec
+        val par = d.stream.codecpar()
+        val pix = av_pix_fmt_desc_get(c.pix_fmt()) ?: throw IOException("This clip has an unknown pixel format.")
+        val rate = av_guess_frame_rate(d.fmt, d.stream, null)
+        val hasAudio = av_find_best_stream(d.fmt, AVMEDIA_TYPE_AUDIO, -1, -1, null as PointerPointer<*>?, 0) >= 0
+        info = VideoInfo(
+            c.width(), c.height(), if (rate.num() > 0) rate.num().toDouble() / rate.den() else 25.0,
+            if (d.fmt.duration() > 0) d.fmt.duration() else 0,
+            avcodec_get_name(par.codec_id()).string.let { if (it == "hevc") "H.265" else if (it == "h264") "H.264" else it },
+            pix.comp(0).depth(),
+            when (pix.log2_chroma_w().toInt() to pix.log2_chroma_h().toInt()) { (1 to 1) -> "4:2:0"; (1 to 0) -> "4:2:2"; else -> "4:4:4" },
+            c.color_range() == AVCOL_RANGE_JPEG, c.colorspace() == AVCOL_SPC_BT2020_NCL, rotation(), hasAudio,
+        )
+    }
+
+    private fun rotation(): Int {
+        val par = d.stream.codecpar()
+        val sd = av_packet_side_data_get(par.coded_side_data(), par.nb_coded_side_data(), AV_PKT_DATA_DISPLAYMATRIX) ?: return 0
+        val deg = -av_display_rotation_get(org.bytedeco.javacpp.IntPointer(sd.data()))
+        return if (deg.isNaN()) 0 else ((Math.round(deg / 90) * 90).toInt() % 360 + 360) % 360
+    }
+
+    fun next(): Planes? {
+        if (!d.next()) return null
+        val time = d.timeUs()
+        var f = d.frame
+        when (f.format()) {
+            AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE -> {}
+            else -> f = convert(f)
+        }
+        val desc = av_pix_fmt_desc_get(f.format())
+        val sx = 1 shl desc.log2_chroma_w().toInt()
+        val sy = 1 shl desc.log2_chroma_h().toInt()
+        return Planes(f.width(), f.height(), desc.comp(0).depth(), sx, sy, Array(3) { i ->
+            val rows = if (i == 0) f.height() else (f.height() + sy - 1) / sy
+            BytePointer(f.data(i)).capacity(f.linesize(i).toLong() * rows).asByteBuffer() as ByteBuffer
+        }, IntArray(3) { f.linesize(it) }, time)
+    }
+
+    private fun convert(f: AVFrame): AVFrame {
+        val out = converted ?: av_frame_alloc().also {
+            it.format(AV_PIX_FMT_YUV422P10LE).width(f.width()).height(f.height())
+            av_frame_get_buffer(it, 0).check("Out of memory")
+            sws = sws_getContext(f.width(), f.height(), f.format(), f.width(), f.height(), AV_PIX_FMT_YUV422P10LE,
+                SWS_BICUBIC or SWS_ACCURATE_RND, null, null, null as DoublePointer?)
+            // Keep the code values as they are: same matrix and range on both sides.
+            val coef = sws_getCoefficients(if (info.bt2020) SWS_CS_BT2020 else SWS_CS_ITU709)
+            val r = if (info.fullRange) 1 else 0
+            sws_setColorspaceDetails(sws, coef, r, coef, r, 0, 1 shl 16, 1 shl 16)
+            converted = it
+        }
+        sws_scale(sws, f.data(), f.linesize(), 0, f.height(), out.data(), out.linesize())
+        return out
+    }
+
+    override fun close() {
+        sws?.let { sws_freeContext(it) }
+        converted?.let { av_frame_free(it) }
+        d.close()
+    }
+}
+
+/** Reads a clip's sound as 48 kHz stereo 16-bit PCM, whatever the camera recorded. */
+object FfmpegAudio {
+    const val RATE = 48_000
+
+    fun read(path: String, fd: Int, onChunk: (ByteArray) -> Unit) {
+        Demux(path, fd, AVMEDIA_TYPE_AUDIO).use { d ->
+            val stereo = AVChannelLayout()
+            av_channel_layout_default(stereo, 2)
+            val swr = SwrContext(null)
+            swr_alloc_set_opts2(swr, stereo, AV_SAMPLE_FMT_S16, RATE, d.codec.ch_layout(), d.codec.sample_fmt(), d.codec.sample_rate(), 0, null)
+                .check("Could not read the sound")
+            swr_init(swr).check("Could not read the sound")
+            var out = BytePointer(1L)
+            fun pull(from: AVFrame?) {
+                val n = from?.nb_samples() ?: 0
+                val room = swr_get_out_samples(swr, n)
+                if (room <= 0) return
+                if (out.capacity() < room * 4L) { out.deallocate(); out = BytePointer(room * 4L) }
+                val got = swr_convert(swr, PointerPointer<BytePointer>(1L).put(0, out), room, from?.extended_data(), n).check("Could not read the sound")
+                if (got > 0) onChunk(ByteArray(got * 4).also { out.position(0).get(it) })
+            }
+            while (d.next()) pull(d.frame)
+            pull(null)
+            swr_free(swr)
+            out.deallocate()
+        }
+    }
+}

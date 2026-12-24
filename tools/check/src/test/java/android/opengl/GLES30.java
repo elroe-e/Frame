@@ -1,0 +1,57 @@
+package android.opengl;
+
+import java.nio.*;
+import org.lwjgl.opengles.*;
+import org.lwjgl.system.MemoryUtil;
+
+/** Desktop stand-in for Android's GL bindings, so the app's real Renderer runs on Mesa in tests. */
+public class GLES30 {
+    public static int glCreateProgram() { return org.lwjgl.opengles.GLES30.glCreateProgram(); }
+    public static int glCreateShader(int t) { return org.lwjgl.opengles.GLES30.glCreateShader(t); }
+    public static void glShaderSource(int s, String src) { org.lwjgl.opengles.GLES30.glShaderSource(s, src); }
+    public static void glCompileShader(int s) { org.lwjgl.opengles.GLES30.glCompileShader(s); }
+    public static void glGetShaderiv(int s, int p, int[] o, int i) { o[i] = org.lwjgl.opengles.GLES30.glGetShaderi(s, p); }
+    public static String glGetShaderInfoLog(int s) { return org.lwjgl.opengles.GLES30.glGetShaderInfoLog(s); }
+    public static void glAttachShader(int p, int s) { org.lwjgl.opengles.GLES30.glAttachShader(p, s); }
+    public static void glDeleteShader(int s) { org.lwjgl.opengles.GLES30.glDeleteShader(s); }
+    public static void glLinkProgram(int p) { org.lwjgl.opengles.GLES30.glLinkProgram(p); }
+    public static void glGetProgramiv(int s, int p, int[] o, int i) { o[i] = org.lwjgl.opengles.GLES30.glGetProgrami(s, p); }
+    public static String glGetProgramInfoLog(int s) { return org.lwjgl.opengles.GLES30.glGetProgramInfoLog(s); }
+    public static int glGetUniformLocation(int p, String n) { return org.lwjgl.opengles.GLES30.glGetUniformLocation(p, n); }
+    public static void glUniform1f(int l, float a) { org.lwjgl.opengles.GLES30.glUniform1f(l, a); }
+    public static void glUniform2f(int l, float a, float b) { org.lwjgl.opengles.GLES30.glUniform2f(l, a, b); }
+    public static void glUniform3f(int l, float a, float b, float c) { org.lwjgl.opengles.GLES30.glUniform3f(l, a, b, c); }
+    public static void glUniform1i(int l, int a) { org.lwjgl.opengles.GLES30.glUniform1i(l, a); }
+    public static void glUniform2i(int l, int a, int b) { org.lwjgl.opengles.GLES30.glUniform2i(l, a, b); }
+    public static void glUniformMatrix3fv(int l, int n, boolean t, float[] v, int o) { org.lwjgl.opengles.GLES30.glUniformMatrix3fv(l, t, v); }
+    public static void glUseProgram(int p) { org.lwjgl.opengles.GLES30.glUseProgram(p); }
+    public static void glTexStorage2D(int t, int l, int f, int w, int h) { org.lwjgl.opengles.GLES30.glTexStorage2D(t, l, f, w, h); }
+    public static void glGenFramebuffers(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glGenFramebuffers(v); }
+    public static void glBindFramebuffer(int t, int f) { org.lwjgl.opengles.GLES30.glBindFramebuffer(t, f); }
+    public static void glFramebufferTexture2D(int a, int b, int c, int d, int e) { org.lwjgl.opengles.GLES30.glFramebufferTexture2D(a, b, c, d, e); }
+    public static int glCheckFramebufferStatus(int t) { return org.lwjgl.opengles.GLES30.glCheckFramebufferStatus(t); }
+    public static void glViewport(int a, int b, int c, int d) { org.lwjgl.opengles.GLES30.glViewport(a, b, c, d); }
+    public static void glDeleteFramebuffers(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glDeleteFramebuffers(v); }
+    public static void glDeleteTextures(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glDeleteTextures(v); }
+    public static void glGenTextures(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glGenTextures(v); }
+    public static void glBindTexture(int t, int i) { org.lwjgl.opengles.GLES30.glBindTexture(t, i); }
+    public static void glTexParameteri(int t, int p, int v) { org.lwjgl.opengles.GLES30.glTexParameteri(t, p, v); }
+    public static String glGetString(int n) { return org.lwjgl.opengles.GLES30.glGetString(n); }
+    public static void glGenVertexArrays(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glGenVertexArrays(v); }
+    public static void glBindVertexArray(int v) { org.lwjgl.opengles.GLES30.glBindVertexArray(v); }
+    public static void glDisable(int c) { org.lwjgl.opengles.GLES30.glDisable(c); }
+    public static void glDrawArrays(int m, int f, int c) { org.lwjgl.opengles.GLES30.glDrawArrays(m, f, c); }
+    public static void glActiveTexture(int t) { org.lwjgl.opengles.GLES30.glActiveTexture(t); }
+    public static void glPixelStorei(int p, int v) { org.lwjgl.opengles.GLES30.glPixelStorei(p, v); }
+    public static void glTexSubImage2D(int a, int b, int c, int d, int w, int h, int f, int t, Buffer p) {
+        org.lwjgl.opengles.GLES30.nglTexSubImage2D(a, b, c, d, w, h, f, t, address(p));
+    }
+    public static void glTexImage3D(int a, int b, int c, int w, int h, int d, int e, int f, int t, Buffer p) {
+        org.lwjgl.opengles.GLES30.nglTexImage3D(a, b, c, w, h, d, e, f, t, address(p));
+    }
+    public static void glUniform4f(int l, float a, float b, float c, float d) { org.lwjgl.opengles.GLES30.glUniform4f(l, a, b, c, d); }
+    public static void glGetIntegerv(int p, int[] v, int o) { org.lwjgl.opengles.GLES30.glGetIntegerv(p, v); }
+    private static long address(Buffer b) {
+        return b instanceof FloatBuffer ? MemoryUtil.memAddress((FloatBuffer) b) : MemoryUtil.memAddress((ByteBuffer) b);
+    }
+}

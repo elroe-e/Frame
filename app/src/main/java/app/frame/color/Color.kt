@@ -1,0 +1,138 @@
+package app.frame.color
+
+import kotlin.math.log10
+import kotlin.math.pow
+
+/** Sony S-Log3. `x` is the 10-bit code value divided by 1023; linear 0.18 is mid grey (code 420). */
+object SLog3 {
+    const val BLACK = 95f / 1023f
+    const val GREY = 420f / 1023f
+
+    fun decode(x: Double): Double =
+        if (x >= 171.2102946929 / 1023.0) 10.0.pow((x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01
+        else (x * 1023.0 - 95.0) * 0.01125 / (171.2102946929 - 95.0)
+
+    fun encode(l: Double): Double =
+        if (l >= 0.01125) (420.0 + log10((l + 0.01) / 0.19) * 261.5) / 1023.0
+        else (l * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0
+}
+
+/** Row-major 3x3 matrix. */
+class Mat3(val m: DoubleArray) {
+    operator fun times(o: Mat3) = Mat3(DoubleArray(9) { i ->
+        (0..2).sumOf { k -> m[i / 3 * 3 + k] * o.m[k * 3 + i % 3] }
+    })
+
+    operator fun times(v: DoubleArray) = DoubleArray(3) { r -> (0..2).sumOf { m[r * 3 + it] * v[it] } }
+
+    fun inverse(): Mat3 {
+        val (a, b, c) = m
+        val d = m[3]; val e = m[4]; val f = m[5]; val g = m[6]; val h = m[7]; val i = m[8]
+        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        return Mat3(doubleArrayOf(
+            e * i - f * h, c * h - b * i, b * f - c * e,
+            f * g - d * i, a * i - c * g, c * d - a * f,
+            d * h - e * g, b * g - a * h, a * e - b * d,
+        ).map { it / det }.toDoubleArray())
+    }
+
+    /** Column-major floats, the layout OpenGL expects. */
+    fun gl() = FloatArray(9) { m[it % 3 * 3 + it / 3].toFloat() }
+
+    companion object {
+        fun diag(v: DoubleArray) = Mat3(doubleArrayOf(v[0], 0.0, 0.0, 0.0, v[1], 0.0, 0.0, 0.0, v[2]))
+    }
+}
+
+enum class Gamut(val label: String, vararg p: Double) {
+    S_GAMUT3_CINE("S-Gamut3.Cine", .766, .275, .225, .800, .089, -.087),
+    S_GAMUT3("S-Gamut3", .730, .280, .140, .855, .100, -.050),
+    REC709("Rec.709", .640, .330, .300, .600, .150, .060);
+
+    /** Linear RGB to XYZ, D65 white. */
+    val toXyz: Mat3 = run {
+        val cols = Mat3(doubleArrayOf(
+            p[0], p[2], p[4],
+            p[1], p[3], p[5],
+            1 - p[0] - p[1], 1 - p[2] - p[3], 1 - p[4] - p[5],
+        ))
+        cols * Mat3.diag(cols.inverse() * D65)
+    }
+
+    fun to(o: Gamut) = o.toXyz.inverse() * toXyz
+}
+
+private val D65 = doubleArrayOf(.3127 / .3290, 1.0, (1 - .3127 - .3290) / .3290)
+
+private val CAT02 = Mat3(doubleArrayOf(.7328, .4296, -.1624, -.7036, 1.6975, .0061, .0030, .0136, .9834))
+
+/** White balance as a CAT02 adaptation in XYZ. temp is in mireds (+ warmer), tint is + magenta. */
+fun whiteBalance(temp: Double, tint: Double): Mat3 {
+    // Krystek's approximation of the Planckian locus in CIE 1960 uv.
+    fun locus(mired: Double): Pair<Double, Double> {
+        val t = 1e6 / mired
+        return (.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t) / (1 + 8.42420235e-4 * t + 7.08145163e-7 * t * t) to
+            (.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t * t) / (1 - 2.89741816e-5 * t + 1.61456053e-7 * t * t)
+    }
+    val d = -2 * .3127 + 12 * .3290 + 3
+    val base = locus(1e6 / 6504)
+    val src = locus(1e6 / 6504 - temp)
+    val u = 4 * .3127 / d + src.first - base.first - .763 * tint // across the locus, towards green
+    val v = 6 * .3290 / d + src.second - base.second + .646 * tint
+    val n = 2 * u - 8 * v + 4
+    val x = 3 * u / n
+    val y = 2 * v / n
+    val from = CAT02 * doubleArrayOf(x / y, 1.0, (1 - x - y) / y)
+    val to = CAT02 * D65
+    return CAT02.inverse() * Mat3.diag(DoubleArray(3) { to[it] / from[it] }) * CAT02
+}
+
+/** Built-in Rec.709 look: a filmic curve that maps mid grey to 0.11 and linear 16 (6.5 stops over grey) to 1.0. */
+object Tone {
+    const val POWER = 1.2
+    val S: Double
+    val SCALE: Double
+
+    init {
+        fun scale(s: Double) = ((16 + s) / 16).pow(POWER)
+        var lo = .01; var hi = 20.0
+        repeat(60) {
+            val s = (lo + hi) / 2
+            if (scale(s) * (.18 / (.18 + s)).pow(POWER) > .11) lo = s else hi = s
+        }
+        S = lo; SCALE = scale(lo)
+    }
+}
+
+/**
+ * Turns stored YUV samples, normalised to 0..1, into S-Log3 code values.
+ *
+ * S-Log3 is defined on the 10-bit code value itself (grey = 420), so a clip flagged as video range must NOT be
+ * stretched to full range: luma 420 is grey either way. [expand] is only for our own proxies, which store the code
+ * values as ordinary video-range RGB.
+ */
+class YuvToCode(fullRange: Boolean, bt2020: Boolean, depth: Int, expand: Boolean) {
+    val matrix: Mat3
+    val offset: DoubleArray
+
+    /** Added after the matrix. */
+    val add: Double
+
+    init {
+        val max = ((1 shl depth) - 1).toDouble()
+        val u = (1 shl (depth - 8)).toDouble()
+        val kr = if (bt2020) .2627 else .2126
+        val kb = if (bt2020) .0593 else .0722
+        val kg = 1 - kr - kb
+        val back = if (fullRange || expand) 1.0 else 219 * u / max
+        val ys = if (fullRange) 1.0 else max / (219 * u) * back
+        val cs = if (fullRange) 1.0 else max / (224 * u) * back
+        offset = doubleArrayOf(if (fullRange) 0.0 else 16 * u / max, 128 * u / max, 128 * u / max)
+        add = if (fullRange || expand) 0.0 else 16 * u / max
+        matrix = Mat3(doubleArrayOf(
+            ys, 0.0, cs * 2 * (1 - kr),
+            ys, -cs * 2 * (1 - kb) * kb / kg, -cs * 2 * (1 - kr) * kr / kg,
+            ys, cs * 2 * (1 - kb), 0.0,
+        ))
+    }
+}
