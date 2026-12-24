@@ -23,10 +23,11 @@ import app.frame.SoundLink
 import app.frame.newId
 import app.frame.R
 import app.frame.Segment
-import app.frame.starts
 import app.frame.color.Grade
 import app.frame.color.Look
 import app.frame.color.YuvToCode
+import app.frame.gl.Compositor
+import app.frame.visible
 import app.frame.gl.GlContext
 import app.frame.gl.Renderer
 import app.frame.gl.Target
@@ -82,7 +83,7 @@ object Jobs {
 
     /** New files are looked at first, because everything else waits for that, and scrubbing frames come last. */
     internal fun next(): Job? = synchronized(waiting) {
-        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it !is Strip } ?: waiting.firstOrNull()
+        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it is Strip && it.media == urgent } ?: waiting.firstOrNull { it !is Strip } ?: waiting.firstOrNull()
         if (j == null) running = false else waiting -= j
         j.also { current = it }
     }
@@ -98,6 +99,8 @@ object Jobs {
 
     /** Clips whose scrubbing frames exist or cannot be made. */
     private val stripped = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** The clip someone is trying to scrub over right now. */
+    @Volatile var urgent: String? = null
     internal fun stripDone(id: String) { stripped += id }
 
     /** Known clips whose proxy could not be made, so that it is not tried over and over. */
@@ -275,7 +278,11 @@ private fun small(r: Renderer, m: Media, side: Int): Bitmap {
     return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(b) }
 }
 
-private fun Bitmap.save(to: File) = to.outputStream().use { compress(Bitmap.CompressFormat.JPEG, 85, it) }
+private fun Bitmap.save(to: File) {
+    val part = File(to.path + ".part") // so that nobody reads half a file
+    part.outputStream().use { compress(Bitmap.CompressFormat.JPEG, 85, it) }
+    part.renameTo(to)
+}
 
 /** The camera's own notes, which Sony stores as XML near the end of the file. */
 private fun cameraNotes(c: Context, uri: String): String = open(c, uri).use { fd ->
@@ -324,23 +331,29 @@ private fun prepare(c: Context, project: Project, m: Media, side: Int, progress:
     project.amendMedia(m.id) { it.copy(proxy = true, proxySide = side, ready = true) }
 }
 
-const val STRIP = 10
+/** Frames for scrubbing over a thumbnail, and how many stand in a row. */
+const val STRIP = 40
+const val STRIP_ROW = 8
 
-private fun strip(c: Context, project: Project, m: Media, progress: (Float) -> Unit) = reading(c, m) { s ->
-    GlContext(null, false).use {
-        val r = Renderer()
-        var all: Bitmap? = null
-        for (k in 0 until STRIP) {
-            progress(k / STRIP.toFloat())
-            r.load(s.keyframe(s.info.durationUs * k / STRIP) ?: continue, cameraYuv(s.info))
-            val b = small(r, m, 240)
-            val into = all ?: Bitmap.createBitmap(b.width * STRIP, b.height, Bitmap.Config.ARGB_8888).also { all = it }
-            // Later frames stand in for any that cannot be read.
-            android.graphics.Canvas(into).run { for (n in k until STRIP) drawBitmap(b, n * b.width.toFloat(), 0f, null) }
+private fun strip(c: Context, project: Project, m: Media, progress: (Float) -> Unit) {
+    // A proxy is far quicker to read than the camera file.
+    val fd = if (m.proxy) ParcelFileDescriptor.open(project.proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) else open(c, m.uri)
+    fd.use { FfmpegSource("", fd.fd).use { s ->
+        val yuv = if (m.proxy) PROXY_YUV else cameraYuv(s.info)
+        GlContext(null, false).use {
+            val r = Renderer()
+            var all: Bitmap? = null
+            s.spread(STRIP) { k, f ->
+                progress(k / STRIP.toFloat())
+                r.load(f, yuv)
+                val b = small(r, m, 240)
+                val into = all ?: Bitmap.createBitmap(b.width * STRIP_ROW, b.height * (STRIP / STRIP_ROW), Bitmap.Config.ARGB_8888).also { all = it }
+                // Each frame also fills the places after it, in case those cannot be read.
+                android.graphics.Canvas(into).run { for (n in k until STRIP) drawBitmap(b, (n % STRIP_ROW) * b.width.toFloat(), (n / STRIP_ROW) * b.height.toFloat(), null) }
+            }
+            all?.save(project.stripFile(m.id))
         }
-        all?.save(project.stripFile(m.id))
-        Unit
-    }
+    } }
 }
 
 private fun sync(c: Context, project: Project, clips: List<String>, progress: (Float) -> Unit): String {
@@ -398,52 +411,63 @@ private fun copy(c: Context, from: Uri, to: Uri, progress: (Float) -> Unit): Str
     else "Do not erase the card. ${r.wrong.size} of ${r.files} files did not copy correctly:\n\n${r.wrong.take(12).joinToString("\n")}"
 }
 
-/** The picture size of the finished video before scaling: that of the first clip, as it is meant to be seen. */
-fun canvas(i: VideoInfo) = if (i.rotation % 180 != 0) i.height to i.width else i.width to i.height
+/** One piece being exported: its file, open at the right place, and the color engine that holds its current frame. */
+private class Reel(c: Context, val s: Segment, val m: Media, val r: Renderer) : java.io.Closeable {
+    private val fd = open(c, m.uri)
+    private val src = try { FfmpegSource("", fd.fd) } catch (e: Throwable) { fd.close(); throw e }
+    private val yuv = cameraYuv(src.info)
+    private val half = (500_000 / src.info.fps).toLong()
+    private var next: Planes? = null
+    private var at = Long.MIN_VALUE
+
+    /** Loads the frame nearest to a timeline time: the same one again if the clip runs slower than the timeline. */
+    fun show(us: Long) {
+        val t = s.inUs + us - s.startUs
+        // Hidden for a while: jump instead of decoding everything in between.
+        if (at == Long.MIN_VALUE || t - at > 2_000_000) {
+            src.seek(t)
+            r.load(src.next() ?: throw IOException("${m.name} could not be read at the cut."), yuv)
+            next = src.next()
+        }
+        at = t
+        while (true) { val f = next?.takeIf { it.timeUs <= t + half } ?: break; r.load(f, yuv); next = src.next() }
+    }
+    override fun close() { src.close(); fd.close() }
+}
 
 /** Draws the whole edit, reading every frame from the original files. Returns false if the result is only 8-bit. */
-private fun renderTimeline(c: Context, project: Project, segments: List<Segment>, w: Int, h: Int, fps: Double, out: java.io.FileDescriptor, bitrate: Int, audio: Aac?, progress: (Float) -> Unit): Boolean {
-    val total = segments.sumOf { it.lengthUs }.coerceAtLeast(1)
-    val starts = segments.starts()
-    fun time(n: Long) = Math.round(n * 1e6 / fps)
-    VideoWriter(out, w, h, fps, bitrate, 1f, audio).use { v ->
+private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, w: Int, h: Int, out: java.io.FileDescriptor, bitrate: Int, audio: Aac?, progress: (Float) -> Unit): Boolean {
+    val line = d.timeline
+    val total = line.endUs.coerceAtLeast(1)
+    VideoWriter(out, w, h, line.rate.fps, bitrate, 1f, audio).use { v ->
         GlContext(v.surface, v.tenBit).use { gl ->
-            val r = Renderer()
-            var n = 0L
-            segments.forEachIndexed { k, s ->
-                val m = project.of(s) ?: throw IOException("A clip is missing from the project.")
-                val nodes = s.nodes.map { it.grade }
-                val g = nodes.last()
-                val cube = if (g.look == Look.LUT) project.cube(g.lut) ?: throw IOException("The LUT \"${g.lut}\" is missing.") else null
-                val end = starts[k] + s.lengthUs
-                if (time(n) < end) reading(c, m) { src ->
-                    val i = src.info
-                    val yuv = cameraYuv(i)
-                    val half = (500_000 / i.fps).toLong()
-                    val (iw, ih) = canvas(m.info ?: i)
-                    val z = minOf(w.toDouble() / iw, h.toDouble() / ih)
-                    val pw = Math.round(iw * z).toInt(); val ph = Math.round(ih * z).toInt()
-                    src.seek(s.inUs)
-                    var f = src.next() ?: throw IOException("${m.name} could not be read at the cut.")
-                    r.load(f, yuv)
-                    var more: Planes? = src.next()
-                    // Whichever source frame is nearest to each output time; the same frame again if the clip runs slower.
-                    while (time(n) < end) {
-                        val t = s.inUs + time(n) - starts[k]
-                        while (more != null && more.timeUs <= t + half) { f = more; r.load(f, yuv); more = src.next() }
-                        gl.bind(w, h)
-                        if (pw != w || ph != h) {
-                            GLES30.glClearColor(0f, 0f, 0f, 1f)
-                            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-                            GLES30.glViewport((w - pw) / 2, (h - ph) / 2, pw, ph)
-                        }
-                        r.grade(nodes, m.footage, cube, 1f / 1023, rotation = m.info?.rotation ?: i.rotation)
-                        v.check()
-                        gl.present(time(n))
-                        progress((time(n).toFloat() / total).coerceIn(0f, 1f))
-                        n++
+            val first = Renderer(); val mixer = Compositor()
+            // Engines are used again by later pieces, because each one holds a lot of graphics memory.
+            val spare = arrayListOf(first)
+            val reels = LinkedHashMap<String, Reel>()
+            try {
+                var n = 0L
+                while (line.rate.us(n) < total) {
+                    val t = line.rate.us(n)
+                    val now = d.visible(t)
+                    reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
+                    val pictures = now.map { s ->
+                        val m = d[s.media] ?: throw IOException("A clip is missing from the project.")
+                        val g = s.nodes.last().grade
+                        val cube = if (g.look == Look.LUT) project.cube(g.lut) ?: throw IOException("The LUT \"${g.lut}\" is missing.") else null
+                        val reel = reels.getOrPut(s.id) { Reel(c, s, m, spare.removeLastOrNull() ?: Renderer(first)) }
+                        reel.show(t)
+                        app.frame.gl.Picture(reel.r, s.nodes.map { it.grade }, m.footage, cube, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend)
                     }
+                    gl.bind(w, h)
+                    mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)
+                    v.check()
+                    gl.present(t)
+                    progress((t.toFloat() / total).coerceIn(0f, 1f))
+                    n++
                 }
+            } finally {
+                reels.values.forEach { it.close() }
             }
             v.finish()
         }
@@ -452,14 +476,14 @@ private fun renderTimeline(c: Context, project: Project, segments: List<Segment>
 }
 
 private fun export(c: Context, project: Project, side: Int, progress: (Float) -> Unit): String {
-    val segments = project.segments.filter { it.lengthUs > 0 }
-    val firstMedia = project.of(segments.firstOrNull()) ?: throw IOException("The timeline is empty.")
-    val info = firstMedia.info!!
-    val (cw, ch) = canvas(info)
-    val k = minOf(1.0, side.toDouble() / minOf(cw, ch))
-    val w = even(cw * k); val h = even(ch * k)
+    val d = project.document
+    val line = d.timeline
+    if (line.endUs == 0L) throw IOException("The timeline is empty.")
+    if (line.width == 0) throw IOException("There is no picture on the timeline.")
+    val k = minOf(1.0, side.toDouble() / minOf(line.width, line.height))
+    val w = even(line.width * k); val h = even(line.height * k)
     val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date())
-    val name = firstMedia.name.substringBeforeLast('.') + "_graded_$stamp.mp4"
+    val name = line.name.replace(Regex("[\\\\/:*?\"<>|]"), "_") + "_$stamp.mp4"
     val store = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     val uri = c.contentResolver.insert(store, ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, name)
@@ -470,11 +494,10 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
     try {
         val began = android.os.SystemClock.elapsedRealtime()
         progress(0f)
-        val items = project.playables(c)
-        if (items.size != segments.size) throw IOException("Some clips are still being prepared.")
-        val audio = if (items.any { it.sound != null && it.volume > 0 }) AacEncoder.encode { push -> timelineSound(items, 0) { push(it); progress(0f); true } } else null
-        val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (info.fps / 30).coerceAtLeast(1.0)).toInt()
-        val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, segments, w, h, info.fps, it.fileDescriptor, bitrate, audio, progress) }
+        val sounds = project.playables(c, line).second
+        val audio = if (sounds.any { it.volume > 0 }) AacEncoder.encode { push -> timelineSound(sounds, 0, line.endUs) { push(it); progress(0f); true } } else null
+        val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (line.rate.fps / 30).coerceAtLeast(1.0)).toInt()
+        val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, d, w, h, it.fileDescriptor, bitrate, audio, progress) }
         c.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
         val took = (android.os.SystemClock.elapsedRealtime() - began) / 1000
         return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)"

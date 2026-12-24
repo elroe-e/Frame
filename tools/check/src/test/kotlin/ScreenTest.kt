@@ -14,6 +14,8 @@ import app.frame.Bin
 import app.frame.Filter
 import app.frame.Take
 import app.frame.ui.*
+import app.frame.Marker
+import app.frame.onTop
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -86,20 +88,31 @@ class ScreenTest {
             find(a, "Undo").performClick(); idle(); assertEquals(0f, g(0).lift.master); assertTrue(g(0).gain.x > 0)
             find(a, "Redo").performClick(); idle(); assertTrue(g(0).lift.master < 0)
 
-            // Timeline: move the playhead 1 s in, split, and both halves keep the grade.
-            val t = all(a.window.decorView).filterIsInstance<Track>().first(); val s = 60 * a.resources.displayMetrics.density
+            // The slim timeline: move the playhead 1 s in, split, and both halves keep the grade.
+            val t = all(a.window.decorView).filterIsInstance<TimelineView>().first { it.isShown }; val s = 60 * a.resources.displayMetrics.density; val d = a.resources.displayMetrics.density
             drag(t, t.width * .7f, 80f, t.width * .7f - s, 80f)
             find(a, "Split at the playhead").performClick(); idle()
-            assertEquals(3, p.segments.size); assertEquals(1_000_000.0, p.segments[0].outUs.toDouble(), 41_000.0); assertEquals(p.segments[0].outUs, p.segments[1].inUs); assertEquals(g(0), g(1))
+            assertEquals(3, p.segments.size); assertEquals(1_000_000L, p.segments[0].outUs); assertEquals(p.segments[0].outUs, p.segments[1].inUs); assertEquals(g(0), g(1))
             find(a, "Edit page").performClick(); idle(); shot(a, "edit")
-            // The playhead now selects the second half. Pull its end in by half a second.
-            val edge = t.width / 2f + 2 * s
-            drag(t, edge, 80f, edge - s / 2, 80f); idle()
-            assertEquals(2_500_000.0, p.segments[1].outUs.toDouble(), 41_000.0); assertEquals(1_000_000.0, p.segments[1].inUs.toDouble(), 41_000.0)
-            tab(a, "Move later"); idle(); assertEquals(listOf("a", "b", "a"), p.segments.map { it.media })
-            find(a, "Delete this piece").performClick(); idle(); assertEquals(listOf("a", "b"), p.segments.map { it.media })
+            // The full one: choose the second half with a tap and pull its end in by half a second. Everything after it follows.
+            val f = all(a.window.decorView).filterIsInstance<TimelineView>().first { it.isShown }; val mid = (38 * d + f.width) / 2; val v1 = 40 * d; val a1 = 85 * d
+            fun x(sec: Double) = mid + ((sec - 1.0) * s).toFloat() // the playhead is at 1 s
+            f.dispatchTouchEvent(MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x(2.0), v1, 0)); f.dispatchTouchEvent(MotionEvent.obtain(0L, 20L, MotionEvent.ACTION_UP, x(2.0), v1, 0)); idle()
+            assertEquals("the sound is chosen too", 2, f.chosen.size); assertTrue(p.segments[1].id in f.chosen); shot(a, "edit-chosen")
+            drag(f, x(3.0) - 5, v1, x(3.0) - 5 - s / 2, v1); idle()
+            assertEquals(2_520_000L, p.segments[1].outUs); assertEquals(2_520_000L, p.segments[2].startUs); assertEquals(p.segments.map { it.endUs }, p.document.timeline.audio[0].items.map { it.endUs })
+            tab(a, "Later"); idle(); assertEquals(listOf("a", "b", "a"), p.segments.map { it.media })
+            find(a, "Delete this piece").performClick(); idle(); assertEquals(listOf("a", "b"), p.segments.map { it.media }); assertTrue(f.chosen.isEmpty())
             find(a, "Undo").performClick(); idle(); assertEquals(3, p.segments.size)
             find(a, "Undo").performClick(); idle(); assertEquals(listOf("a", "a", "b"), p.segments.map { it.media })
+            // Hold the last clip and drag it up: it makes a track of its own, and the whole drag is one step.
+            val was = p.document
+            f.dispatchTouchEvent(MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x(3.2), v1, 0)); Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500))
+            for (k in 1..5) f.dispatchTouchEvent(MotionEvent.obtain(0L, 500L + k * 16, MotionEvent.ACTION_MOVE, x(3.2) - s * k / 5, v1 - 30 * d * k / 5, 0))
+            shot(a, "edit-moving"); f.dispatchTouchEvent(MotionEvent.obtain(0L, 600L, MotionEvent.ACTION_UP, x(3.2) - s, v1 - 30 * d, 0)); idle()
+            assertEquals(2, p.document.timeline.video.size); assertEquals("b", p.document.timeline.video[1].items.single().media); shot(a, "edit-tracks")
+            tab(a, "Marker"); idle(); assertEquals(1, p.document.timeline.markers.size)
+            find(a, "Undo").performClick(); find(a, "Undo").performClick(); idle(); assertEquals(was, p.document)
 
             find(a, "Color page").performClick(); tab(a, "Adjust"); val e = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Exposure") }; drag(e, 300f, 90f, 500f, 92f)
             shot(a, "adjust")
@@ -137,18 +150,18 @@ class ScreenTest {
             p.change { Document(listOf(Media("a", "u", "C1070.MP4", info(3840, 2160, 25.0, 3.0, "H.265", "4:2:2", true), ready = true),
                 Media("b", "u", "20261219_081917.mp4", info(3840, 2160, 24.0, 6.0, "H.265", "4:2:0", false, 90), ready = true, log = Log.SAMSUNG))).withSegments(listOf(Segment("s1", "a"), Segment("s2", "b"))) }
             idle(); fakeScopes(a)
-            val t = all(a.window.decorView).filterIsInstance<Track>().first(); val s = 60 * a.resources.displayMetrics.density
+            val t = all(a.window.decorView).filterIsInstance<TimelineView>().first { it.isShown }; val s = 60 * a.resources.displayMetrics.density
             val m = all(a.window.decorView).filterIsInstance<ShapeView>().first()
             tab(a, "Masks"); tab(a, "+ Mask"); idle(); val wide = m.picture.width()
             assertEquals("a wide clip spans the screen", m.width.toFloat(), wide, 2f)
             drag(t, t.width * .7f, 80f, t.width * .7f - 4 * s, 80f); idle(); tab(a, "+ Mask"); idle(); shot(a, "upright")
             assertTrue("${m.picture} in ${m.width}x${m.height}", m.picture.width() > m.width * .5f); assertTrue("the timeline stays in reach", t.isShown); tab(a, "Wheels"); idle(); shot(a, "upright-wheels"); tab(a, "Masks"); idle()
             // Every page gives the clip all the room there is, and two fingers enlarge it without touching the mask.
-            find(a, "Edit page").performClick(); idle(); shot(a, "upright-edit"); assertEquals(m.height.toFloat(), m.picture.height(), 2f); find(a, "Color page").performClick(); idle()
+            find(a, "Edit page").performClick(); idle(); shot(a, "upright-edit"); assertEquals("inside the wide timeline frame here", m.width * 9 / 16f, m.picture.height(), 2f); find(a, "Color page").performClick(); idle()
             val v = all(a.window.decorView).filterIsInstance<Viewer>().first(); val before = p.segments[1].grade; val w0 = m.picture.width()
             pinch(v, 240f, 520f); idle(); assertTrue("${m.picture.width()} from $w0", m.picture.width() > w0 * 1.6f); assertEquals(before, p.segments[1].grade); shot(a, "upright-zoom")
             assertTrue(m.picture.left <= 0 && m.picture.right >= m.width)
-            all(a.window.decorView).first { it.contentDescription?.startsWith("Zoomed in") == true }.performClick(); idle(); assertEquals(w0, m.picture.width(), 1f)
+            all(a.window.decorView).first { it is TextView && it.isShown && it.text.startsWith("Reset zoom") }.performClick(); idle(); assertEquals(w0, m.picture.width(), 1f)
             find(a, "Grade on").performClick(); idle(); shot(a, "upright-off"); assertTrue(find(a, "Grade off").isShown); assertEquals("only the view changes", 1, p.segments[1].grade.layers.size); find(a, "Grade off").performClick()
             find(a, "Full screen").performClick(); idle(); shot(a, "upright-full"); assertFalse(find(a, "Edit page").isShown); assertTrue(m.height > 1900)
             find(a, "Leave full screen").performClick(); idle(); find(a, "Scopes off").performClick(); idle(); assertTrue(t.isShown); shot(a, "upright-scopes")
@@ -162,14 +175,14 @@ class ScreenTest {
         val one = open(dir); seed(one); File(dir, "a.mp4").writeText("proxy"); one.flush()
         val two = open(dir); assertEquals(one.document, two.document); assertNull(two.notice); assertFalse(two.canUndo)
         // An edit is on disk without anyone asking.
-        two.change { d -> d.withSegments(d.segments.map { it.with(Grade(exposure = 1f)) }) }
+        two.change { d -> d.withTimeline(d.timeline.map { it.with(Grade(exposure = 1f)) }) }
         val until = System.currentTimeMillis() + 5000; while (!file.readText().contains("\"exposure\":1") && System.currentTimeMillis() < until) Thread.sleep(5)
         val three = open(dir); assertEquals(two.document, three.document)
         // A file cut short goes back to the last one that opened well, and is kept.
         val whole = file.readBytes(); file.writeBytes(whole.copyOf(whole.size / 2))
         val four = open(dir); assertEquals(three.document, four.document); assertTrue(four.notice!!.contains("went back")); assertTrue(dir.list()!!.any { it.startsWith("project-unreadable") })
         // A missing proxy is made again, and files nobody uses are cleared away.
-        four.flush(); four.change { it.withSegments(it.segments) }; File(dir, "a.mp4").delete(); File(dir, "old.mp4").writeText("x")
+        four.flush();  File(dir, "a.mp4").delete(); File(dir, "old.mp4").writeText("x")
         file.writeText(four.document.toJson().toString()); val five = open(dir); assertFalse(five["a"]!!.ready); assertTrue(five["b"]!!.ready); assertFalse(File(dir, "old.mp4").exists())
         file.writeText("""{"version":99}"""); assertTrue(open(dir).notice!!.contains("newer version"))
     }
@@ -177,6 +190,12 @@ class ScreenTest {
     @Test @Config(qualifiers = "w891dp-h412dp-land-420dpi") fun landscape() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); shot(a, "land-wheels")
+            // An upright timeline with four picture tracks, music, markers and a locked track, on a wide screen.
+            val was = p.document
+            p.change { d -> val m = d.media.filter { it.info != null }; var t = d.timeline.copy(width = 1080, height = 1920)
+                for (k in 1..3) t = t.onTop(m[k % m.size], k * 700_000L)
+                d.withTimeline(t.copy(markers = listOf(Marker("k", 1_000_000, 2, "Drop")), lanes = t.lanes.mapIndexed { i, l -> if (i == 1) l.copy(locked = true) else if (i == 2) l.copy(on = false) else l })) }; idle()
+            assertEquals(4, p.document.timeline.video.size); find(a, "Edit page").performClick(); idle(); shot(a, "land-edit"); p.undo(); idle(); assertEquals(was, p.document); find(a, "Color page").performClick(); idle()
             tab(a, "Masks"); idle(); tab(a, "+ Mask"); idle(); shot(a, "land-masks")
         }
     }
@@ -188,7 +207,7 @@ class ScreenTest {
             val clips = List(50) { i -> Media("m$i", if (i == 4) "content://disk/document/%2Fgone" else "content://disk/document/%2Ftmp%2Fclips%2Fr.mov", "C10${10 + i}.MP4", info(3840, 2160, 25.0, 3.0 + i, "H.265", if (i % 2 == 0) "4:2:2" else "4:2:0", true, if (i == 3) 90 else 0), ready = i % 2 == 1, notes = mapOf("Camera" to names[i % 2], "Lens" to "FE 24-70mm F2.8 GM II"), log = if (i % 5 == 0) Log.SAMSUNG else Log.SLOG3_CINE) } +
                 Media("w", "content://disk/document/%2Ftmp%2Fclips%2Fr.mov", "ZOOM0001.WAV", VideoInfo(0, 0, 25.0, 60_000_000, "pcm_s24le 48.0 kHz", 0, "", false, false, 0, true), ready = true, soundOnly = true, notes = emptyMap())
             for (i in 0 until 50) { val w = if (i == 3) 180 else 320; val b = Bitmap.createBitmap(w, if (i == 3) 320 else 180, Bitmap.Config.ARGB_8888); b.eraseColor(android.graphics.Color.HSVToColor(floatArrayOf(i * 7f, .4f, .5f))); p.thumbFile("m$i").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
-            Bitmap.createBitmap(2400, 134, Bitmap.Config.ARGB_8888).let { b -> val q = Canvas(b); for (k in 0 until 10) { q.save(); q.clipRect(k * 240, 0, k * 240 + 240, 134); q.drawColor(android.graphics.Color.HSVToColor(floatArrayOf(k * 36f, .9f, .9f))); q.restore() }; p.stripFile("m1").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
+            Bitmap.createBitmap(1920, 670, Bitmap.Config.ARGB_8888).let { b -> val q = Canvas(b); for (k in 0 until 40) { q.save(); val x = k % 8 * 240; val y = k / 8 * 134; q.clipRect(x, y, x + 240, y + 134); q.drawColor(android.graphics.Color.HSVToColor(floatArrayOf(k * 9f, .9f, .9f))); q.restore() }; p.stripFile("m1").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
             p.change { it.copy(media = clips).withSegments(listOf(Segment("s", "m1"))) }; idle(); idle()
             fun tiles() = all(a.window.decorView).filterIsInstance<ClipTile>().filter { it.isShown }
             val grid = all(a.window.decorView).filterIsInstance<android.widget.GridView>().first()
@@ -198,13 +217,14 @@ class ScreenTest {
             // Tap, rate, tag.
             tiles()[1].performClick(); idle(); find(a, "Rate 4").performClick(); tab(a, "Good"); idle(); assertTrue(find(a, "Position in the clip").isShown)
             assertEquals(4, p["m1"]!!.rating); assertEquals(Take.GOOD, p["m1"]!!.take); shot(a, "media-chosen")
-            assertFalse("the timeline makes room", all(a.window.decorView).filterIsInstance<Track>().first().isShown)
+            assertTrue("the timeline makes room", all(a.window.decorView).filterIsInstance<TimelineView>().none { it.isShown })
             find(a, "Rate 4").performClick(); idle(); assertEquals(0, p["m1"]!!.rating); find(a, "Undo").performClick(); idle(); assertEquals(4, p["m1"]!!.rating)
             // Drag across a thumbnail.
             val t = tiles()[1]; val opened = t.chosen
             for ((n, act) in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_MOVE).withIndex()) t.dispatchTouchEvent(MotionEvent.obtain(0L, n * 16L, act, t.width * (.1f + .3f * n), 60f, 0))
             shot(a, "media-scrub"); t.dispatchTouchEvent(MotionEvent.obtain(0L, 60L, MotionEvent.ACTION_UP, t.width * .7f, 60f, 0)); idle(); assertEquals(opened, t.chosen)
             // Several at once, onto the timeline.
+            find(a, "Position in the clip").let { it as android.widget.SeekBar }; assertEquals("a chosen clip offers its in and out points", true, all(a.window.decorView).any { it is TextView && it.isShown && it.text == "Overwrite" })
             tiles()[2].performLongClick(); idle(); assertEquals(2, tiles().count { it.chosen }); find(a, "Add to the timeline").performClick(); idle()
             assertEquals(listOf("m1", "m1", "m2"), p.segments.map { it.media })
             // Search, then a list.
@@ -215,7 +235,7 @@ class ScreenTest {
             tab(a, "Day 1"); idle(); assertEquals(3, grid.adapter.count); shot(a, "media-bin"); tab(a, "✦ Best"); idle(); assertEquals(1, grid.adapter.count); tab(a, "All clips"); idle(); assertEquals(51, grid.adapter.count)
             // Drawing everything again after news about a clip has to fit into one frame.
             val t0 = System.nanoTime(); repeat(20) { all(a.window.decorView).filterIsInstance<MediaPage>().first().refresh() }; println("media refresh ${(System.nanoTime() - t0) / 20 / 1000} us")
-            assertFalse(find(a, "Position in the clip").isShown); find(a, "Color page").performClick(); idle(); assertTrue(all(a.window.decorView).filterIsInstance<Track>().first().isShown); assertEquals(3, p.segments.size)
+            assertFalse(find(a, "Position in the clip").isShown); find(a, "Color page").performClick(); idle(); assertTrue(all(a.window.decorView).filterIsInstance<TimelineView>().first { it.isShown }.isShown); assertEquals(3, p.segments.size)
         }
     }
 
@@ -266,5 +286,25 @@ class ScreenTest {
         val moved = File("/tmp/disk/CARD2").apply { deleteRecursively() }; card.renameTo(moved); val ids = p.media.map { it.id }
         run(AddFolder(tree(moved).toString())); assertEquals(Jobs.message, ids, p.media.map { it.id }); assertTrue(p.media.all { it.uri.contains("CARD2") })
         run(CopyCard(tree(moved).toString(), tree(phone).toString())); assertTrue(Jobs.message, Jobs.message!!.startsWith("Copied 3 files"))
+    }
+
+    /** The whole window gets the touches here, as on a phone, so lists and parents can take them away. */
+    @Test fun scrubThroughTheWindow() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); p.change { Document() }; Jobs.cancel { true }; idle()
+            find(a, "Media page").performClick(); idle()
+            p.change { it.copy(media = List(12) { i -> Media("k$i", "content://x/$i", "C$i.MP4", info(3840, 2160, 25.0, 3.0, "H.265", "4:2:2", true), ready = true, notes = emptyMap()) }) }; idle(); idle()
+            val w = a.window.decorView
+            fun tile(n: String) = all(w).filterIsInstance<ClipTile>().first { it.isShown && it.media?.name == n }
+            fun at(v: ClipTile) = ClipTile::class.java.getDeclaredField("at").also { it.isAccessible = true }.getFloat(v)
+            for (busy in listOf(false, true)) for (n in listOf("C0.MP4", "C1.MP4", "C2.MP4")) {
+                val t = tile(n); val o = IntArray(2); t.getLocationInWindow(o); var time = 0L
+                fun send(act: Int, x: Float, y: Float) { w.dispatchTouchEvent(MotionEvent.obtain(0, time, act, o[0] + x, o[1] + y, 0)); time += 16; idle() }
+                send(MotionEvent.ACTION_DOWN, 40f, 80f)
+                for (k in 1..12) { send(MotionEvent.ACTION_MOVE, 40f + k * 25, 80f + k * 6); if (busy) { all(w).filterIsInstance<MediaPage>().first().refresh(); idle() } }
+                assertEquals("$n, with news coming in: $busy", 1f, at(t), .01f); assertSame(t, tile(n))
+                send(MotionEvent.ACTION_UP, 340f, 150f); assertEquals(-1f, at(t), 0f)
+            }
+        }
     }
 }

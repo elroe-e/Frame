@@ -1,0 +1,110 @@
+package app.frame.gl
+
+import android.opengl.GLES30 as GL
+import app.frame.Blend
+import app.frame.color.Cube
+import app.frame.color.Footage
+import app.frame.color.Grade
+
+/** A rectangle by its left top corner and size. */
+data class Box(val x: Float, val y: Float, val w: Float, val h: Float)
+
+/** One track's frame, loaded in its own [renderer], and how to show it. [width] and [height] are those of the upright picture. */
+class Picture(
+    val renderer: Renderer, val nodes: List<Grade>, val footage: Footage, val cube: Cube?, val rotation: Int,
+    val width: Int, val height: Int, val fill: Boolean = false, val opacity: Float = 1f, val blend: Blend = Blend.NORMAL, val matte: Int = -1,
+)
+
+/** Stacks the tracks' pictures into one frame. The preview and the exporter share it, so both look the same. */
+class Compositor {
+    private val blend by lazy { Program(Shaders.BLEND) }
+    private val copy by lazy { Program(Shaders.COPY) }
+    private var top: Target? = null
+    private val sums = arrayOfNulls<Target>(2)
+    private var sum = -1
+
+    private fun target(old: Target?, w: Int, h: Int, format: Int = GL.GL_RGBA16F) = old?.takeIf { it.width == w && it.height == h } ?: run { old?.release(); Target(w, h, format) }
+
+    private val box = IntArray(4)
+    private val bound = IntArray(1)
+
+    /**
+     * Draws into the viewport set now. [frame] says where the whole timeline frame lies there, in pixels: larger than the
+     * viewport when zoomed in. [chain] is 1 for a second picture of the same frame.
+     */
+    fun draw(l: List<Picture>, canvas: Pair<Int, Int>, frame: Box, dither: Float, toSurface: Boolean, chain: Int = 0) {
+        GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
+        GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, bound, 0)
+        val (x, y, w, h) = box
+        val to = bound[0]
+        sum = -1
+        fun back() { GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, to); GL.glViewport(x, y, w, h) }
+        fun clear() { GL.glEnable(GL.GL_SCISSOR_TEST); GL.glScissor(x, y, w, h); GL.glClearColor(0f, 0f, 0f, 1f); GL.glClear(GL.GL_COLOR_BUFFER_BIT); GL.glDisable(GL.GL_SCISSOR_TEST) }
+        val one = l.singleOrNull()?.takeIf { it.opacity == 1f && it.blend == Blend.NORMAL }
+        if (one != null || l.isEmpty()) {
+            clear()
+            if (one != null) part(one, canvas, frame, x, y, w, h, toSurface) { crop -> one.renderer.grade(one.nodes, one.footage, one.cube, dither, toSurface, one.rotation, one.matte, crop, chain) }
+            back()
+            return
+        }
+        for (i in 0..1) sums[i] = target(sums[i], w, h)
+        top = target(top, w, h)
+        var at = 0
+        sums[at]!!.bind(); GL.glClearColor(0f, 0f, 0f, 1f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        for (p in l) {
+            top!!.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            part(p, canvas, frame, 0, 0, w, h, false) { crop -> p.renderer.grade(p.nodes, p.footage, p.cube, 0f, false, p.rotation, p.matte, crop, chain) }
+            sums[1 - at]!!.bind()
+            GL.glUseProgram(blend.id)
+            for ((i, t) in listOf(top!!, sums[at]!!).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, t.texture) }
+            blend.set("uTex", 0); blend.set("uUnder", 1); blend.set("uMode", p.blend.ordinal); blend.set("uOpacity", p.opacity)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            at = 1 - at
+        }
+        sum = at
+        back()
+        show(toSurface, dither)
+    }
+
+    /** Draws the frame made last into another viewport, such as the scopes', where [draw] was given the whole frame. */
+    fun again(l: List<Picture>, toSurface: Boolean) {
+        val one = l.singleOrNull()
+        if (sum >= 0) show(toSurface, 0f) else one?.renderer?.again(one.nodes, one.footage, one.cube, 0f, toSurface)
+    }
+
+    private fun show(flip: Boolean, dither: Float) {
+        GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
+        GL.glUseProgram(copy.id)
+        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, sums[sum]!!.texture)
+        copy.set("uTex", 0); copy.set("uDither", dither)
+        copy.mat("uUv", if (flip) floatArrayOf(1f, 0f, 0f, 0f, -1f, 0f, 0f, 1f, 1f) else floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+        GL.glUniform4f(copy["uView"], box[0].toFloat(), box[1].toFloat(), 1f / box[2], 1f / box[3])
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    }
+
+    /** Aims at the pixels one picture covers and says which part of it falls there. */
+    private inline fun part(p: Picture, canvas: Pair<Int, Int>, frame: Box, x: Int, y: Int, w: Int, h: Int, flip: Boolean, draw: (List<Float>) -> Unit) {
+        val r = place(p.width to p.height, canvas, p.fill)
+        val left = frame.x + r.x * frame.w; val up = frame.y + r.y * frame.h
+        val wide = r.w * frame.w; val high = r.h * frame.h
+        // Never outside the timeline's frame, and always whole pixels.
+        val a = maxOf(0, Math.round(maxOf(left, frame.x))); val b = minOf(w, Math.round(minOf(left + wide, frame.x + frame.w)))
+        val c = maxOf(0, Math.round(maxOf(up, frame.y))); val d = minOf(h, Math.round(minOf(up + high, frame.y + frame.h)))
+        if (b <= a || d <= c) return
+        val crop = listOf((a - left) / wide, (c - up) / high, (b - a) / wide, (d - c) / high)
+        GL.glViewport(x + a, if (flip) y + h - d else y + c, b - a, d - c)
+        // Less than a pixel off is rounding: the whole picture is drawn pixel for pixel then.
+        val whole = kotlin.math.abs(crop[0]) * wide < .6f && kotlin.math.abs(crop[1]) * high < .6f && kotlin.math.abs(1 - crop[2]) * wide < 1.1f && kotlin.math.abs(1 - crop[3]) * high < 1.1f
+        draw(if (whole) Renderer.WHOLE else crop)
+    }
+
+    companion object {
+        /** Where a picture lies in the timeline's frame, both from 0 to 1: as large as it fits, or with [fill] as small as it covers. */
+        fun place(picture: Pair<Int, Int>, canvas: Pair<Int, Int>, fill: Boolean): Box {
+            val kx = canvas.first.toFloat() / picture.first; val ky = canvas.second.toFloat() / picture.second
+            val k = if (fill) maxOf(kx, ky) else minOf(kx, ky)
+            val w = picture.first * k / canvas.first; val h = picture.second * k / canvas.second
+            return Box((1 - w) / 2, (1 - h) / 2, w, h)
+        }
+    }
+}

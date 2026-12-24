@@ -42,6 +42,7 @@ import app.frame.media.Export
 import app.frame.media.Jobs
 import app.frame.media.Prepare
 import app.frame.media.STRIP
+import app.frame.media.STRIP_ROW
 import app.frame.media.Strip
 import app.frame.media.Sync
 import app.frame.newId
@@ -57,6 +58,8 @@ class ClipTile(c: Context) : Control(c) {
     var picture: Bitmap? = null
     /** Reads the small frames when a drag begins. */
     var frames: () -> Bitmap? = { null }
+    /** Follows a drag with how far through the clip it is, and null at its end. */
+    var onScrub: (Float?) -> Unit = {}
     private var strip: Bitmap? = null
     private var at = -1f
     private var downX = 0f; private var downY = 0f
@@ -73,6 +76,9 @@ class ClipTile(c: Context) : Control(c) {
         setMeasuredDimension(width, if (wide) (64 * d).toInt() else (width * 9 / 16 + 40 * d).toInt())
     }
 
+    /** Thumbnails reach the edges of the screen, where Android would take a sideways drag for its back gesture. */
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) { super.onLayout(changed, l, t, r, b); systemGestureExclusionRects = listOf(Rect(0, 0, width, height)) }
+
     private fun write(c: Canvas, s: String, x: Float, y: Float, room: Float, size: Float, color: Int, bold: Boolean = false) {
         ink.textSize = size * resources.displayMetrics.scaledDensity; ink.color = color; ink.isFakeBoldText = bold
         c.drawText(TextUtils.ellipsize(s, ink, room, TextUtils.TruncateAt.MIDDLE).toString(), x, y, ink)
@@ -88,16 +94,19 @@ class ClipTile(c: Context) : Control(c) {
         val s = strip
         val b = if (s != null && at >= 0) s else picture
         if (b != null) {
-            val w = if (b === s) b.width / STRIP else b.width
-            val k = minOf(box.width() / w, box.height() / b.height)
+            val rows = if (b === s) STRIP / STRIP_ROW else 1
+            val w = if (b === s) b.width / STRIP_ROW else b.width
+            val h = b.height / rows
+            val k = minOf(box.width() / w, box.height() / h)
             val n = if (b === s) (at * STRIP).toInt().coerceIn(0, STRIP - 1) else 0
-            c.drawBitmap(b, Rect(n * w, 0, (n + 1) * w, b.height), RectF(box.centerX() - w * k / 2, box.centerY() - b.height * k / 2, box.centerX() + w * k / 2, box.centerY() + b.height * k / 2), photo)
+            c.drawBitmap(b, Rect(n % STRIP_ROW * w, n / STRIP_ROW * h, (n % STRIP_ROW + 1) * w, (n / STRIP_ROW + 1) * h), RectF(box.centerX() - w * k / 2, box.centerY() - h * k / 2, box.centerX() + w * k / 2, box.centerY() + h * k / 2), photo)
         } else if (m.soundOnly) {
             val r = (14 * d).toInt()
             icon.setTint(Ui.DIM); icon.setBounds(box.centerX().toInt() - r, box.centerY().toInt() - r, box.centerX().toInt() + r, box.centerY().toInt() + r); icon.draw(c)
         }
         if (m.take == Take.REJECTED) { fill.color = Color.argb(150, 0, 0, 0); c.drawRect(box, fill) }
-        if (at >= 0) { fill.color = Ui.ACCENT; c.drawRect(box.left + at * box.width() - d, box.top, box.left + at * box.width() + d, box.bottom, fill) }
+        if (at >= 0) { fill.color = Ui.ACCENT; c.drawRect(box.left + at * box.width() - d, box.top, box.left + at * box.width() + d, box.bottom, fill)
+            if (s == null) write(c, "Reading frames…", box.left + 8 * d, box.bottom - 8 * d, box.width(), 11f, Ui.TEXT) }
         c.restore()
         if (chosen) { line.color = Ui.ACCENT; line.strokeWidth = 2 * d; c.drawRoundRect(box, 6 * d, 6 * d, line) }
         val info = m.info
@@ -127,13 +136,14 @@ class ClipTile(c: Context) : Control(c) {
                     // Give up the press, so that lifting the finger does not also open the clip.
                     super.onTouchEvent(MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL })
                     parent.requestDisallowInterceptTouchEvent(true)
-                    strip = frames()
                 }
+                if (strip == null) strip = frames()
                 at = ((e.x - box.left) / box.width()).coerceIn(0f, 1f)
+                onScrub(at)
                 invalidate()
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (at >= 0) { at = -1f; strip = null; invalidate(); return true }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (at >= 0) { at = -1f; strip = null; invalidate(); onScrub(null); return true }
         }
         return super.onTouchEvent(e)
     }
@@ -143,7 +153,9 @@ class ClipTile(c: Context) : Control(c) {
 @SuppressLint("ViewConstructor")
 class MediaPage(
     private val a: MainActivity, private val project: Project, private val thumb: (String) -> Bitmap?,
-    private val open: (String?) -> Unit, private val toTimeline: (List<String>) -> Unit, private val seek: (Float) -> Unit,
+    private val open: (String?) -> Unit, private val toTimeline: (Placing, List<String>) -> Unit, private val seek: (Float) -> Unit,
+    /** Sets the in point, the out point, or with null clears both. */
+    private val mark: (Boolean?) -> Unit,
 ) : LinearLayout(a) {
     private var bin: String? = null
     private var filter = Filter()
@@ -161,13 +173,13 @@ class MediaPage(
         contentDescription = "Search clips"
         imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
         addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(e: Editable) { filter = filter.copy(text = e.toString()); refresh() }
+            override fun afterTextChanged(e: Editable) { filter = filter.copy(text = e.toString()); redraw() }
             override fun beforeTextChanged(s: CharSequence?, x: Int, y: Int, z: Int) {}
             override fun onTextChanged(s: CharSequence?, x: Int, y: Int, z: Int) {}
         })
     }
     private val filterButton = a.icon(R.drawable.ic_filter, "Filter") { filterMenu(it) }
-    private val wayButton = a.icon(R.drawable.ic_list, "Show as a list") { wide = !wide; a.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("list", wide).apply(); refresh() }
+    private val wayButton = a.icon(R.drawable.ic_list, "Show as a list") { wide = !wide; a.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("list", wide).apply(); redraw() }
     private val stars = List(5) { i -> a.words("★", 22f).apply { gravity = Gravity.CENTER; contentDescription = "Rate ${i + 1}"; setOnClickListener { rate(i + 1) } } }
     private val good = a.button("Good") { take(Take.GOOD) }
     private val rejected = a.button("Reject") { take(Take.REJECTED) }
@@ -176,7 +188,7 @@ class MediaPage(
         stars.forEach { addView(it, dp(30), MATCH_PARENT) }
         addView(View(a), LayoutParams(0, 1, 1f))
         for (b in listOf(good, rejected)) addView(b.apply { textSize = 13f; setPadding(dp(10), 0, dp(10), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(5) })
-        addView(a.icon(R.drawable.ic_append, "Add to the timeline") { toTimeline(chosen.toList()) })
+        addView(a.icon(R.drawable.ic_append, "Add to the timeline") { toTimeline(Placing.APPEND, chosen.toList()) })
         addView(a.icon(R.drawable.ic_more, "More for this clip") { clipMenu(it) })
     }
     /** Moves through the clip being looked at. */
@@ -189,6 +201,16 @@ class MediaPage(
             override fun onStopTrackingTouch(s: android.widget.SeekBar) {}
         })
     }
+    private val inButton = a.button("In") { mark(true) }
+    private val outButton = a.button("Out") { mark(false) }
+    private val clearButton = a.button("✕") { mark(null) }.apply { contentDescription = "Clear the in and out points" }
+    /** The part of the open clip to use, and the ways to put it on the timeline. */
+    private val source = LinearLayout(a).apply {
+        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0)
+        for (b in listOf(inButton, outButton, clearButton) + Placing.entries.map { p -> a.button(p.label) { toTimeline(p, chosen.toList()) } })
+            addView(b.apply { textSize = 13f; setPadding(dp(11), 0, dp(11), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(5) })
+    }
+    private val sourceBar = HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(source, WRAP_CONTENT, MATCH_PARENT) }
     /** Null when no clip is open. */
     fun at(share: Float?) { place.visibility = if (share == null) GONE else VISIBLE; if (share != null && !place.isPressed) place.progress = (share * 10_000).toInt() }
     private val empty = a.words("", 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0) }
@@ -202,7 +224,8 @@ class MediaPage(
             if (wide != this@MediaPage.wide) requestLayout()
             media = m; wide = this@MediaPage.wide; chosen = m.id in this@MediaPage.chosen; problem = problem(m)
             picture = thumb(m.id)
-            frames = { project.stripFile(m.id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } }
+            frames = { project.stripFile(m.id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }.also { if (it == null) Jobs.urgent = m.id } }
+            onScrub = { t -> scrubbed(m.id, t) }
             contentDescription = listOf(m.name, if (chosen) "chosen" else "", problem, if (m.rating > 0) "${m.rating} stars" else "", if (m.take == Take.NONE) "" else m.take.label).filter { it.isNotEmpty() }.joinToString(", ")
             setOnClickListener { choose(m.id, this@MediaPage.chosen.size > 1) }
             setOnLongClickListener { choose(m.id, true); true }
@@ -215,6 +238,7 @@ class MediaPage(
         orientation = VERTICAL
         isFocusableInTouchMode = true // keeps the keyboard down until someone taps the search field
         addView(place, MATCH_PARENT, dp(32))
+        addView(sourceBar, MATCH_PARENT, dp(42))
         addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(bins.apply { setPadding(dp(10), dp(6), dp(10), 0) }) }, MATCH_PARENT, dp(44))
         addView(LinearLayout(a).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(4), dp(4), dp(2))
@@ -237,7 +261,24 @@ class MediaPage(
 
     private var binsShown: Any? = null
 
-    fun refresh() {
+    /** News about clips that came while a finger was on the page. */
+    private var stale = false
+    private var touched = false
+    /** Drawing the list anew takes a drag away from the finger, so news waits until every finger is up. */
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) touched = true
+        val taken = super.dispatchTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) { touched = false; if (stale) post { refresh() } }
+        return taken
+    }
+
+    private fun scrubbed(id: String, at: Float?) { if (at != null && chosen.singleOrNull() == id && place.visibility == VISIBLE) seek(at) }
+
+    /** Something about the clips may have changed. */
+    fun refresh() { if (touched) stale = true else redraw() }
+
+    private fun redraw() {
+        stale = false
         val d = project.document
         if (d.bins.none { it.id == bin }) bin = null
         chosen.retainAll(d.media.mapTo(HashSet()) { it.id })
@@ -248,13 +289,21 @@ class MediaPage(
         if (key != binsShown) {
             binsShown = key
             bins.removeAllViews()
-            for (x in listOf<Bin?>(null) + d.bins) bins.addView(a.button((if (x?.filter != null) "✦ " else "") + (x?.name ?: "All clips")) { bin = x?.id; refresh() }.apply {
+            for (x in listOf<Bin?>(null) + d.bins) bins.addView(a.button((if (x?.filter != null) "✦ " else "") + (x?.name ?: "All clips")) { bin = x?.id; redraw() }.apply {
                 a.mark(this, x?.id == bin); textSize = 13f; setPadding(dp(12), 0, dp(12), 0)
                 if (x != null) setOnLongClickListener { binMenu(it, x); true }
             }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
-            bins.addView(a.button("+ Bin") { ask("New bin", "") { n -> newId().let { id -> project.change { it.copy(bins = it.bins + Bin(id, n)) }; bin = id }; refresh() } }.apply { textSize = 13f; setPadding(dp(12), 0, dp(12), 0) }, LayoutParams(WRAP_CONTENT, dp(34)))
+            bins.addView(a.button("+ Bin") { a.ask("New bin", "") { n -> newId().let { id -> project.change { it.copy(bins = it.bins + Bin(id, n)) }; bin = id }; redraw() } }.apply { textSize = 13f; setPadding(dp(12), 0, dp(12), 0) }, LayoutParams(WRAP_CONTENT, dp(34)))
         }
         val sel = chosen.mapNotNull { d[it] }
+        val one = sel.singleOrNull()?.takeIf { it.info != null }
+        sourceBar.visibility = if (one == null) GONE else VISIBLE
+        if (one != null) {
+            val fps = one.info!!.fps
+            inButton.text = if (one.markIn >= 0) "In ${timecode(one.markIn, fps)}" else "In"; a.mark(inButton, one.markIn >= 0)
+            outButton.text = if (one.markOut >= 0) "Out ${timecode(one.markOut, fps)}" else "Out"; a.mark(outButton, one.markOut >= 0)
+            clearButton.visibility = if (one.markIn >= 0 || one.markOut >= 0) VISIBLE else GONE
+        }
         bar.visibility = if (sel.isEmpty()) GONE else VISIBLE
         val most = if (sel.isEmpty()) 0 else sel.minOf { it.rating }
         stars.forEachIndexed { i, s -> s.setTextColor(if (i < most) Ui.ACCENT else Ui.LINE) }
@@ -288,20 +337,13 @@ class MediaPage(
     private fun choose(id: String, many: Boolean) {
         if (many) { if (!chosen.remove(id)) chosen += id } else { chosen.clear(); chosen += id }
         open(chosen.singleOrNull())
-        refresh()
+        redraw()
     }
 
-    private fun edit(f: (Media) -> Media) { val ids = chosen.toSet(); project.change { d -> d.copy(media = d.media.map { if (it.id in ids) f(it) else it }) }; refresh() }
+    private fun edit(f: (Media) -> Media) { val ids = chosen.toSet(); project.change { d -> d.copy(media = d.media.map { if (it.id in ids) f(it) else it }) }; redraw() }
     /** Tapping the rating a clip already has takes it away. */
     private fun rate(n: Int) { val same = chosen.all { project[it]?.rating == n }; edit { it.copy(rating = if (same) 0 else n) } }
     private fun take(t: Take) { val same = chosen.all { project[it]?.take == t }; edit { it.copy(take = if (same) Take.NONE else t) } }
-
-    private fun ask(title: String, start: String, done: (String) -> Unit) {
-        val field = EditText(a).apply { setText(start); isSingleLine = true; setSelection(start.length) }
-        AlertDialog.Builder(a).setTitle(title).setView(android.widget.FrameLayout(a).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(field) })
-            .setPositiveButton("OK") { _, _ -> field.text.toString().trim().let { if (it.isNotEmpty()) done(it) } }.setNegativeButton("Cancel", null).show()
-        field.requestFocus()
-    }
 
     // ---- Menus ----
 
@@ -322,12 +364,12 @@ class MediaPage(
         } } }.setNegativeButton("Cancel", null).show().let { }
 
     private fun filterMenu(at: View) = PopupMenu(a, at).apply {
-        fun set(f: Filter) { filter = f; refresh() }
+        fun set(f: Filter) { filter = f; redraw() }
         menu.addSubMenu("Rating" + if (filter.rating > 0) ": ${filter.rating} or more" else "").apply { for (n in 0..5) item(if (n == 0) "Any" else "★".repeat(n) + if (n < 5) " or more" else "", checked = filter.rating == n) { set(filter.copy(rating = n)) } }
         menu.addSubMenu("Tag" + (filter.take?.let { ": ${it.label}" } ?: "")).apply { for (t in listOf(null) + Take.entries) item(t?.label ?: "Any", checked = filter.take == t) { set(filter.copy(take = t)) } }
         menu.addSubMenu("Recorded as" + (filter.log?.let { ": ${it.label}" } ?: "")).apply { for (l in listOf(null) + project.media.filter { !it.soundOnly }.map { it.log }.distinct().sorted()) item(l?.label ?: "Any", checked = filter.log == l) { set(filter.copy(log = l)) } }
         menu.item("Not on the timeline", checked = filter.unused) { set(filter.copy(unused = !filter.unused)) }
-        menu.item("Save as smart bin…", filter != Filter()) { ask("New smart bin", filter.text) { n ->
+        menu.item("Save as smart bin…", filter != Filter()) { a.ask("New smart bin", filter.text) { n ->
             val id = newId(); val f = filter
             project.change { it.copy(bins = it.bins + Bin(id, n, f)) }
             bin = id; clearFilter()
@@ -336,11 +378,11 @@ class MediaPage(
         show()
     }
 
-    private fun clearFilter() { filter = Filter(); if (search.text.isNotEmpty()) search.setText("") else refresh() }
+    private fun clearFilter() { filter = Filter(); if (search.text.isNotEmpty()) search.setText("") else redraw() }
 
     private fun binMenu(at: View, b: Bin) = PopupMenu(a, at).apply {
-        fun change(f: (Document) -> Document) { project.change(f); refresh() }
-        menu.item("Rename…") { ask("Rename bin", b.name) { n -> change { d -> d.copy(bins = d.bins.map { if (it.id == b.id) it.copy(name = n) else it }) } } }
+        fun change(f: (Document) -> Document) { project.change(f); redraw() }
+        menu.item("Rename…") { a.ask("Rename bin", b.name) { n -> change { d -> d.copy(bins = d.bins.map { if (it.id == b.id) it.copy(name = n) else it }) } } }
         // The clips themselves stay in the project.
         menu.item("Delete bin") { change { d -> d.copy(bins = d.bins.filter { it.id != b.id }) } }
         show()
@@ -386,13 +428,13 @@ class MediaPage(
 
     private fun relink(m: Media, u: Uri) {
         val name = a.nameOf(u)
-        fun go() { Jobs.retry(m.id); project.change { it.withMedia(m.id) { x -> x.copy(uri = u.toString(), name = name) } }; findMissing(); refresh() }
+        fun go() { Jobs.retry(m.id); project.change { it.withMedia(m.id) { x -> x.copy(uri = u.toString(), name = name) } }; findMissing(); redraw() }
         if (name == m.name) go() else AlertDialog.Builder(a).setMessage("This file is called $name, not ${m.name}. Use it anyway?").setPositiveButton("Use it") { _, _ -> go() }.setNegativeButton("Cancel", null).show()
     }
 
     private fun remove(l: List<Media>) {
         val ids = l.map { it.id }.toSet()
-        fun go() { open(null); chosen.clear(); project.change { d -> d.copy(media = d.media.filter { it.id !in ids }) }; refresh() }
+        fun go() { open(null); chosen.clear(); project.change { d -> d.copy(media = d.media.filter { it.id !in ids }) }; redraw() }
         val used = project.document.used().count { it in ids }
         if (used == 0) go() else AlertDialog.Builder(a).setMessage("${if (used == 1) "One of these clips is" else "$used of these clips are"} on the timeline and will go from there too. Your files stay where they are.")
             .setPositiveButton("Remove") { _, _ -> go() }.setNegativeButton("Cancel", null).show()

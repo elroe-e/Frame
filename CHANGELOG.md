@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5
+- Edit page with as many video and audio tracks as you like. Every track can be locked, hidden or muted, played alone, and chosen as the one new clips go to.
+- In and out points on a clip, then insert, overwrite, replace, on top or append.
+- On the timeline: hold and drag to move clips in time and between tracks, drag the edges to trim, split, lift, delete with or without closing the gap, duplicate, and close gaps. Linked sound follows its picture; switch Linked off for J and L cuts.
+- Opacity, nine blend modes and Fill the frame for each clip. Clips stacked on each other play and export together.
+- Markers with notes and colors, snapping, and pinch to zoom the timeline.
+- Several timelines in one project, with their own size (wide, vertical, 4:5, square) and frame rate.
+- Reset zoom button on the picture.
+- Fixed: dragging across a thumbnail stopped when a proxy made progress, and short clips repeated the same few pictures. There are 40 pictures per clip now.
+- Color page: a clip that is alone fills the viewer, whatever the timeline's shape.
+- Project format 4; older projects open and a copy of the old file is kept.
+
 ## 0.4
 - Media page: every clip of the project in one pool, with bins, smart bins that fill themselves, search, filters, star ratings and Good or Rejected tags.
 - Thumbnails or a list. Drag across a thumbnail to run through the clip, tap it to watch it, hold it to choose several.

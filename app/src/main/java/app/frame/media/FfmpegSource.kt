@@ -131,6 +131,7 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
 
     /** Go to just before [us]; the next frame returned is the first one at or after it. */
     fun seek(us: Long) {
+        d.codec.skip_frame(AVDISCARD_DEFAULT)
         d.seek(us)
         from = us
     }
@@ -142,6 +143,24 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
         d.seek(us)
         from = Long.MIN_VALUE
         return next()
+    }
+
+    /**
+     * [count] frames spread evenly over the clip. Short clips are decoded whole, so every step shows a new picture. In long
+     * ones only the frames that stand alone are read, which takes about the same time for any length.
+     */
+    fun spread(count: Int, each: (Int, Planes) -> Unit) {
+        val step = info.durationUs / count
+        if (info.durationUs > 8_000_000) { for (k in 0 until count) keyframe(step * k)?.let { each(k, it) }; return }
+        val half = (500_000 / info.fps).toLong()
+        seek(0)
+        var k = 0
+        while (k < count) {
+            val f = next() ?: return
+            if (f.timeUs + half < step * k) continue
+            each(k, f)
+            while (k < count && step * k <= f.timeUs + half) k++
+        }
     }
 
     /** Camera, lens, date and timecode, as far as the file says. [xml] is Sony's own description. */

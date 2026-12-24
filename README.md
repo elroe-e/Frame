@@ -1,6 +1,6 @@
 # Frame
 
-Android color grading and editing for log footage: 16 recording types from Sony, Samsung, Apple, Canon and others, a cutting timeline with sound, wheels, curves, hue curves, masks, LUTs, scopes, and 10-bit export from the original files.
+Android color grading and editing for log footage: 16 recording types from Sony, Samsung, Apple, Canon and others, a multi-track timeline with sound, wheels, curves, hue curves, masks, LUTs, scopes, and 10-bit export from the original files.
 
 Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Studio to build it.
 
@@ -18,7 +18,9 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `MediaPage.kt` shows the pool. `Card.kt` reads folders and copies cards with checksums, and `SoundSync.kt` lines up two recordings by how their loudness rises and falls, which is exact to about 1/100 second. The camera files stay where they are.
 
-`Player` plays the timeline with two decoders taking turns, so cuts are gapless, and the sound is the clock. `Jobs.kt` makes proxies and exports in the background.
+`Edits.kt` holds every edit command as a function from one timeline to the next, on whole frames. `TimelineView.kt` draws the tracks and turns touches into those commands.
+
+`Player` plays the timeline on up to six decoders: one for each picture in view, and the next ones waiting on their first frame, so cuts are gapless. The sound of all tracks is mixed and is the clock. `Compositor` stacks the graded pictures, for the screen and the exporter alike. `Jobs.kt` makes proxies and exports in the background.
 
 ## Checks without a phone or an Android SDK
 

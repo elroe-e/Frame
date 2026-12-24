@@ -82,8 +82,37 @@ void main() { o = vec4(texture(uTex, uv()).rgb * uRgb.x + uRgb.y, 1.0); }
 precision highp float;
 uniform sampler2D uTex;
 out vec4 o;
+uniform float uDither;
 $UV
-void main() { o = vec4(texture(uTex, uv()).rgb, 1.0); }
+float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+void main() { o = vec4(texture(uTex, uv()).rgb + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0); }
+"""
+
+    /** Lays a picture over what is under it. Blends the colours as they are shown, the way other editors do. Modes as in [app.frame.Blend]. */
+    const val BLEND = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uTex, uUnder;
+uniform int uMode;
+uniform float uOpacity;
+out vec4 o;
+vec3 mixed(vec3 b, vec3 t) {
+    if (uMode == 1) return b * t;
+    if (uMode == 2) return b + t - b * t;
+    if (uMode == 3) return mix(2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t), step(0.5, b));
+    if (uMode == 4) return mix(b - (1.0 - 2.0 * t) * b * (1.0 - b), b + (2.0 * t - 1.0) * (mix(((16.0 * b - 12.0) * b + 4.0) * b, sqrt(b), step(0.25, b)) - b), step(0.5, t));
+    if (uMode == 5) return min(b + t, 1.0);
+    if (uMode == 6) return min(b, t);
+    if (uMode == 7) return max(b, t);
+    if (uMode == 8) return abs(b - t);
+    return t;
+}
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 t = texelFetch(uTex, p, 0);
+    vec3 b = texelFetch(uUnder, p, 0).rgb;
+    o = vec4(mix(b, mixed(b, t.rgb), t.a * uOpacity), 1.0);
+}
 """
 
     private fun mat(from: Gamut, to: Gamut) = from.to(to).gl().joinToString(prefix = "mat3(", postfix = ")") { glsl(it.toDouble()) }

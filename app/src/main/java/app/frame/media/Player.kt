@@ -22,7 +22,7 @@ class SoundClock {
     @Volatile private var last = 0L
     private val stamp = AudioTimestamp()
 
-    fun start(items: List<Playable>, fromUs: Long) {
+    fun start(items: List<Playable>, fromUs: Long, endUs: Long) {
         stop()
         val f = AudioFormat.Builder().setSampleRate(FfmpegAudio.RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
         val t = AudioTrack.Builder().setAudioFormat(f).setBufferSizeInBytes(FfmpegAudio.RATE * 4 / 4)
@@ -33,7 +33,7 @@ class SoundClock {
         t.play()
         Thread({
             try {
-                timelineSound(items, fromUs) { b -> !r.stop && t.write(b, 0, b.size) == b.size }
+                timelineSound(items, fromUs, endUs) { b -> !r.stop && t.write(b, 0, b.size) == b.size }
                 // Keep the clock moving until the picture has finished too.
                 val tail = ByteArray(4096)
                 while (!r.stop) if (t.write(tail, 0, tail.size) < 0) break
@@ -68,7 +68,7 @@ private class Deck(private val out: Surface, private val clock: SoundClock, priv
     private var ex: MediaExtractor? = null
     private var codec: MediaCodec? = null
     private var fd: ParcelFileDescriptor? = null
-    private var file: String? = null
+    @Volatile private var file: String? = null
     private var fed = false
     private var gotFormat = false
     private var inputDone = false
@@ -85,13 +85,21 @@ private class Deck(private val out: Surface, private val clock: SoundClock, priv
         private set
 
     /** Show the frame of [p] at [mediaUs], and carry on from there when playing. */
-    fun cue(p: Playable, mediaUs: Long) { next = p to mediaUs; kick() }
+    fun cue(p: Playable, mediaUs: Long) { busy = true; next = p to mediaUs; kick() }
 
     fun release() {
         handler.post { shut() }
         thread.quitSafely()
         thread.join()
     }
+
+    /** Whether a decoder is taken up. */
+    @Volatile var busy = false
+        private set
+    /** The file at hand, which can move to another piece without opening it again. */
+    val at get() = file
+    /** Gives the decoder back to the phone. */
+    fun rest() { busy = false; next = null; shown = null; handler.post { if (next == null) shut() } }
 
     private val pumper = Runnable { pump() }
     private fun kick() { handler.removeCallbacks(pumper); handler.post(pumper) }
@@ -199,31 +207,36 @@ private class Deck(private val out: Surface, private val clock: SoundClock, priv
 }
 
 /**
- * Plays a timeline without gaps. Two decks take turns, so the next clip is already waiting on its first frame when a
- * cut arrives. Call from the main thread.
+ * Plays a timeline without gaps. Each surface has a deck, and every picture in view plays on one. The pictures that come
+ * next are already waiting on their first frame on other decks when their time arrives. Call from the main thread.
  */
 class Player(
-    surfaces: List<Surface>, private val onSlot: (Int, String) -> Unit, private val onActive: (Int) -> Unit,
+    surfaces: List<Surface>, private val onSlot: (Int, String) -> Unit,
+    /** The decks whose pictures to show, from the lowest up, with the piece on each. */
+    private val onShow: (List<Pair<Int, String>>) -> Unit,
     private val onTime: (Long) -> Unit, private val onStop: () -> Unit, onError: (String) -> Unit,
 ) {
+    /** What a deck was given to do: a piece, and the timeline time it was cued for. [live] while it is in view. */
+    private class Seat(val deck: Deck) { var piece: String? = null; var cuedUs = 0L; var live = false }
     private val clock = SoundClock()
     private val main = Handler(android.os.Looper.getMainLooper())
-    private val decks = surfaces.mapIndexed { i, s -> Deck(s, clock, { p, _ -> onSlot(i, p.id) }, { m -> main.post { onError(m) } }) }
-    private var items: List<Playable> = emptyList()
-    private var at = -1
-    private var active = -1
+    private val seats = surfaces.mapIndexed { i, s -> Seat(Deck(s, clock, { p, _ -> onSlot(i, p.id) }, { m -> main.post { onError(m) } })) }
+    private var pictures: List<Playable> = emptyList()
+    private var sounds: List<Playable> = emptyList()
+    private var shown: List<Pair<Int, String>>? = null
+    private var lateSince = 0L
+    private var lookedAhead = 0L
     private var posUs = 0L
     var playing = false
         private set
-    val totalUs get() = items.lastOrNull()?.endUs ?: 0L
+    var totalUs = 0L
+        private set
 
-    private fun indexAt(us: Long) = items.indexOfFirst { us < it.endUs }.let { if (it < 0) items.size - 1 else it }
-
-    fun load(list: List<Playable>, atUs: Long) {
+    fun load(pictures: List<Playable>, sounds: List<Playable>, endUs: Long, atUs: Long) {
         val again = playing
         if (again) pause()
-        items = list
-        at = -1
+        this.pictures = pictures; this.sounds = sounds; totalUs = endUs
+        for (s in seats) { s.piece = null; s.live = false }
         seek(atUs)
         if (again) play()
     }
@@ -232,22 +245,39 @@ class Player(
         val again = playing
         if (again) pause()
         posUs = us.coerceIn(0, totalUs)
-        if (items.isEmpty()) return
-        at = indexAt(posUs)
-        val p = items[at]
-        decks[at and 1].cue(p, (p.inUs + posUs - p.startUs).coerceIn(p.inUs, maxOf(p.inUs, p.outUs - (1_000_000 / p.fps).toLong())))
+        val now = inView(pictures, posUs, totalUs)
+        for (s in seats) s.live = false
+        val used = ArrayList<Seat>()
+        for (p in now) (seats.firstOrNull { it.piece == p.id } ?: free(used, p) ?: continue).let { used += it; cue(it, p, posUs); it.live = true }
+        spare(used)
         main.removeCallbacks(tick)
         main.post(tick)
         if (again) play()
     }
 
+    private fun cue(s: Seat, p: Playable, us: Long) {
+        s.piece = p.id; s.cuedUs = us
+        s.deck.cue(p, (p.inUs + us - p.startUs).coerceIn(p.inUs, maxOf(p.inUs, p.outUs - (1_000_000 / p.fps).toLong())))
+    }
+
+    /** A deck that is not [used]: best one that has the file open, then any that has a decoder already. */
+    private fun free(used: List<Seat>, p: Playable): Seat? {
+        val l = seats.filter { it !in used }
+        return l.firstOrNull { it.deck.busy && it.deck.at == p.file } ?: l.firstOrNull { it.deck.busy } ?: l.firstOrNull()
+    }
+
+    /** Lets go of decoders beyond the [used] ones and one more, because phones only have so many. */
+    private fun spare(used: List<Seat>) {
+        seats.filter { it !in used && it.deck.busy }.drop(1).forEach { it.piece = null; it.deck.rest() }
+    }
+
     fun play() {
-        if (items.isEmpty() || playing) return
+        if (totalUs == 0L || playing) return
         if (posUs >= totalUs - 50_000) seek(0)
         playing = true
-        cueNext()
-        clock.start(items, posUs)
-        decks[at and 1].playing = true
+        lookedAhead = 0
+        clock.start(sounds, posUs, totalUs)
+        for (s in seats) s.deck.playing = s.live
         main.removeCallbacks(tick)
         main.post(tick)
     }
@@ -257,10 +287,30 @@ class Player(
         playing = false
         posUs = clock.now().coerceAtMost(totalUs)
         clock.stop()
-        decks.forEach { it.playing = false }
+        seats.forEach { it.deck.playing = false }
     }
 
-    private fun cueNext() { items.getOrNull(at + 1)?.let { decks[(at + 1) and 1].cue(it, it.inUs) } }
+    /** Sees to it that everything in view plays, and that whatever comes into view soon is waiting. */
+    private fun plan() {
+        val now = inView(pictures, posUs, totalUs)
+        val used = ArrayList<Seat>()
+        for (p in now) {
+            var s = seats.firstOrNull { it.piece == p.id && it !in used }
+            // One that was hidden for a while, or that nobody prepared, starts from where it should be by now.
+            if (s == null || (!s.live && abs(s.cuedUs - posUs) > 120_000)) { s = s ?: free(used, p) ?: continue; cue(s, p, posUs) }
+            s.live = true; used += s
+        }
+        for (s in seats) { if (s !in used) s.live = false; if (s.deck.playing != s.live) s.deck.playing = s.live }
+        val real = android.os.SystemClock.uptimeMillis()
+        if (real - lookedAhead < 60) return
+        lookedAhead = real
+        for (t in turns(pictures, posUs, posUs + AHEAD)) for (p in inView(pictures, t, totalUs)) {
+            if (used.any { it.piece == p.id }) continue
+            val s = seats.firstOrNull { it.piece == p.id && it.cuedUs == t } ?: (free(used, p) ?: break).also { cue(it, p, t) }
+            used += s
+        }
+        spare(used)
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -271,22 +321,16 @@ class Player(
                     onTime(posUs); onStop()
                     return
                 }
-                val i = indexAt(posUs)
-                if (i != at) {
-                    decks[at and 1].playing = false
-                    // Normally the next deck is already cued; a very short clip may have been skipped over.
-                    if (i != at + 1) decks[i and 1].cue(items[i], items[i].inUs + posUs - items[i].startUs)
-                    at = i
-                    decks[i and 1].playing = true
-                    cueNext()
-                }
+                plan()
                 onTime(posUs)
             }
-            // Switch pictures only once the new one is really there.
-            val d = at and 1
-            val there = at in items.indices && decks[d].shown == items[at].id
-            if (there && active != d) { active = d; onActive(d) }
-            if (playing) main.postDelayed(this, 8) else if (!there) main.postDelayed(this, 15)
+            // Switch pictures only once the new ones are really there. After a moment, go on with what there is.
+            val want = inView(pictures, posUs, totalUs).mapNotNull { p -> seats.indexOfFirst { it.live && it.piece == p.id }.takeIf { it >= 0 }?.let { it to p.id } }
+            val there = want.filter { (i, id) -> seats[i].deck.shown == id }
+            val real = android.os.SystemClock.uptimeMillis()
+            if (there.size == want.size) lateSince = 0 else if (lateSince == 0L) lateSince = real
+            if (want != shown && (there.size == want.size || real - lateSince > 500)) { shown = want.takeIf { there.size == want.size }; onShow(there) }
+            if (playing) main.postDelayed(this, 8) else if (there.size < want.size) main.postDelayed(this, 15)
         }
     }
 
@@ -294,10 +338,24 @@ class Player(
         playing = false
         main.removeCallbacks(tick)
         clock.stop()
-        decks.forEach { it.release() }
+        seats.forEach { it.deck.release() }
     }
 
     companion object {
+        /** Decks to make surfaces for: four tracks, and what comes next on two of them. */
+        const val DECKS = 6
+        private const val AHEAD = 1_500_000L
+
+        /** Pieces that can be seen at a time, from the lowest up. At the very end that is the last frame. */
+        fun inView(l: List<Playable>, us: Long, endUs: Long): List<Playable> {
+            val at = us.coerceIn(0, maxOf(0, endUs - 1))
+            val now = l.filter { at >= it.startUs && at < it.endUs }.sortedBy { it.lane }
+            return now.drop(maxOf(0, now.indexOfLast { it.covers }))
+        }
+
+        /** Times at which something may come into view. */
+        fun turns(l: List<Playable>, from: Long, to: Long) = l.flatMap { listOf(it.startUs, it.endUs) }.filter { it in (from + 1)..to }.distinct().sorted()
+
         fun videoTrack(e: MediaExtractor) =
             (0 until e.trackCount).firstOrNull { e.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
 

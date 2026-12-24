@@ -11,24 +11,41 @@ class DocumentTest {
     private fun info(sec: Int) = VideoInfo(3840, 2160, 25.0, sec * 1_000_000L, "H.265", 10, "4:2:2", true, false, 0, true)
     private val start = Document(List(3) { Media("m$it", "content://x/$it", "C$it.MP4", info(5 + it), ready = true) }).withSegments(List(3) { Segment("s$it", "m$it") }).settled()
 
-    private fun edit(q: Random, d: Document): Document {
-        val l = d.segments; val i = if (l.isEmpty()) 0 else q.nextInt(l.size)
-        return when (if (l.isEmpty()) 0 else q.nextInt(9)) {
-            0 -> newId().let { n -> d.copy(media = d.media + Media(n, "content://y", "new", info(2))).withSegments(l + Segment(newId(), n)) }
-            1 -> d.withSegments(l.split(q.nextInt(10_000_000).toLong(), 25.0))
-            2 -> d.withSegments(l.filterIndexed { k, _ -> k != i })
-            3 -> d.withSegments(l.shuffled(q))
-            4 -> d.withSegments(l.replace(l[i].id) { listOf(it.copy(volume = q.nextFloat())) })
-            5 -> d.withSegments(l.replace(l[i].id) { listOf(it.with(it.grade.copy(exposure = q.nextFloat(), lift = Wheel(q.nextFloat(), 0f, 0f)))) })
-            6 -> d.withSegments(l.replace(l[i].id) { listOf(it.with(it.grade.copy(layers = List(q.nextInt(4)) { Layer(hue = q.nextFloat()) }))) })
-            7 -> d.withMedia(l[i].media) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)]) }
-            else -> d.withSegments(l.replace(l[i].id) { listOf(it.copy(inUs = it.outUs / (2 + q.nextInt(5)))) })
-        }
-    }
+    /** Any edit a person could make, with random clips, times and pieces. One that is refused leaves everything as it was. */
+    private fun edit(q: Random, d: Document): Document = try {
+        val t = d.timeline; val at = q.nextInt(30_000_000).toLong(); val l = t.items
+        val m = d.media[q.nextInt(d.media.size)].let { if (q.nextBoolean()) it.copy(markIn = 1_000_000, markOut = 1_000_000L + q.nextInt(3_000_000)) else it }
+        val s = if (l.isEmpty()) "" else l[q.nextInt(l.size)].id
+        val ids = if (q.nextInt(4) > 0) t.linked(setOf(s)) else setOf(s)
+        val lane = t.lanes[q.nextInt(t.lanes.size)]
+        val long = { x: Segment -> d[x.media]!!.info!!.durationUs }
+        if (q.nextInt(28) == 0) d.withMedia(m.id) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)], rating = q.nextInt(6)) } else d.withTimeline(when (q.nextInt(27)) {
+            0, 1 -> t.insert(m, at); 2, 3 -> t.overwrite(m, at); 4 -> t.append(m); 5 -> t.replace(m, at); 6, 7 -> t.onTop(m, at)
+            8 -> t.lift(ids); 9 -> t.rippleDelete(ids); 10 -> t.cut(at); 11 -> t.cut(at, ids); 12, 13 -> t.move(ids, at - 15_000_000, q.nextInt(3) - 1)
+            14, 15 -> t.trim(ids, q.nextBoolean(), q.nextInt(4_000_000) - 2_000_000L, q.nextBoolean(), long); 16 -> t.swap(s, if (q.nextBoolean()) 1 else -1)
+            17 -> t.link(ids, q.nextBoolean()); 18 -> t.duplicate(ids); 19 -> if (t.lanes.size < 8) t.addLane(Kind.entries[q.nextInt(2)]) else t.removeLane(lane.id); 20 -> t.aim(lane.id)
+            21 -> t.closeGap(lane.id, at); 22 -> t.copy(markers = t.markers + Marker(newId(), t.rate.snap(at), q.nextInt(6), "note")); 23 -> t.change(s) { it.with(it.grade.copy(exposure = q.nextFloat(), layers = List(q.nextInt(3)) { Layer(hue = q.nextFloat()) })) }
+            24 -> t.change(s) { it.copy(opacity = q.nextFloat(), blend = Blend.entries[q.nextInt(9)], fill = q.nextBoolean(), volume = q.nextFloat(), on = q.nextBoolean()) }
+            25 -> t.copy(lanes = t.lanes.map { if (it.id == lane.id) it.copy(locked = !it.locked && q.nextInt(3) == 0, on = q.nextBoolean(), solo = q.nextBoolean()) else it })
+            else -> if (q.nextInt(5) == 0) t.at(Rate.ALL[q.nextInt(Rate.ALL.size)]) else t
+        })
+    } catch (e: Refused) { d }
+
+    /** What must hold after any edit at all. */
+    private fun check(d: Document, what: String) = d.timelines.forEach { t ->
+        assertEquals(what, t.lanes.size, t.lanes.map { it.id }.toSet().size); assertEquals(what, t.items.size, t.items.map { it.id }.toSet().size)
+        assertTrue(what, t.video.isNotEmpty() && t.audio.isNotEmpty())
+        for (l in t.lanes) { var end = 0L
+            for (s in l.items) { val say = "$what: ${t.nameOf(l)} $s"
+                assertTrue("overlap, $say", s.startUs >= end); end = s.endUs; assertTrue("empty, $say", s.lengthUs > 0)
+                assertEquals("start on a frame, $say", t.rate.snap(s.startUs), s.startUs); assertEquals("end on a frame, $say", t.rate.snap(s.endUs), s.endUs)
+                // A little past the end is rounding, more after several changes of the frame rate. The last frame stays then.
+                assertTrue("in the file, $say", s.inUs >= 0 && s.outUs <= d[s.media]!!.info!!.durationUs + 100_000) } } }
 
     @Test fun thousandEditsUndoToTheByte() {
+        for (k in 1..60) { var d = start; val r = Random(k.toLong()); for (i in 1..150) { d = edit(r, d).settled(); check(d, "run $k, edit $i") } }
         val q = Random(5); val h = History(start); val texts = arrayListOf(start.toJson().toString()); var n = 0
-        while (n < 1000) if (h.change { edit(q, it) }) { n++; texts += h.now.toJson().toString() }
+        while (n < 1000) if (h.change { edit(q, it) }) { n++; check(h.now, "edit $n"); texts += h.now.toJson().toString() }
         for (i in 999 downTo 0) { assertTrue(h.undo()); assertEquals(texts[i], h.now.toJson().toString()) }
         assertFalse(h.undo()); assertFalse(h.canUndo)
         for (i in 1..1000) { assertTrue(h.redo()); assertEquals(texts[i], h.now.toJson().toString()) }
@@ -39,15 +56,18 @@ class DocumentTest {
 
     @Test fun undoKeepsWhatFrameFoundOut() {
         val h = History(Document())
-        h.change { it.copy(media = listOf(Media("a", "u", "n"))).withSegments(listOf(Segment("s", "a"))) }
-        h.change { d -> d.withSegments(d.segments.map { it.with(Grade(exposure = 1f)) }) }
+        h.change { it.copy(media = listOf(Media("a", "u", "n", place = true), Media("b", "u", "n", place = true))) }
+        h.change { d -> d.withMedia("a") { it.copy(rating = 3) } }
+        h.amend { d -> d.withMedia("b") { it.copy(info = info(2)) } }; assertTrue("b waits for a, which came first", h.now.segments.isEmpty())
         h.amend { d -> d.withMedia("a") { it.copy(info = info(4), log = Log.SAMSUNG, ready = true, proxy = true) } }
+        assertEquals(listOf("a", "b"), h.now.segments.map { it.media }); assertEquals(4_000_000L, h.now.segments[1].startUs)
+        h.change { d -> d.withTimeline(d.timeline.map { it.with(Grade(exposure = 1f)) }) }
         assertEquals(4_000_000L, h.now.segments[0].outUs)
-        h.undo(); assertEquals(0f, h.now.segments[0].grade.exposure); assertEquals(4_000_000L, h.now.segments[0].outUs); assertTrue(h.now["a"]!!.ready); assertEquals(Log.SAMSUNG, h.now["a"]!!.log)
-        h.undo(); assertTrue(h.now.media.isEmpty()); h.redo(); assertTrue(h.now["a"]!!.ready)
+        h.undo(); assertEquals(0f, h.now.segments[0].grade.exposure); val ids = h.now.timeline.items.map { it.id }; assertEquals(4_000_000L, h.now.segments[0].outUs); assertTrue(h.now["a"]!!.ready); assertEquals(Log.SAMSUNG, h.now["a"]!!.log)
+        h.undo(); assertEquals("the same pieces in every step", ids, h.now.timeline.items.map { it.id }); h.undo(); assertTrue(h.now.media.isEmpty()); h.redo(); assertTrue(h.now["a"]!!.ready)
         assertFalse("doing nothing leaves no step", h.change { it })
-        h.change { it.copy(open = it.open).withSegments(emptyList()) }; assertFalse(h.canRedo)
-        h.amend { it.without("a") }; h.undo(); assertTrue("a file that could not be read is gone from every step", h.now.segments.isEmpty())
+        h.change { it.withTimeline(it.timeline.lift(it.timeline.items.map { s -> s.id }.toSet())) }; assertFalse(h.canRedo)
+        h.amend { it.without("a").without("b") }; h.undo(); assertTrue("a file that could not be read is gone from every step", h.now.segments.isEmpty())
     }
 
     @Test fun opensVersion02Projects() {
@@ -58,10 +78,10 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(old.toString()))
         assertEquals(Media("a", "content://1", "C1.MP4", info(9), true, true, null, Log.SAMSUNG, Levels.EXPAND), d.media.single())
         assertEquals(grades.size, d.segments.size)
-        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals(5_000_000L + i, s.outUs); assertEquals(.5f, s.volume); assertEquals(grades[i].toString(), s.grade.toJson().toString()) }
+        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); assertEquals(grades[i].toString(), s.grade.toJson().toString()) }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(3, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 4)) }
+        val j = d.toJson(); assertEquals(4, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 5)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -90,5 +110,24 @@ class DocumentTest {
         yes(Filter()); yes(Filter("c107")); yes(Filter("zv-e1 24-70")); no(Filter("zv-e1 85mm")); yes(Filter(rating = 3)); no(Filter(rating = 4))
         yes(Filter(take = Take.GOOD)); no(Filter(take = Take.NONE)); yes(Filter(log = Log.SLOG3_CINE)); no(Filter(log = Log.SAMSUNG)); yes(Filter(unused = true)); no(Filter(unused = true), setOf("a"))
         assertFalse(Filter(log = Log.SLOG3_CINE).shows(m.copy(soundOnly = true), emptySet()))
+    }
+
+    @Test fun rates() {
+        for (r in Rate.ALL) for (f in listOf(0L, 1, 2, 999, 123_457, 10_000_000)) { assertEquals(f, r.frame(r.us(f))); assertEquals(f * 1e6 / r.fps, r.us(f).toDouble(), .51); assertEquals(r.us(f), r.floor(r.us(f + 1) - 1)); assertEquals(r.us(f), r.floor(r.us(f))) }
+        assertEquals(Rate(24000, 1001), Rate.of(23.976)); assertEquals(Rate(30000, 1001), Rate.of(29.97)); assertEquals(Rate(60), Rate.of(59.99)); assertEquals(Rate(25), Rate.of(25.0)); assertEquals("23.976", Rate(24000, 1001).label)
+    }
+
+    /** Version 0.4 had one lane with the sound inside each piece. */
+    @Test fun opensVersion04Projects() {
+        val g = Grade(exposure = .5f)
+        fun seg(id: String, m: String, a: Long, b: Long) = JSONObject().put("id", id).put("media", m).put("in", a).put("out", b).put("volume", .25).put("nodes", JSONArray(listOf(JSONObject().put("id", "1").put("grade", g.toJson()))))
+        val media = start.media + Media("new", "content://x/9", "C9.MP4")
+        val j = start.copy(media = media).toJson().put("version", 3).put("timelines", JSONArray(listOf(JSONObject().put("id", "1").put("name", "Timeline 1").put("tracks", JSONArray(listOf(JSONObject().put("id", "1").put("kind", "VIDEO").put("items", JSONArray(listOf(seg("x", "m1", 1_000_000, 3_500_000), seg("y", "m0", 0, 2_000_000), seg("z", "new", 0, -1))))))))))
+        val d = Document.fromJson(JSONObject(j.toString())); val t = d.timeline; check(d, "0.4")
+        assertEquals(listOf("x", "y"), d.segments.map { it.id }); assertEquals(listOf(0L, 2_520_000L), d.segments.map { it.startUs }) // 2.5 s is between two frames at 25 fps
+        assertEquals(listOf(.25f, .25f), t.audio[0].items.map { it.volume }); assertEquals(d.segments.map { it.link }, t.audio[0].items.map { it.link }); assertTrue(d.segments.all { it.grade == g && it.link != null })
+        assertEquals(3840 to 2160, t.width to t.height); assertEquals(Rate(25), t.rate); assertTrue(t.lanes.all { it.target })
+        // The clip that was still being read takes its place when it is done.
+        val done = d.withMedia("new") { it.copy(info = info(3)) }.settled(); assertEquals(listOf("m1", "m0", "new"), done.segments.map { it.media }); assertEquals(done, Document.fromJson(JSONObject(done.toJson().toString())))
     }
 }

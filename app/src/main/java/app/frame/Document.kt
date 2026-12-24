@@ -27,18 +27,38 @@ data class Media(
     val sound: SoundLink? = null,
     /** Shorter side of the proxy; 0 is the clip's own size. */
     val proxySide: Int = 1080,
+    /** The part chosen in the source viewer; -1 is the clip's own start or end. */
+    val markIn: Long = -1, val markOut: Long = -1,
+    /** Goes to the end of the timeline as soon as its length is known. */
+    val place: Boolean = false,
 ) {
+    val hasSound get() = soundOnly || info?.hasAudio == true || sound != null
+    /** Width and height the way the clip is meant to be seen. */
+    val shape get() = info?.takeIf { it.width > 0 }?.let { if (it.rotation % 180 != 0) it.height to it.width else it.width to it.height } ?: (16 to 9)
     val footage get() = Footage(log, levels, info?.fullRange == false)
 }
 
 /** One step of a clip's grade. */
 data class Node(val id: String, val grade: Grade = Grade())
 
-/** A piece of a file on the timeline. [outUs] is -1 until the file has been read. [nodes] run one after another. */
-data class Segment(val id: String, val media: String, val inUs: Long = 0, val outUs: Long = -1, val nodes: List<Node>, val volume: Float = 1f) {
+enum class Blend(val label: String) { NORMAL("Normal"), MULTIPLY("Multiply"), SCREEN("Screen"), OVERLAY("Overlay"), SOFT("Soft light"), ADD("Add"), DARKEN("Darken"), LIGHTEN("Lighten"), DIFFERENCE("Difference") }
+
+/**
+ * A piece of a file on a track, from [startUs] of the timeline. [inUs] and [outUs] are times in the file. All times are whole
+ * microseconds that stand for exact frames: see [Rate]. A picture's [nodes] run one after another. Pieces with the same
+ * [link], such as a clip's picture and its sound, are chosen, moved and cut together.
+ */
+data class Segment(
+    val id: String, val media: String, val inUs: Long = 0, val outUs: Long = -1, val nodes: List<Node>, val volume: Float = 1f,
+    val startUs: Long = 0, val link: String? = null, val on: Boolean = true,
+    val opacity: Float = 1f, val blend: Blend = Blend.NORMAL,
+    /** Covers the whole frame and loses what sticks out, instead of showing all of the clip with bars. */
+    val fill: Boolean = false,
+) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
     val lengthUs get() = maxOf(0L, outUs - inUs)
+    val endUs get() = startUs + lengthUs
     /** The grade the controls work on, until there is a node editor to choose another. */
     val grade get() = nodes[0].grade
     fun with(g: Grade) = copy(nodes = listOf(nodes[0].copy(grade = g)) + nodes.drop(1))
@@ -46,22 +66,21 @@ data class Segment(val id: String, val media: String, val inUs: Long = 0, val ou
 
 fun newId() = UUID.randomUUID().toString()
 
-/** Where each piece starts. */
-fun List<Segment>.starts(): List<Long> = runningFold(0L) { t, s -> t + s.lengthUs }.dropLast(1)
+/** Frames per second as a fraction, such as 24000/1001. Times are kept as whole microseconds, and every one of them is some frame's. */
+data class Rate(val num: Int, val den: Int = 1) {
+    val fps get() = num.toDouble() / den
+    val label get() = "%.3f".format(java.util.Locale.ROOT, fps).trimEnd('0').trimEnd('.')
+    fun us(frame: Long) = Math.floorDiv(frame * 2_000_000 * den + num, 2L * num)
+    /** The frame nearest to a time. */
+    fun frame(us: Long) = Math.floorDiv(us * 2 * num + 1_000_000L * den, 2_000_000L * den)
+    fun snap(us: Long) = us(frame(us))
+    /** The last frame that starts no later than a time. */
+    fun floor(us: Long) = frame(us).let { if (us(it) > us) us(it - 1) else us(it) }
 
-/** The piece under a time, or the last one. */
-fun List<Segment>.at(us: Long): Int { val s = starts(); return indices.lastOrNull { us >= s[it] && this[it].lengthUs > 0 } ?: indices.firstOrNull() ?: -1 }
-
-fun List<Segment>.replace(id: String, f: (Segment) -> List<Segment>) = flatMap { if (it.id == id) f(it) else listOf(it) }
-
-/** Cuts the piece under [us] in two, on a frame. Both halves keep the grade. */
-fun List<Segment>.split(us: Long, fps: Double): List<Segment> {
-    val i = at(us)
-    if (i < 0) return this
-    val s = this[i]
-    val cut = snap(s.inUs + us - starts()[i], fps)
-    val frame = (1_000_000 / fps).toLong()
-    return if (cut < s.inUs + frame || cut > s.outUs - frame) this else replace(s.id) { listOf(it.copy(outUs = cut), it.copy(id = newId(), inUs = cut)) }
+    companion object {
+        val ALL = listOf(Rate(24000, 1001), Rate(24), Rate(25), Rate(30000, 1001), Rate(30), Rate(48), Rate(50), Rate(60000, 1001), Rate(60), Rate(100), Rate(120000, 1001), Rate(120))
+        fun of(fps: Double) = ALL.minBy { kotlin.math.abs(kotlin.math.ln(it.fps / fps.coerceIn(1.0, 1000.0))) }
+    }
 }
 
 fun snap(us: Long, fps: Double) = Math.round(Math.round(us * fps / 1e6) * 1e6 / fps)
@@ -77,38 +96,89 @@ data class Bin(val id: String, val name: String, val filter: Filter? = null)
 
 enum class Kind { VIDEO, AUDIO }
 
-/** Pieces that play one after another. */
-data class Lane(val id: String, val kind: Kind = Kind.VIDEO, val items: List<Segment> = emptyList())
+/** Pieces in order of time that never overlap. Later video lanes lie on top. */
+data class Lane(
+    val id: String, val kind: Kind = Kind.VIDEO, val items: List<Segment> = emptyList(),
+    /** Shown or heard at all. */
+    val on: Boolean = true, val locked: Boolean = false, val solo: Boolean = false,
+    /** New clips go here. */
+    val target: Boolean = false,
+)
 
-data class Timeline(val id: String, val name: String, val lanes: List<Lane>)
+data class Marker(val id: String, val us: Long, val color: Int = 0, val note: String = "")
+
+/** [width] is 0 until the first clip decides the size and frame rate. */
+data class Timeline(
+    val id: String, val name: String, val lanes: List<Lane>, val width: Int = 0, val height: Int = 0, val rate: Rate = Rate(25),
+    val markers: List<Marker> = emptyList(),
+) {
+    val video get() = lanes.filter { it.kind == Kind.VIDEO }
+    val audio get() = lanes.filter { it.kind == Kind.AUDIO }
+    val items get() = lanes.flatMap { it.items }
+    val endUs get() = lanes.maxOfOrNull { it.items.lastOrNull()?.endUs ?: 0 } ?: 0
+    /** Audio lanes that are heard: the soloed ones if there are any. */
+    val heard get() = audio.filter { it.on }.let { l -> if (audio.any { it.solo }) audio.filter { it.solo } else l }
+
+    operator fun get(id: String?) = if (id == null) null else lanes.firstNotNullOfOrNull { l -> l.items.firstOrNull { it.id == id } }
+    fun laneOf(id: String?) = lanes.firstOrNull { l -> l.items.any { it.id == id } }
+    fun map(f: (Segment) -> Segment) = copy(lanes = lanes.map { l -> l.copy(items = l.items.map(f)) })
+    fun change(id: String?, f: (Segment) -> Segment) = map { if (it.id == id) f(it) else it }
+
+    companion object {
+        fun empty(id: String, name: String) = Timeline(id, name, listOf(Lane("v1", target = true), Lane("a1", Kind.AUDIO, target = true)))
+    }
+}
 
 /** Everything a project file holds. It never changes: every edit makes a new one that shares whatever stayed the same. */
-data class Document(val media: List<Media> = emptyList(), val timelines: List<Timeline> = listOf(Timeline("1", "Timeline 1", listOf(Lane("1")))), val open: String = timelines[0].id,
+data class Document(val media: List<Media> = emptyList(), val timelines: List<Timeline> = listOf(Timeline.empty("1", "Timeline 1")), val open: String = timelines[0].id,
     val bins: List<Bin> = emptyList()) {
     val timeline get() = timelines.first { it.id == open }
-    /** The main picture lane of the open timeline. */
-    val segments get() = timeline.lanes.first { it.kind == Kind.VIDEO }.items
+    /** The bottom picture lane of the open timeline. */
+    val segments get() = timeline.video.first().items
 
     operator fun get(id: String?) = media.firstOrNull { it.id == id }
 
-    private fun mapItems(f: (Lane) -> List<Segment>) = copy(timelines = timelines.map { t -> t.copy(lanes = t.lanes.map { l -> f(l).let { if (it == l.items) l else l.copy(items = it) } }) })
+    fun withTimeline(t: Timeline) = copy(timelines = timelines.map { if (it.id == t.id) t else it })
 
+    /** Lays pieces end to end on the first lane, each with its sound beside it. Older projects were made this way. */
     fun withSegments(l: List<Segment>): Document {
-        val lane = timeline.lanes.first { it.kind == Kind.VIDEO }
-        return copy(timelines = timelines.map { t -> if (t.id != open) t else t.copy(lanes = t.lanes.map { if (it === lane) it.copy(items = l) else it }) })
+        var t = timeline.copy(lanes = Timeline.empty("", "").lanes)
+        l.firstNotNullOfOrNull { get(it.media)?.takeIf { m -> m.info != null && !m.soundOnly } }?.let { t = t.shaped(it) }
+        val v = ArrayList<Segment>(); val a = ArrayList<Segment>()
+        var end = 0L // before rounding, so that rounding never adds up
+        for (s in l) {
+            val m = get(s.media) ?: continue
+            val out = if (s.outUs >= 0) s.outUs else m.info?.durationUs ?: continue
+            val from = t.rate.snap(end)
+            end += out - s.inUs
+            val to = t.rate.snap(end)
+            if (to <= from) continue
+            val link = if (m.hasSound) s.id else null
+            v += s.copy(startUs = from, outUs = s.inUs + to - from, link = link)
+            if (link != null) a += Segment("${s.id}.a", s.media, s.inUs, s.inUs + to - from, volume = s.volume).copy(startUs = from, link = link)
+        }
+        return withTimeline(t.copy(lanes = listOf(t.lanes[0].copy(items = v), t.lanes[1].copy(items = a))))
     }
     fun withMedia(id: String, f: (Media) -> Media) = copy(media = media.map { if (it.id == id) f(it) else it })
     fun without(id: String) = copy(media = media.filter { it.id != id })
-    fun used() = timelines.flatMap { t -> t.lanes.flatMap { l -> l.items.map { it.media } } }.toSet()
+    fun used() = timelines.flatMap { t -> t.items.map { it.media } }.toSet()
 
-    /** Pieces added before their file was read get their length once it is known. Whatever points to a forgotten file or bin goes. */
+    /** Clips waiting for a place get it once their length is known. Whatever points to a forgotten file or bin goes. */
     fun settled(): Document {
         val ids = media.mapTo(HashSet()) { it.id }
         val places = bins.mapTo(HashSet()) { it.id }
         val m = media.map { if ((it.sound == null || it.sound.media in ids) && (it.bin == null || it.bin in places)) it else it.copy(sound = it.sound?.takeIf { s -> s.media in ids }, bin = it.bin?.takeIf { b -> b in places }) }
-        return (if (m == media) this else copy(media = m)).settleItems()
+        var d = if (m == media) this else copy(media = m)
+        if (timelines.any { t -> t.lanes.any { l -> l.items.any { it.media !in ids } } })
+            d = d.copy(timelines = d.timelines.map { t -> t.copy(lanes = t.lanes.map { l -> l.copy(items = l.items.filter { it.media in ids }) }) })
+        // In the order they were added, so one that is read quickly does not overtake the others.
+        while (true) {
+            val next = d.media.firstOrNull { it.place } ?: return d
+            if (next.info == null) return d
+            // The name of the piece follows from the clip's, because this runs again for every step of the undo history.
+            d = d.withMedia(next.id) { it.copy(place = false) }.let { x -> try { x.withTimeline(x.timeline.append(next.copy(place = false), next.id)) } catch (e: Refused) { x } } // too short for a single frame: it stays in the pool
+        }
     }
-    private fun settleItems() = mapItems { l -> l.items.map { if (it.outUs < 0) it.copy(outUs = get(it.media)?.info?.durationUs ?: -1) else it }.filter { get(it.media) != null } }
 
     fun toJson(): JSONObject = JSONObject().put("version", VERSION).put("open", open)
         .put("media", JSONArray(media.map { c ->
@@ -116,18 +186,23 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                 .put("proxy", c.proxy).put("ready", c.ready).put("error", c.error).put("log", c.log.name).put("levels", c.levels.name)
                 .put("soundOnly", c.soundOnly).put("notes", c.notes?.let { JSONObject(it) }).put("bin", c.bin).put("rating", c.rating).put("take", c.take.name)
                 .put("sound", c.sound?.let { JSONObject().put("media", it.media).put("offset", it.offsetUs) }).put("proxySide", c.proxySide)
+                .put("markIn", c.markIn).put("markOut", c.markOut).put("place", c.place)
         }))
         .put("bins", JSONArray(bins.map { b -> JSONObject().put("id", b.id).put("name", b.name).put("filter", b.filter?.let {
             JSONObject().put("text", it.text).put("rating", it.rating).put("take", it.take?.name).put("log", it.log?.name).put("unused", it.unused) }) }))
-        .put("timelines", JSONArray(timelines.map { t -> JSONObject().put("id", t.id).put("name", t.name).put("tracks", JSONArray(t.lanes.map { l ->
-            JSONObject().put("id", l.id).put("kind", l.kind.name).put("items", JSONArray(l.items.map {
-                JSONObject().put("id", it.id).put("media", it.media).put("in", it.inUs).put("out", it.outUs).put("volume", it.volume.toDouble())
-                    .put("nodes", JSONArray(it.nodes.map { n -> JSONObject().put("id", n.id).put("grade", n.grade.toJson()) }))
-            }))
-        })) }))
+        .put("timelines", JSONArray(timelines.map { t -> JSONObject().put("id", t.id).put("name", t.name)
+            .put("width", t.width).put("height", t.height).put("rate", t.rate.num).put("per", t.rate.den)
+            .put("markers", JSONArray(t.markers.map { JSONObject().put("id", it.id).put("at", it.us).put("color", it.color).put("note", it.note) }))
+            .put("tracks", JSONArray(t.lanes.map { l ->
+                JSONObject().put("id", l.id).put("kind", l.kind.name).put("on", l.on).put("locked", l.locked).put("solo", l.solo).put("target", l.target).put("items", JSONArray(l.items.map {
+                    JSONObject().put("id", it.id).put("media", it.media).put("start", it.startUs).put("in", it.inUs).put("out", it.outUs).put("volume", it.volume.toDouble())
+                        .put("link", it.link).put("on", it.on).put("opacity", it.opacity.toDouble()).put("blend", it.blend.name).put("fill", it.fill)
+                        .put("nodes", JSONArray(it.nodes.map { n -> JSONObject().put("id", n.id).put("grade", n.grade.toJson()) }))
+                }))
+            })) }))
 
     companion object {
-        const val VERSION = 3
+        const val VERSION = 4
 
         private fun <T> JSONArray.map(f: (JSONObject) -> T) = List(length()) { f(getJSONObject(it)) }
 
@@ -135,32 +210,42 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             Media(o.getString("id"), o.getString("uri"), o.getString("name"), o.optJSONObject("info")?.let(VideoInfo::fromJson),
                 o.optBoolean("proxy"), o.optBoolean("ready"), o.optString("error").ifEmpty { null }, log, levels,
                 o.optBoolean("soundOnly"), o.optJSONObject("notes")?.let { n -> n.keys().asSequence().associateWith { n.getString(it) } }, o.optString("bin").ifEmpty { null }, o.optInt("rating"),
-                Take.valueOf(o.optString("take", "NONE")), o.optJSONObject("sound")?.let { SoundLink(it.getString("media"), it.getLong("offset")) }, o.optInt("proxySide", 1080))
+                Take.valueOf(o.optString("take", "NONE")), o.optJSONObject("sound")?.let { SoundLink(it.getString("media"), it.getLong("offset")) }, o.optInt("proxySide", 1080),
+                o.optLong("markIn", -1), o.optLong("markOut", -1), o.optBoolean("place"))
 
         private fun bin(o: JSONObject) = Bin(o.getString("id"), o.getString("name"), o.optJSONObject("filter")?.let {
             Filter(it.optString("text"), it.optInt("rating"), it.optString("take").ifEmpty { null }?.let(Take::valueOf), it.optString("log").ifEmpty { null }?.let(Log::valueOf), it.optBoolean("unused")) })
 
-        /** Reads any version Frame has ever written. App versions 0.1 and 0.2 did not number their files; format 2 (0.3) had no media pool. */
+        /** Reads any version Frame has ever written. App versions 0.1 and 0.2 did not number their files; format 2
+         *  (0.3) had no media pool, and format 3 (0.4) one lane of pieces without places of their own. */
         fun fromJson(j: JSONObject): Document = when {
             j.optInt("version") > VERSION -> throw IllegalArgumentException("This project was saved by a newer version of Frame.")
             j.has("clips") -> version01(j.getJSONArray("clips"))
-            j.has("segments") -> Document(j.getJSONArray("media").map { media(it) }).withSegments(j.getJSONArray("segments").map {
+            j.has("segments") -> Document(j.getJSONArray("media").map { media(it) }).waiting(j.getJSONArray("segments").map {
                 Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"), Grade.fromJson(it.getJSONObject("grade")), it.optDouble("volume", 1.0).toFloat()) })
             else -> Document(j.getJSONArray("media").map { media(it) }, j.getJSONArray("timelines").map { t ->
                 Timeline(t.getString("id"), t.getString("name"), t.getJSONArray("tracks").map { l ->
                     Lane(l.getString("id"), Kind.valueOf(l.getString("kind")), l.getJSONArray("items").map {
                         Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"),
-                            it.getJSONArray("nodes").map { n -> Node(n.getString("id"), Grade.fromJson(n.getJSONObject("grade"))) }, it.getDouble("volume").toFloat())
-                    })
-                })
-            }, j.getString("open"), j.optJSONArray("bins")?.map(::bin) ?: emptyList())
+                            it.getJSONArray("nodes").map { n -> Node(n.getString("id"), Grade.fromJson(n.getJSONObject("grade"))) }, it.getDouble("volume").toFloat(),
+                            it.optLong("start"), it.optString("link").ifEmpty { null }, it.optBoolean("on", true), it.optDouble("opacity", 1.0).toFloat(), Blend.valueOf(it.optString("blend", "NORMAL")), it.optBoolean("fill"))
+                    }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
+                }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
+                    t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList())
+            }, j.getString("open"), j.optJSONArray("bins")?.map(::bin) ?: emptyList()).let { d -> if (j.getInt("version") >= 4) d else d.waiting(d.segments) }
+        }
+
+        /** Older timelines: pieces end to end, and perhaps some whose file had not been read yet. */
+        private fun Document.waiting(l: List<Segment>): Document {
+            val new = l.filter { it.outUs < 0 && get(it.media)?.info == null }.map { it.media }.toSet()
+            return copy(media = media.map { if (it.id in new) it.copy(place = true) else it }).withSegments(l)
         }
 
         /** One grade per file and no timeline. LUTs were always fed S-Log3 / S-Gamut3.Cine then. */
         private fun version01(clips: JSONArray): Document {
             val media = clips.map { val g = it.getJSONObject("grade")
                 media(it, if (g.optString("gamut") == "S_GAMUT3") Log.SLOG3 else Log.SLOG3_CINE, if (g.optBoolean("expandLevels")) Levels.EXPAND else Levels.AUTO) }
-            return Document(media).withSegments(clips.map { it }.zip(media) { o, m ->
+            return Document(media).waiting(clips.map { it }.zip(media) { o, m ->
                 Segment(m.id, m.id, 0, m.info?.durationUs ?: -1, Grade.fromJson(o.getJSONObject("grade")).copy(lutSLog3 = true)) })
         }
     }

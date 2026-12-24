@@ -28,7 +28,7 @@ class Planes(
     val data: Array<ByteBuffer>, val strides: IntArray, val timeUs: Long,
 )
 
-/** A clip as the timeline sees it, ready to open. [open] gives a fresh descriptor each time; the caller closes it. */
+/** A piece as the players see it, ready to open. [picture] gives a fresh descriptor each time; the caller closes it. */
 class Playable(
     val id: String, val startUs: Long, val inUs: Long, val outUs: Long, val fps: Double, val volume: Float,
     /** Identifies the picture file, so cuts within one file do not reopen it. */
@@ -36,61 +36,87 @@ class Playable(
     val picture: () -> android.os.ParcelFileDescriptor, val sound: (() -> FfmpegAudio)?,
     /** How far ahead of the picture's own time a separate recording runs. */
     val soundShiftUs: Long = 0,
+    /** Height in the stack of tracks, and whether the piece hides everything below. */
+    val lane: Int = 0, val covers: Boolean = true,
 ) {
     val endUs get() = startUs + outUs - inUs
 }
 
-/** Writes the timeline's sound from [fromUs] to its end, exactly in step with the picture. [emit] returns false to stop. */
-fun timelineSound(items: List<Playable>, fromUs: Long, emit: (ByteArray) -> Boolean) {
-    fun frames(us: Long) = us * FfmpegAudio.RATE / 1_000_000
-    val edge = 240 // 5 ms fades stop cuts from clicking
-    for (p in items) {
-        if (p.endUs <= fromUs) continue
-        val begin = maxOf(fromUs, p.startUs)
-        var left = frames(p.endUs) - frames(begin)
-        val total = left
-        fun out(b: ByteArray, at: Int, n: Int): Boolean {
-            val o = ByteArray(n * 4)
-            for (i in 0 until n) {
-                val done = total - left + i
-                val g = p.volume * minOf(1f, (done + 1f) / edge, (left - i).toFloat() / edge)
-                for (c in 0..1) {
-                    val k = (at + i) * 4 + c * 2
-                    val v = ((b[k].toInt() and 255 or (b[k + 1].toInt() shl 8)) * g).toInt().coerceIn(-32768, 32767)
-                    o[i * 4 + c * 2] = v.toByte(); o[i * 4 + c * 2 + 1] = (v shr 8).toByte()
-                }
-            }
-            left -= n
-            return emit(o)
+private fun frames(us: Long) = Math.floorDiv(us * FfmpegAudio.RATE, 1_000_000L)
+
+/** Reads one piece's sound block by block. */
+private class Voice(private val p: Playable, fromUs: Long, private val smoothIn: Boolean, private val smoothOut: Boolean) : java.io.Closeable {
+    private val first = frames(maxOf(p.startUs, fromUs))
+    val end = frames(p.endUs)
+    val start = frames(p.startUs)
+    private val shift = frames(p.inUs + p.soundShiftUs) - start
+    private var a: FfmpegAudio? = null
+    private var have = ByteArray(0)
+    private var haveAt = 0L
+    private var over = false
+
+    /** Adds this piece's part of the [n] frames from [pos] to [mix]. */
+    fun add(mix: FloatArray, pos: Long, n: Int) {
+        for (i in maxOf(pos, first) until minOf(pos + n, end)) {
+            val want = i + shift
+            if (!reach(want)) return
+            if (want < haveAt) continue // the recording starts later
+            var g = p.volume
+            if (smoothIn) g *= minOf(1f, (i - first + 1f) / EDGE)
+            if (smoothOut) g *= minOf(1f, (end - i).toFloat() / EDGE)
+            val k = ((want - haveAt) * 4).toInt(); val o = ((i - pos) * 2).toInt()
+            mix[o] += (have[k].toInt() and 255 or (have[k + 1].toInt() shl 8)) * g
+            mix[o + 1] += (have[k + 2].toInt() and 255 or (have[k + 3].toInt() shl 8)) * g
         }
-        val silence = ByteArray(4096 * 4)
-        fun quiet(n: Long): Boolean {
-            var q = n
-            while (q > 0) { val k = minOf(q, 4096L).toInt(); if (!out(silence, 0, k)) return false; q -= k }
+    }
+
+    /** Reads on until the block at hand holds or lies after a place in the file. False when there is no more. */
+    private fun reach(want: Long): Boolean {
+        if (over) return false
+        try {
+            if (a == null) {
+                a = p.sound!!.invoke().also { it.seek((p.inUs + p.soundShiftUs + maxOf(0, first - start) * 1_000_000 / FfmpegAudio.RATE)) }
+                val (b, t) = a!!.next() ?: return false.also { over = true }
+                have = b; haveAt = frames(t)
+            }
+            while (want >= haveAt + have.size / 4) { haveAt += have.size / 4; have = a!!.next()?.first ?: return false.also { over = true } }
             return true
-        }
-        if (p.sound != null && p.volume > 0f) try {
-            p.sound.invoke().use { a ->
-                val target = p.inUs + begin - p.startUs + p.soundShiftUs
-                // A recording that starts after the clip leaves silence before it.
-                a.seek(target)
-                var skip = Long.MIN_VALUE
-                while (left > 0) {
-                    val (b, t) = a.next() ?: break
-                    if (skip == Long.MIN_VALUE) {
-                        skip = frames(target) - frames(t)
-                        if (skip < 0) { if (!quiet(minOf(-skip, left))) return; skip = 0 }
-                    }
-                    val n = b.size / 4
-                    val from = minOf(skip, n.toLong()).toInt()
-                    skip -= from
-                    val k = minOf((n - from).toLong(), left).toInt()
-                    if (k > 0 && !out(b, from, k)) return
-                }
-            }
         } catch (e: java.io.IOException) {
             // A clip whose sound cannot be read plays silent rather than stopping the edit.
+            return false.also { over = true }
         }
-        if (!quiet(left)) return
+    }
+
+    override fun close() { a?.close(); a = null; over = true }
+
+    private companion object { const val EDGE = 240 /* 5 ms fades stop cuts from clicking */ }
+}
+
+/** Mixes the sound of [items] from [fromUs] until [endUs], exactly in step with the picture. [emit] returns false to stop. */
+fun timelineSound(items: List<Playable>, fromUs: Long, endUs: Long = items.maxOfOrNull { it.endUs } ?: 0, emit: (ByteArray) -> Boolean) {
+    var pos = frames(fromUs)
+    val end = frames(endUs)
+    val all = items.filter { it.sound != null && it.volume > 0f && it.endUs > fromUs }
+    // A cut that nobody hears, because the same recording simply runs on, needs no fade.
+    fun runsOn(a: Playable, b: Playable) = a !== b && a.file == b.file && a.endUs == b.startUs && a.outUs == b.inUs && a.soundShiftUs == b.soundShiftUs && a.volume == b.volume
+    val waiting = all.sortedBy { it.startUs }.map { p -> Voice(p, fromUs, p.startUs < fromUs || all.none { runsOn(it, p) }, all.none { runsOn(p, it) }) }.toMutableList()
+    val voices = ArrayList<Voice>()
+    val mix = FloatArray(BLOCK * 2)
+    try {
+        while (pos < end) {
+            val n = minOf(BLOCK.toLong(), end - pos).toInt()
+            while (waiting.isNotEmpty() && waiting[0].start < pos + n) voices += waiting.removeAt(0)
+            mix.fill(0f)
+            for (v in voices) v.add(mix, pos, n)
+            voices.removeAll { v -> (v.end <= pos + n).also { if (it) v.close() } }
+            val out = ByteArray(n * 4)
+            for (i in 0 until n * 2) { val s = Math.round(mix[i]).coerceIn(-32768, 32767); out[i * 2] = s.toByte(); out[i * 2 + 1] = (s shr 8).toByte() }
+            if (!emit(out)) return
+            pos += n
+        }
+    } finally {
+        voices.forEach { it.close() }
     }
 }
+
+private const val BLOCK = 2048

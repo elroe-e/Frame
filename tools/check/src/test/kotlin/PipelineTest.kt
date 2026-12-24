@@ -322,4 +322,69 @@ class PipelineTest {
         val fd = java.io.FileDescriptor::class.java.getDeclaredField("fd").also { it.isAccessible = true }.getInt(raf.fd)
         FfmpegSource("", fd).use { assertNotNull(it.next()) }
     }
+
+    private fun flat(e: Renderer, w: Int, h: Int, v: Int) {
+        fun plane(n: Int, x: Int) = java.nio.ByteBuffer.allocateDirect(n * 2).order(java.nio.ByteOrder.nativeOrder()).also { b -> for (i in 0 until n) b.putShort(i * 2, x.toShort()) }
+        e.load(Planes(w, h, 10, 1, 1, arrayOf(plane(w * h, v), plane(w * h, 512), plane(w * h, 512)), intArrayOf(w * 2, w * 2, w * 2), 0), YuvToCode(true, false, 10, false))
+    }
+    private val asIs = listOf(Grade(look = Look.LOG))
+    private fun pic(e: Renderer, w: Int, h: Int, fill: Boolean = false, o: Float = 1f, b: app.frame.Blend = app.frame.Blend.NORMAL, g: List<Grade> = asIs) = Picture(e, g, Footage(), null, 0, w, h, fill, o, b)
+
+    @Test fun stacksTracks() {
+        val a = Renderer(r); val b = Renderer(r); val m = Compositor(); flat(a, 64, 36, 700); flat(b, 36, 64, 300)
+        val va = 700 / 1023f; val vb = 300 / 1023f; val all = Box(0f, 0f, 128f, 72f)
+        fun at(o: FloatArray, x: Int, y: Int) = o[(y * 128 + x) * 4]
+        // An upright clip over a wide one: the wide one shows at its sides. Filled, it covers everything.
+        for (up in listOf(false, true)) { val o = draw(128, 72) { m.draw(listOf(pic(a, 64, 36), pic(b, 36, 64)), 64 to 36, all, 0f, up) }; assertEquals(va, at(o, 5, 36), .001f); assertEquals(vb, at(o, 64, 36), .001f); assertEquals(va, at(o, 122, 3), .001f) }
+        draw(128, 72) { m.draw(listOf(pic(a, 64, 36), pic(b, 36, 64, fill = true)), 64 to 36, all, 0f, false) }.let { for (x in listOf(0, 64, 127)) assertEquals(vb, at(it, x, 70), .001f) }
+        // Alone it gets black bars, and nothing at all is black.
+        draw(128, 72) { m.draw(listOf(pic(b, 36, 64)), 64 to 36, all, 0f, false) }.let { assertEquals(0f, at(it, 5, 36), 0f); assertEquals(vb, at(it, 64, 36), .001f) }
+        draw(128, 72) { m.draw(emptyList(), 64 to 36, all, 0f, true) }.let { assertEquals(0f, it.filterIndexed { i, _ -> i % 4 < 3 }.max(), 0f) }
+        flat(b, 64, 36, 300)
+        val want = mapOf("NORMAL" to vb, "MULTIPLY" to va * vb, "SCREEN" to va + vb - va * vb, "OVERLAY" to 1 - 2 * (1 - va) * (1 - vb), "SOFT" to va - (1 - 2 * vb) * va * (1 - va), "ADD" to min(1f, va + vb), "DARKEN" to vb, "LIGHTEN" to va, "DIFFERENCE" to va - vb)
+        for (x in app.frame.Blend.entries) for (o in listOf(1f, .25f)) { val c = draw(128, 72) { m.draw(listOf(pic(a, 64, 36), pic(b, 64, 36, o = o, b = x)), 64 to 36, all, 0f, true) }; assertEquals("$x $o", va + (want.getValue(x.name) - va) * o, at(c, 60, 30), .0015f) }
+        // The scopes' small picture is the same frame.
+        val s = draw(32, 18) { val p = listOf(pic(a, 64, 36), pic(b, 64, 36, o = .5f)); m.draw(p, 64 to 36, Box(0f, 0f, 32f, 18f), 0f, false); m.again(p, false) }; assertEquals((va + vb) / 2, s[0], .001f)
+    }
+
+    /** One plain clip takes the same path as in 0.4, to the last bit, and a stack of it with nothing on top differs by less than a code. */
+    @Test fun oneTrackLooksAsBefore() {
+        val m = Compositor(); FfmpegSource(File(clips, "hevc422.mp4").path).use { s -> r.load(s.next()!!, std(s.info)) }
+        val g = listOf(Grade(exposure = .4f, contrast = 1.2f, saturation = 1.3f))
+        val old = draw(1920, 1080) { r.grade(g, Footage(), null, 0f, true) }; val new = draw(1920, 1080) { m.draw(listOf(pic(r, 1920, 1080, g = g)), 3840 to 2160, Box(0f, 0f, 1920f, 1080f), 0f, true) }
+        assertArrayEquals(old, new, 0f)
+        val e = Renderer(r); flat(e, 64, 36, 0); val stack = draw(1920, 1080) { m.draw(listOf(pic(r, 1920, 1080, g = g), pic(e, 64, 36, o = 0f)), 3840 to 2160, Box(0f, 0f, 1920f, 1080f), 0f, true) }
+        assertEquals(0f, old.indices.maxOf { abs(old[it] - stack[it]) }, 1f / 1023)
+        // Zoomed in, a stack shows the same detail as the matching part of the whole.
+        val z = draw(480, 270) { m.draw(listOf(pic(r, 1920, 1080, g = g), pic(e, 64, 36, o = 0f)), 3840 to 2160, Box(-960f, -270f, 1920f, 1080f), 0f, true) }
+        var worst = 0f; for (y in 2 until 268) for (x in 2 until 478) for (c in 0..2) worst = max(worst, abs(z[(y * 480 + x) * 4 + c] - old[((1080 - 270 - 270 + y) * 1920 + 960 + x) * 4 + c])); assertEquals(0f, worst, 1.5f / 1023)
+    }
+
+    @Test fun mixesTracks() {
+        fun item(id: String, start: Long, a: Long, b: Long, v: Float) = Playable(id, start, a, b, 25.0, v, "f", { error("") }, { FfmpegAudio(File(clips, "counter.mp4").path) })
+        fun pcm(l: List<Playable>, end: Long, from: Long = 0): ShortArray { val o = java.io.ByteArrayOutputStream(); timelineSound(l, from, end) { o.write(it); true }
+            return ShortArray(o.size() / 4).also { a -> val b = java.nio.ByteBuffer.wrap(o.toByteArray()).order(java.nio.ByteOrder.LITTLE_ENDIAN); for (i in a.indices) a[i] = b.getShort(i * 4) } }
+        val one = pcm(listOf(item("a", 0, 500_000, 1_500_000, 1f)), 2_000_000); assertEquals("silence fills the end", 96_000, one.size); assertEquals(0, one.drop(48_000).maxOf { abs(it.toInt()) })
+        // The same sound twice is twice as loud, and a cut that changes nothing is not heard at all.
+        val two = pcm(listOf(item("a", 0, 500_000, 1_500_000, 1f), item("b", 0, 500_000, 1_500_000, 1f)), 1_000_000); for (i in 300 until 47_000) assertEquals(one[i] * 2.0, two[i].toDouble(), 1.0)
+        val cut = pcm(listOf(item("a", 0, 500_000, 900_000, 1f), item("b", 400_000, 900_000, 1_500_000, 1f)), 1_000_000); for (i in 0 until 48_000) assertEquals("at $i", one[i].toDouble(), cut[i].toDouble(), 1.0)
+        // A second track that comes and goes leaves the first alone.
+        val over = pcm(listOf(item("a", 0, 500_000, 1_500_000, 1f), item("b", 300_000, 500_000, 700_000, .5f)), 1_000_000); assertEquals(one[10_000], over[10_000]); assertEquals(one[30_000], over[30_000])
+        val late = pcm(listOf(item("a", 0, 500_000, 1_500_000, 1f), item("b", 300_000, 500_000, 700_000, .5f)), 1_000_000, 200_000); for (i in 600 until 38_000) assertEquals(over[9_600 + i].toDouble(), late[i].toDouble(), 1.0)
+        val loud = pcm(List(9) { item("$it", 0, 500_000, 900_000, 2f) }, 400_000); assertEquals("too loud stops at the limit instead of wrapping", 32767, loud.maxOf { it.toInt() })
+    }
+
+    @Test fun showsWhatIsOnTop() {
+        fun p(id: String, a: Long, b: Long, lane: Int, covers: Boolean = true) = Playable(id, a, 0, b - a, 25.0, 1f, id, { error("") }, null, 0, lane, covers)
+        val l = listOf(p("main", 0, 100, 0), p("broll", 20, 40, 1), p("title", 30, 60, 2, false))
+        fun at(t: Long) = Player.inView(l, t, 100).map { it.id }
+        assertEquals(listOf("main"), at(0)); assertEquals(listOf("broll"), at(20)); assertEquals(listOf("broll", "title"), at(30)); assertEquals(listOf("main", "title"), at(40)); assertEquals(listOf("main"), at(100)); assertEquals(listOf(30L, 40L), Player.turns(l, 20, 50))
+    }
+
+    /** Frame n of this clip has luma 100 + n, so every picture tells which one it is. */
+    @Test fun scrubbingShowsANewFrameEachStep() {
+        val seen = ArrayList<Pair<Int, Int>>(); FfmpegSource(File(clips, "counter.mp4").path).use { s -> s.spread(STRIP) { k, f -> seen += k to (f.data[0].order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort(0) / 4 - 100) } }
+        assertEquals("40 different frames out of 50", STRIP, seen.map { it.second }.distinct().size); assertEquals((0 until STRIP).toList(), seen.map { it.first })
+        for ((k, n) in seen) assertEquals("step $k", k * 50.0 / STRIP, n.toDouble(), 1.0)
+    }
 }

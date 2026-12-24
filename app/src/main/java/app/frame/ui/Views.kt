@@ -14,12 +14,9 @@ import android.view.MotionEvent
 import android.graphics.LinearGradient
 import android.graphics.Shader
 import android.view.ScaleGestureDetector
-import app.frame.Segment
-import app.frame.at
 import app.frame.color.Layer
 import app.frame.color.Shape
 import app.frame.color.sampleAround
-import app.frame.starts
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -380,101 +377,6 @@ class ScopeView(c: Context, private vararg val modes: String) : Control(c) {
 fun timecode(us: Long, fps: Double): String {
     val s = us / 1_000_000
     return "%02d:%02d:%02d".format(s / 60, s % 60, ((us % 1_000_000) * fps / 1e6 + .01).toInt())
-}
-
-/**
- * The timeline. The playhead stays in the middle and the clips slide under it. The clip under the playhead is the
- * selected one, and its edges can be dragged to trim it.
- */
-@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class Track(
-    c: Context, private val thumb: (Segment) -> Bitmap?, private val name: (Segment) -> String,
-    private val onSeek: (Long) -> Unit,
-    /** Which piece, whether its start edge moved, by how much from where the drag began, and whether it is over. */
-    private val onTrim: (String, Boolean, Long, Boolean) -> Unit,
-) : Control(c) {
-    var pieces: List<Segment> = emptyList()
-        set(v) { field = v; starts = v.starts(); invalidate() }
-    var timeUs = 0L
-        set(v) { field = v; contentDescription = "Timeline at ${timecode(v, 25.0)}"; invalidate() }
-    private var starts: List<Long> = emptyList()
-    private var perSecond = 60 * d
-    private var mode = 0 // 1 scroll, 2 trim start, 3 trim end, 4 pinch
-    private var downX = 0f
-    private var fromUs = 0L
-    private var held = ""
-    private var moved = false
-    private val box = RectF()
-    private val clip = Path()
-    private val photo = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val pinch = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(g: ScaleGestureDetector): Boolean { perSecond = (perSecond * g.scaleFactor).coerceIn(4 * d, 600 * d); invalidate(); return true }
-    })
-
-    private val total get() = if (pieces.isEmpty()) 0L else starts.last() + pieces.last().lengthUs
-    private fun x(us: Long) = width / 2f + (us - timeUs) / 1e6f * perSecond
-    private fun us(px: Float) = (px / perSecond * 1e6f).toLong()
-
-    override fun onDraw(c: Canvas) {
-        val top = 6 * d; val bottom = height - 6 * d
-        val now = pieces.at(timeUs)
-        pieces.forEachIndexed { i, s ->
-            box.set(x(starts[i]) + d, top, x(starts[i] + s.lengthUs) - d, bottom)
-            if (box.right < 0 || box.left > width || box.width() < 1) return@forEachIndexed
-            fill.color = Ui.RAISED
-            c.drawRoundRect(box, 6 * d, 6 * d, fill)
-            thumb(s)?.let { b ->
-                c.save()
-                clip.reset(); clip.addRoundRect(box, 6 * d, 6 * d, Path.Direction.CW); c.clipPath(clip)
-                val w = (bottom - top) * b.width / b.height
-                var at = box.left + maxOf(0f, kotlin.math.floor(-box.left / w)) * w
-                while (at < minOf(box.right, width.toFloat())) { c.drawBitmap(b, null, RectF(at, top, at + w, bottom), photo); at += w }
-                fill.color = Color.argb(if (i == now) 20 else 110, 0, 0, 0)
-                c.drawRect(box, fill)
-                c.restore()
-            }
-            if (i == now) {
-                line.strokeWidth = 2 * d; line.color = Ui.ACCENT
-                c.drawRoundRect(box, 6 * d, 6 * d, line)
-                fill.color = Ui.ACCENT
-                for (e in floatArrayOf(box.left, box.right - 7 * d)) c.drawRoundRect(e, top, e + 7 * d, bottom, 3 * d, 3 * d, fill)
-            }
-        }
-        line.strokeWidth = 2 * d; line.color = Ui.TEXT
-        c.drawLine(width / 2f, 0f, width / 2f, height.toFloat(), line)
-    }
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (pieces.isEmpty()) return false
-        parent.requestDisallowInterceptTouchEvent(true)
-        pinch.onTouchEvent(e)
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = e.x; fromUs = timeUs; moved = false
-                val i = pieces.at(timeUs)
-                val a = x(starts[i]); val b = x(starts[i] + pieces[i].lengthUs)
-                held = pieces[i].id
-                val reach = minOf(22 * d, maxOf(8 * d, (b - a) / 3))
-                mode = if (abs(e.x - a) < reach) 2 else if (abs(e.x - b) < reach) 3 else 1
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> { if (mode == 2 || mode == 3) onTrim(held, mode == 2, us(e.x - downX), true); mode = 4 }
-            MotionEvent.ACTION_MOVE -> if (moved || abs(e.x - downX) > slop) {
-                moved = true
-                when (mode) {
-                    1 -> { timeUs = (fromUs - us(e.x - downX)).coerceIn(0, total); onSeek(timeUs) }
-                    2, 3 -> onTrim(held, mode == 2, us(e.x - downX), false)
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (moved && (mode == 2 || mode == 3)) onTrim(held, mode == 2, us(e.x - downX), true)
-                else if (!moved && mode != 4 && e.actionMasked == MotionEvent.ACTION_UP) {
-                    timeUs = (timeUs + us(e.x - width / 2f)).coerceIn(0, total); onSeek(timeUs)
-                }
-                mode = 0
-            }
-        }
-        return true
-    }
 }
 
 /** Holds the picture. Two fingers zoom and move it, one finger moves it while it is enlarged, and a double tap zooms in or out. */

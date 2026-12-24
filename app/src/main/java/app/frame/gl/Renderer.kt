@@ -92,14 +92,23 @@ fun FloatArray.direct(): java.nio.FloatBuffer =
  * Each pass keeps its picture and runs again only when something before it changed. Lives on one GL thread.
  * The pictures between passes are 32-bit: rounding to half float after every node adds up to several 10-bit codes.
  */
-class Renderer {
+class Renderer(with: Renderer? = null) {
+    /** The compiled programs, which renderers of one graphics context can share. */
+    private class Programs {
+        val input by lazy { Program(Shaders.INPUT) }
+        val node by lazy { Program(Shaders.NODE) }
+        val output = Program(Shaders.OUTPUT)
+        val copy by lazy { Program(Shaders.COPY) }
+        val planar by lazy { Program(Shaders.PLANAR) }
+    }
+    private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
         private set
-    private val input by lazy { Program(Shaders.INPUT) }
-    private val node by lazy { Program(Shaders.NODE) }
-    private val output = Program(Shaders.OUTPUT)
-    private val copy by lazy { Program(Shaders.COPY) }
-    private val planar by lazy { Program(Shaders.PLANAR) }
+    private val input get() = shared.input
+    private val node get() = shared.node
+    private val output get() = shared.output
+    private val copy get() = shared.copy
+    private val planar get() = shared.planar
     private val hasYuvTarget = GL.glGetString(GL.GL_EXTENSIONS)?.contains("GL_EXT_YUV_target") == true
     private val external by lazy { Program(if (hasYuvTarget) Shaders.EXTERNAL_YUV else Shaders.EXTERNAL_RGB) }
     private var lut = 0
@@ -374,7 +383,7 @@ class Renderer {
         GL.glUseProgram(copy.id)
         GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
         smooth(s, s.width != box[2] || s.height != box[3])
-        copy.set("uTex", 0)
+        copy.set("uTex", 0); copy.set("uDither", 0f)
         draw(copy, uv(toSurface, 0))
     }
 

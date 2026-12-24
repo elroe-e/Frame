@@ -34,7 +34,7 @@ class Project private constructor(private val dir: File) {
         load()?.let { d ->
             // Nothing can bring back clips that were removed, because undo starts afresh here.
             val used = d.media.mapTo(HashSet()) { it.id }
-            dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used) it.delete() }
+            dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used || it.name.endsWith(".strip.jpg")) it.delete() } // .strip.jpg is from 0.4
             // A proxy that is gone, for example after going back to a backup, is made again.
             history.now = d.copy(media = d.media.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
             doc = history.now
@@ -91,21 +91,24 @@ class Project private constructor(private val dir: File) {
     /** Returns once everything is on disk. */
     fun flush() { writer.submit(::save).get() }
 
-    /** The timeline for playback. Pieces whose file is not ready yet are left out. */
-    fun playables(c: Context, segments: List<Segment> = this.segments): List<Playable> {
+    /** The pictures and the sounds of a timeline, for playing and exporting. Pieces whose file is not ready yet are left out. */
+    fun playables(c: Context, t: Timeline): Pair<List<Playable>, List<Playable>> {
         val app = c.applicationContext
-        var t = 0L
-        return segments.mapNotNull { s ->
-            val m = of(s)
-            val i = m?.info
-            if (m == null || i == null || !m.ready || s.lengthUs == 0L) return@mapNotNull null
-            val original = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
-            val link = m.sound?.let { l -> get(l.media)?.let { it to l } }
-            val recorder = link?.let { (r, _) -> { app.contentResolver.openFileDescriptor(Uri.parse(r.uri), "r") ?: throw java.io.IOException("The sound recording cannot be opened.") } }
-            Playable(s.id, t, s.inUs, s.outUs, i.fps, s.volume, "${m.id} ${if (m.proxy) m.proxySide else -1}",
-                if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original,
-                if (recorder != null) ({ sound(recorder) }) else if (i.hasAudio) ({ sound(original) }) else null, link?.second?.offsetUs ?: 0).also { t = it.endUs }
-        }
+        val d = doc
+        fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && it.ready && s.lengthUs > 0 }
+        fun original(m: Media) = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
+        val pictures = t.video.withIndex().filter { it.value.on }.flatMap { (i, l) -> l.items.mapNotNull { s ->
+            val m = ready(s) ?: return@mapNotNull null
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else -1}",
+                if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original(m), null, 0, i, d.covers(s, t))
+        } }
+        val sounds = t.heard.flatMap { l -> l.items.mapNotNull { s ->
+            val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
+            // A clip that was matched with a separate recording is heard through that.
+            val link = m.sound?.let { l -> d[l.media]?.let { it to l } }
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0)
+        } }
+        return pictures to sounds
     }
 
     fun listen(l: () -> Unit) { listeners += l }
@@ -113,8 +116,8 @@ class Project private constructor(private val dir: File) {
 
     fun proxyFile(id: String) = File(dir, "$id.mp4")
     fun thumbFile(id: String) = File(dir, "$id.jpg")
-    /** Small frames from all through the clip, side by side. */
-    fun stripFile(id: String) = File(dir, "$id.strip.jpg")
+    /** Small frames from all through the clip, in rows. */
+    fun stripFile(id: String) = File(dir, "$id.frames.jpg")
 
     private val lutDir = File(dir, "luts").apply { mkdirs() }
     private val cubes = HashMap<String, Cube>()
