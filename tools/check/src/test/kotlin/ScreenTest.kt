@@ -127,7 +127,7 @@ class ScreenTest {
             tab(a, "Masks"); shot(a, "masks0"); tab(a, "+ Mask"); idle(); shot(a, "masks"); 
             val m = all(a.window.decorView).filterIsInstance<ShapeView>().first(); drag(m, m.width / 2f, m.height / 2f, m.width / 2f + 120, m.height / 2f - 40); idle(); shot(a, "masks2")
             val l = p.segments.flatMap { it.grade.layers }.first(); assertTrue(l.cx > .55f && l.cy < .48f)
-            tab(a, "Limit to that color"); idle(); shot(a, "masks3")
+            tab(a, "Use the key"); idle(); shot(a, "masks3")
             tab(a, "Look"); idle(); shot(a, "look")
             for (n in listOf("Media", "Cut", "Audio", "Deliver")) { find(a, "$n page").performClick(); idle(); shot(a, "page-$n") }
             assertTrue(all(a.window.decorView).any { it is TextView && it.isShown && it.text == "Full size, 3840×2160" })
@@ -141,15 +141,17 @@ class ScreenTest {
     /** Like [tab], for a button that another page has too. */
     private fun press(a: MainActivity, s: String) { all(a.window.decorView).first { it is TextView && it.isShown && it.text == s }.performClick() }
 
+    private fun plus(a: MainActivity, s: String) { press(a, "+ Node"); idle(); val l = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().listView; pickItem((0 until l.adapter.count).first { val t = l.adapter.getItem(it).toString(); t.startsWith(s) || s == "After" && t == "Node after this one" }) }
+
     @Test fun nodeGraph() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a)
             val n = { p.segments[0].nodes }; var from = 400f; fun exposure(v: Float) { press(a, "Adjust"); idle(); from += 120; val e = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Exposure") }; drag(e, from, 90f, from + v, 92f); idle() }
             exposure(120f); press(a, "Nodes"); idle(); shot(a, "nodes1")
-            press(a, "+ After"); idle(); exposure(-150f); assertTrue(n()[0].grade.exposure > .2f && n()[1].grade.exposure < -.2f); shot(a, "nodes-bar")
-            press(a, "Nodes"); press(a, "+ Parallel"); idle(); press(a, "Masks"); press(a, "+ Mask"); idle(); press(a, "Nodes"); press(a, "+ Outside"); idle()
+            plus(a, "After"); idle(); exposure(-150f); assertTrue(n()[0].grade.exposure > .2f && n()[1].grade.exposure < -.2f); shot(a, "nodes-bar")
+            press(a, "Nodes"); plus(a, "Parallel"); idle(); press(a, "Masks"); press(a, "+ Mask"); idle(); press(a, "Nodes"); plus(a, "Outside"); idle()
             assertEquals(listOf("1", "2", "3", "5", "4"), n().map { it.id }); assertEquals("3", n()[3].outside); assertTrue(has(a, "Outside node 3"))
-            press(a, "+ Color space"); idle(); assertEquals("behind the chosen node, in its branch", listOf("5"), n().first { it.tool == Tool.SPACE }.inputs); assertEquals(Output(Look.LOG), p.segments[0].out)
+            plus(a, "Color space"); idle(); assertEquals("behind the branches", listOf("4"), n().first { it.tool == Tool.SPACE }.inputs); assertEquals(Output(on = false), p.segments[0].out); assertTrue(has(a, "Not used, because")); shot(a, "out-node")
             press(a, "Delete"); idle(); assertNull("the automatic output comes back", p.segments[0].out); assertEquals(5, n().size)
             val g = all(a.window.decorView).filterIsInstance<GraphView>().first { it.isShown }; fun tap(id: String) { val b = g.place(id)!!; for ((i, act) in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).withIndex()) g.dispatchTouchEvent(MotionEvent.obtain(0L, i * 10L, act, b.centerX(), b.centerY(), 0)); idle() }
             tap("2"); assertEquals("2", g.chosen); assertTrue(has(a, "Node 2")); shot(a, "nodes2")
@@ -158,7 +160,7 @@ class ScreenTest {
             press(a, "Copy"); tap("1"); press(a, "Paste"); idle(); assertEquals(1, n()[0].grade.layers.size); find(a, "Undo").performClick(); idle(); assertEquals(0, n()[0].grade.layers.size)
             assertEquals("the other clip is as it was", listOf(Node("1")), p.segments[1].nodes)
             // White balance gets its own node ahead of everything, and Pick white works on that one.
-            press(a, "+ White balance"); idle(); assertEquals("White balance", n()[0].label); a.white(floatArrayOf(.55f, .52f, .45f)); idle(); assertTrue(n()[0].grade.temp < -5); assertEquals(0f, n()[1].grade.temp)
+            plus(a, "White balance"); idle(); assertEquals("White balance", n()[0].label); a.white(floatArrayOf(.55f, .52f, .45f)); idle(); assertTrue(n()[0].grade.temp < -5); assertEquals(0f, n()[1].grade.temp)
             shot(a, "nodes3")
             // The whole timeline has nodes of its own.
             press(a, "Whole timeline"); idle(); exposure(100f); assertTrue(p.document.timeline.nodes[0].grade.exposure > 0); press(a, "Nodes"); press(a, "This clip"); idle()
@@ -169,6 +171,62 @@ class ScreenTest {
             val many = serial(*Array(20) { Grade(exposure = it * .1f, layers = listOf(Layer())) }).map { it.keyed(0).keyed(2_000_000) }
             p.change { d -> d.withTimeline(d.timeline.change("s1") { it.copy(nodes = many) }) }; press(a, "Nodes"); idle(); shot(a, "nodes20")
             val ms = (1..60).map { k -> val t = System.nanoTime(); a.seekTo(k * 40_000L); (System.nanoTime() - t) / 1e6 }.drop(20).sorted(); println("moving the playhead with 20 nodes: ${"%.1f".format(ms[20])} ms, at most ${"%.1f".format(ms.last())}"); assertTrue(ms[20] < 8)
+        }
+    }
+
+    /** With every switch on the Nodes tab off, nothing converts the picture any more. */
+    @Test fun everythingOffShowsLog() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); val s = { p.segments[0] }; val look = { a.recipe()!!.look }
+            press(a, "Nodes"); idle(); shot(a, "out-on"); assertEquals(Look.REC709, look()); find(a, "Color space transform on").performClick(); idle(); assertEquals(Look.LOG, look()); assertTrue(has(a, "Off. The picture is")); shot(a, "out-off")
+            find(a, "Color space transform off").performClick(); idle(); assertNull(s().out); assertEquals(Look.REC709, look())
+            // The step, its list and the Look tab are one setting.
+            find(a, "Color space transform").performClick(); idle(); pickItem(1); assertEquals(Output(Look.FILMIC), s().out); press(a, "Look"); idle(); press(a, "Off"); idle(); press(a, "Nodes"); idle(); assertEquals(Look.LOG, look()); find(a, "Color space transform off").performClick(); idle(); assertEquals(Look.REC709, look())
+            // The end of the graph is the same switch.
+            val g = all(a.window.decorView).filterIsInstance<GraphView>().first { it.isShown }; for ((i, act) in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).withIndex()) g.dispatchTouchEvent(MotionEvent.obtain(0L, i * 10L, act, g.end().centerX(), g.end().centerY(), 0)); idle(); assertEquals(Look.LOG, look()); find(a, "Undo").performClick(); idle()
+            // A grade from before 0.5.2 has an output of its own, which waits while a node of the timeline does the work.
+            p.change { d -> d.withTimeline(d.timeline.change("s1") { it.copy(out = Output(Look.FILMIC)) }) }; idle(); assertEquals(Look.FILMIC, look())
+            press(a, "Whole timeline"); plus(a, "Color space"); idle(); assertEquals(Look.LOG, look()); assertEquals(Output(Look.FILMIC), s().out); press(a, "Delete"); idle(); assertEquals(Look.FILMIC, look()); assertEquals(Output(), p.document.timeline.color.output)
+            // The same on the clip itself, and the output is what it was afterwards.
+            press(a, "This clip"); plus(a, "Color space"); idle(); press(a, "Turn off"); idle(); assertEquals("off means log", Look.LOG, look()); assertFalse(a.recipe()!!.finished)
+            press(a, "Turn on"); idle(); press(a, "Look"); idle(); press(a, "Rec.709"); idle(); assertEquals("never twice", Look.LOG, look()); assertTrue(has(a, "Not used right now")); shot(a, "out-look")
+            press(a, "Nodes"); press(a, "Turn off"); idle(); assertTrue(has(a, "S-Log3 / S-Gamut3.Cine to Rec.709")); find(a, "Color space transform on").performClick(); idle(); assertEquals(Look.LOG, look())
+            p.flush(); assertEquals(p.document.timelines, open(p.thumbFile("a").parentFile!!).document.timelines)
+        }
+    }
+
+    /** The size of an S24 Ultra with the usual display settings. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun addingNodesIsInSight() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); press(a, "Nodes"); idle(); shot(a, "ultra-nodes")
+            for (v in listOf(all(a.window.decorView).first { it is TextView && it.isShown && it.text == "+ Node" }, find(a, "Color space transform on"))) { val r = android.graphics.Rect(); assertTrue(v.getGlobalVisibleRect(r)); assertEquals("nothing cut off", v.height, r.height()); assertEquals(v.width, r.width()) }
+            plus(a, "After"); plus(a, "After"); shot(a, "ultra-nodes3"); find(a, "Color space transform on").performClick(); idle(); shot(a, "ultra-off")
+        }
+    }
+
+    /** The tools of version 0.7, at the size of an S24 Ultra. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun advancedTools() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); val g = { p.segments[0].grade }; val m = { g().more }
+            fun slide(n: String, by: Float) { val e = all(a.window.decorView).filterIsInstance<Slider>().first { it.isShown && it.contentDescription.startsWith(n) }; drag(e, 200f, 100f, 200f + by, 102f); idle() }
+            fun way(i: Int) { find(a, "Kind of wheels").performClick(); idle(); pickItem(i) }
+            press(a, "Wheels"); idle(); shot(a, "t-wheels"); way(1); shot(a, "t-bars0")
+            val b = all(a.window.decorView).filterIsInstance<BarsView>().first { it.isShown }; drag(b, b.width * .375f, b.height * .6f, b.width * .375f, b.height * .4f); idle(); val l = g().lift.rgb(.5f, 1f); assertTrue(l.toList().toString(), l[0] > .1f && kotlin.math.abs(l[1]) < 1e-4f && kotlin.math.abs(l[2]) < 1e-4f); shot(a, "t-bars")
+            way(2); shot(a, "t-log"); val w = all(a.window.decorView).filterIsInstance<WheelView>().first { it.isShown }; drag(w, w.width / 2f, w.height * .4f, w.width / 2f + 60f, w.height * .4f); idle(); assertTrue("${m().logs}", m().logs[0].x > .05f); slide("Shadows end", 200f); assertTrue(m().logLow > .3f)
+            way(3); press(a, "Shadow  ▾"); idle(); pickItem(4); slide("Edge", 200f); assertTrue(m().zones[4].edge > 1.6f); assertEquals(Zone.ALL[2], m().zones[2]); shot(a, "t-zones")
+            press(a, "Adjust"); idle(); shot(a, "t-adjust"); val s = all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }; s.scrollTo(0, 100000); idle(); shot(a, "t-mixer"); press(a, "Green from"); idle(); slide("Red", 200f); assertTrue(m().mixer[3] > .05f); assertEquals(1f, m().mixer[4]); press(a, "Reset"); idle(); assertEquals(More.MIXER, m().mixer)
+            press(a, "Curves"); idle(); press(a, "Sat by light"); idle(); val v = all(a.window.decorView).filterIsInstance<CurveView>().first(); drag(v, v.width / 2f, v.height / 2f, v.width / 2f, v.height * .2f); idle(); assertEquals(3, m().satCurves[0].points.size); shot(a, "t-curves")
+            press(a, "Warper"); idle(); val n = all(a.window.decorView).filterIsInstance<WarpView>().single(); shot(a, "t-warp0")
+            val r = minOf(n.width, n.height) / 2f - 10 * a.resources.displayMetrics.density; val x = { u: Float -> n.width / 2f + u * r }; val y = { u: Float -> n.height / 2f - u * r }
+            val q = Warp.hue(1 + 24 + 2); drag(n, x(q.first), y(q.second), x(q.first) + 40, y(q.second) - 40); idle(); val at = m().warpHue.indices.filter { m().warpHue[it] != 0f }; assertEquals(listOf((1 + 24 + 2) * 2, (1 + 24 + 2) * 2 + 1), at); shot(a, "t-warp")
+            press(a, "Light"); idle(); shot(a, "t-warplight"); press(a, "Strokes"); idle(); drag(n, x(.3f), y(.3f), x(.6f), y(.1f)); idle(); assertEquals(1, m().strokes.size); assertEquals(.3f, m().strokes[0].x, .02f); assertEquals(.6f, m().strokes[0].toX, .03f); shot(a, "t-strokes")
+            press(a, "Find a color"); idle(); assertTrue(a.warping); press(a, "Tap the picture…"); idle(); assertFalse(a.warping)
+            press(a, "Effects"); idle(); slide("Blur", 200f); assertTrue(m().blur > 0); shot(a, "t-effects")
+            press(a, "Masks"); press(a, "+ Mask"); idle(); press(a, "Curve"); idle(); assertEquals(6, g().layers[0].corners.size); shot(a, "t-curve")
+            val h = all(a.window.decorView).filterIsInstance<ShapeView>().single(); val k = g().layers[0]; val f = h.picture; drag(h, f.left + k.cx * f.width() + k.rx * f.height(), f.centerY(), f.left + k.cx * f.width() + k.rx * f.height() + 60, f.centerY() + 30); idle(); assertTrue(g().layers[0].corners[0].x > 1.1f); assertEquals(k.corners[1], g().layers[0].corners[1]); assertEquals(0, h.corner); shot(a, "t-curve2")
+            press(a, "Red, green, blue"); idle(); press(a, "Use the key"); idle(); val seen = { q: String -> all(a.window.decorView).any { it is Slider && it.isShown && it.contentDescription.startsWith(q) } }; assertTrue(seen("Red from")); assertFalse(seen("Brightness from")); press(a, "Tapped colors"); idle(); val t = all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }; t.scrollTo(0, 700); idle(); shot(a, "t-keys")
+            press(a, "Nodes"); plus(a, "After"); press(a, "Areas of nodes…"); idle(); pickItem(0); assertEquals(listOf(Borrow("1")), p.segments[0].nodes[1].areas); assertTrue(has(a, "Area of node 1")); shot(a, "t-areas")
+            p.flush(); assertEquals(p.document.timelines, open(p.thumbFile("a").parentFile!!).document.timelines)
         }
     }
 

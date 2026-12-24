@@ -49,18 +49,48 @@ internal class Grading(private val a: MainActivity) {
     /** A control moved. Once a node has keyframes, every change makes or moves one at the playhead. */
     fun change(g: Grade, done: Boolean) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.changed(g, timeUs, canKey && it.keys.isNotEmpty()) }, done) else a.toast("Choose a grade node first. This one is a ${node.tool.label.lowercase()} node.") }
 
+    /** Changes one of the node's masks at all of its keyframes. */
+    fun mask(i: Int, f: (Layer) -> Layer) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.mask(i, f) }) }
+
     private fun display(l: List<Node>) = l.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY }
 
     fun put(l: List<Node>, done: Boolean = true) {
         val s = seg ?: return
         // A node that makes the finished picture takes the place of the automatic output, so that switching it off shows the log picture.
         val had = display(stored); val has = display(l)
-        fun out(now: Output?, usual: Output?) = if (has && !had) Output(Look.LOG) else if (had && !has && now?.look == Look.LOG) usual else now
+        fun out(now: Output) = if (has && !had) now.copy(on = false) else if (had && !has) (if (now.look == Look.LOG) Output() else now.copy(on = true)) else now
         when (scope) {
-            Scope.CLIP -> a.apply(a.line.change(s.id) { it.copy(nodes = l, out = out(it.out, null)) }, done, s.id)
-            Scope.ALL -> a.apply(a.line.copy(nodes = l, color = a.line.color.let { it.copy(output = out(it.output, Output())!!) }), done)
+            Scope.CLIP -> a.apply(a.line.change(s.id) { it.copy(nodes = l, out = if (had == has) it.out else own(out(this.out))) }, done, s.id)
+            Scope.ALL -> a.apply(a.line.copy(nodes = l, color = a.line.color.let { it.copy(output = out(it.output)) }), done)
             else -> a.apply(a.line.copy(groups = a.line.groups.map { if (it.id != s.group) it else if (scope == Scope.PRE) it.copy(pre = l) else it.copy(post = l) }), done)
         }
+    }
+    /** A clip whose output is the timeline's has none of its own. */
+    private fun own(o: Output) = o.takeIf { it != a.line.color.output }
+
+    /** The output is the last step after all nodes. Switched off together with them, it leaves the log picture. */
+    private fun switchOutput() {
+        val s = seg ?: return
+        if (a.recipe()?.finished == true) return a.toast("A Color space node already makes the finished picture. Switch that node off to see the log picture.")
+        val usual = a.line.color.output
+        val next = if (out.converts) out.copy(on = false) else if (out.look != Look.LOG) out.copy(on = true) else if (s.out != null && usual.converts) usual else Output()
+        set(next)
+    }
+    /** The nodes of the whole timeline go with the timeline's output, unless the clip has one of its own. */
+    private fun set(o: Output) { val s = seg ?: return
+        if (scope == Scope.ALL && s.out == null) a.apply(a.line.copy(color = a.line.color.copy(output = o)), true) else a.apply(a.line.change(s.id) { it.copy(out = own(o)) }, true, s.id) }
+
+    private fun chooseOutput() {
+        val all = listOf(Output(), Output(Look.FILMIC)) + a.project.luts().map { Output(Look.LUT, it) }
+        AlertDialog.Builder(a).setTitle("Color space transform to").setSingleChoiceItems(all.map { it.title() }.toTypedArray(), all.indexOfFirst { it.look == out.look && it.lut == out.lut }) { d, i ->
+            set(if (all[i].look == Look.LUT) out.copy(look = Look.LUT, lut = all[i].lut, on = true) else all[i]); d.dismiss() }.setNegativeButton("Cancel", null).show()
+    }
+
+    /** Everything that can be put into the graph. */
+    private fun chooseNew() {
+        val all = listOfNotNull("Node after this one" to { add("after") }, ("Color space" to { add("space") }).takeIf { scope == Scope.CLIP || scope == Scope.ALL }, "White balance" to { balance() },
+            "Node before this one" to { add("before") }, "Parallel node" to { add("beside") }, "Layer node" to { add("layer") }, "Outside node, where this one's masks do not work" to { add("outside") })
+        AlertDialog.Builder(a).setTitle("Add to node ${nodes.number(node.id)}").setItems(all.map { it.first }.toTypedArray()) { _, i -> all[i].second() }.setNegativeButton("Cancel", null).show()
     }
     /** Picking a color needs the node to be in the picture's recipe. */
     fun settle() { if (stored.isEmpty()) put(nodes) }
@@ -77,7 +107,8 @@ internal class Grading(private val a: MainActivity) {
             "beside" -> l.beside(now, n, Tool.PARALLEL)
             "layer" -> l.beside(now, n, Tool.LAYER)
             "outside" -> { if (node.grade.layers.isEmpty()) return a.toast("An outside node works where this node's masks do not. Add a mask to this node first."); l.after(now, n.copy(outside = now)) }
-            else -> l.after(now, n.copy(tool = Tool.SPACE)).let { x -> // it reads what reaches it
+            // Branches that come together have to be in one space, so there it goes behind them all.
+            else -> l.after(if (l.dropWhile { it.id != now }.drop(1).any { it.mixer }) l.last().id else now, n.copy(tool = Tool.SPACE)).let { x -> // it reads what reaches it
                 x.change(n.id) { it.copy(from = recipe(x).spaces[n.id] ?: Log.SLOG3_CINE) } }
         }
         at = n.id
@@ -126,7 +157,7 @@ internal class Grading(private val a: MainActivity) {
             }.setNegativeButton("Cancel", null).show()
     }
 
-    private val graph = GraphView(a, ::choose, ::toggle) { id -> choose(id); nodeMenu(graphView()) }
+    private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu(graphView()) }
     private fun graphView(): View = graph
     private val strength = Slider(a, "Strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> put(nodes.change(node.id) { it.copy(strength = v) }, end) }
     private val head = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
@@ -134,7 +165,10 @@ internal class Grading(private val a: MainActivity) {
     val nodesPage = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, dp(10), dp(16))
         addView(head, MATCH_PARENT, WRAP_CONTENT)
-        addView(HorizontalScrollView(a).apply { isFillViewport = true; isHorizontalScrollBarEnabled = false; addView(graph) }, MATCH_PARENT, WRAP_CONTENT)
+        addView(LinearLayout(a).apply {
+            addView(HorizontalScrollView(a).apply { isFillViewport = true; isHorizontalScrollBarEnabled = false; addView(graph) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(a.button("+ Node", true) { if (seg != null) chooseNew() }.apply { setPadding(0, 0, 0, 0); textSize = 13f }, LinearLayout.LayoutParams(dp(72), dp(44)).apply { marginStart = dp(6); topMargin = dp(6) })
+        }, MATCH_PARENT, WRAP_CONTENT)
         addView(rows, MATCH_PARENT, WRAP_CONTENT)
     }
     val galleryPage = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, dp(10), dp(16)) }
@@ -147,10 +181,10 @@ internal class Grading(private val a: MainActivity) {
         if (scope != Scope.CLIP && scope != Scope.ALL && group == null) scope = Scope.CLIP
         fillBar()
         val n = node
-        graph.nodes = nodes; graph.chosen = n.id
         if (strength.value != n.strength) strength.value = n.strength
         // While the picture plays this runs for every frame, so pages out of sight are left alone.
         fun open(v: View) = (v.parent as? View)?.visibility == View.VISIBLE
+        graph.nodes = nodes; graph.chosen = n.id
         if (open(nodesPage)) fillNodes(n)
         if (open(galleryPage)) fillGallery()
     }
@@ -181,31 +215,44 @@ internal class Grading(private val a: MainActivity) {
             fun changed(vararg p: String) = p.any { Param[it]!!.let { p -> p.get(g) != p.get(was) } } || p.any { it in n.keys }
             listOfNotNull("wheels".takeIf { changed("lift", "gamma", "gain", "offset") }, "exposure".takeIf { changed("exposure") }, "white balance".takeIf { changed("temp", "tint") }, "contrast".takeIf { changed("contrast", "pivot") },
                 "saturation".takeIf { changed("saturation") }, "shadows and highlights".takeIf { changed("shadows", "highlights") }, "curves".takeIf { changed("curve0", "curve1", "curve2", "curve3") }, "hue curves".takeIf { changed("hue0", "hue1", "hue2") },
-                g.layers.size.let { if (it == 0) null else if (it == 1) "1 mask" else "$it masks" }, "outside node ${nodes.number(n.outside ?: "")}".takeIf { n.outside != null }, "keyframes".takeIf { n.keys.isNotEmpty() })
+                g.layers.size.let { if (it == 0) null else if (it == 1) "1 mask" else "$it masks" }, "log wheels".takeIf { changed("log0", "log1", "log2") }, "HDR wheels".takeIf { changed(*Array(7) { "zone$it" }) }, "mixer".takeIf { changed("mixer") }, "color boost".takeIf { changed("boost") },
+                "saturation curves".takeIf { changed("sat0", "sat1") }, "warper".takeIf { changed("warpHue", "warpLight", "strokes") }, "blur".takeIf { changed("blur") }, "sharpening".takeIf { changed("sharpen") }, "mist".takeIf { changed("mist") }, "detail".takeIf { changed("detail") },
+                "outside node ${nodes.number(n.outside ?: "")}".takeIf { n.outside != null }, n.areas.takeIf { it.isNotEmpty() }?.joinToString(", ", "area of ") { b -> (if (b.how == Join.CUT) "less " else if (b.how == Join.BOTH) "also in " else "") + "node ${nodes.number(b.id)}" }, "keyframes".takeIf { n.keys.isNotEmpty() })
                 .joinToString(", ").replaceFirstChar { it.uppercase() }.ifEmpty { "Nothing yet" }
         }
     }
 
     private fun fillNodes(n: Node) {
-        val key = listOf(nodes.map { it.copy(strength = 1f) to about(it) }, n.id, scope, group, seg?.id)
+        val r = a.recipe(); val finished = r?.finished == true; val end = r?.end ?: Log.SLOG3_CINE; val converts = !finished && out.converts
+        graph.output = converts
+        val key = listOf(nodes.map { it.copy(strength = 1f) to about(it) }, n.id, scope, group, seg?.id, seg?.out == null, out.copy(lutMix = 1f), finished, end, a.transformOn)
         if (key == nodesShown) return
         nodesShown = key
         head.removeAllViews(); rows.removeAllViews()
         if (seg == null) return
         a.options(Scope.entries.filter { it == Scope.CLIP || it == Scope.ALL || group != null }.map { s -> Triple(s.label, scope == s) { scope = s; at = ""; a.show() } }, head)
-        a.options(listOf(Triple("+ After", false) { add("after") }, Triple("+ Parallel", false) { add("beside") }, Triple("+ Layer", false) { add("layer") },
-            Triple("+ Before", false) { add("before") }, Triple("+ Outside", false) { add("outside") }, Triple("+ Color space", false) { add("space") },
-            Triple("+ White balance", false) { balance() }).filter { it.first != "+ Color space" || scope == Scope.CLIP || scope == Scope.ALL }, rows, 3)
+        rows.addView(LinearLayout(a).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(5), dp(6), dp(5)); background = a.shape(Ui.RAISED); contentDescription = "Color space transform"
+            setOnClickListener { chooseOutput() }
+            addView(LinearLayout(a).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(a.words("Color space transform  ▾", 13f, if (converts) Ui.TEXT else Ui.DIM))
+                addView(a.words(if (finished) "Not used, because a Color space node already makes the finished picture" else if (!converts) "Off. The picture is as the nodes leave it, in ${end.label}"
+                    else if (!a.transformOn) "Hidden by the Transform switch over the picture" else "${end.label} to ${out.title()}", 12f, Ui.DIM))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(small(if (converts) "On" else "Off", "Color space transform ${if (converts) "on" else "off"}") { switchOutput() }.also { a.mark(it, converts); it.alpha = if (finished) .35f else 1f }, dp(52), dp(36))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         a.section("Node ${nodes.number(n.id)}", rows)
         if (n.tool == Tool.SPACE) {
             fun pick(title: String, now: Log, f: Node.(Log) -> Node) = a.button("$title ${now.label}  ▾") {
                 AlertDialog.Builder(a).setTitle(title).setSingleChoiceItems(Log.spaces.map { it.label }.toTypedArray(), Log.spaces.indexOf(now)) { d, i -> edit { it.f(Log.spaces[i]) }; d.dismiss() }.setNegativeButton("Cancel", null).show()
             }.also { rows.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }) }
             pick("From", n.from) { copy(from = it) }; pick("To", n.to) { copy(to = it) }
-            rows.addView(a.words(if (n.to == Log.REC709_DISPLAY) "Makes the finished picture, with highlights rolled off. Switch it off to see the log picture. The clip's own output is off while this node is here." else "Nodes after this one work in ${n.to.label}.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), dp(4)) })
+            rows.addView(a.words(if (n.to == Log.REC709_DISPLAY) "Makes the finished picture, with highlights rolled off, so the color space transform at the end is not used while this node is on." else "Nodes after this one work in ${n.to.label}. The color space transform at the end, if it is on, still makes the finished picture.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), dp(4)) })
         }
         a.options(listOfNotNull(Triple(if (n.on) "Turn off" else "Turn on", false) { toggle(n.id) }, Triple("Name…", false) { rename(n) },
             Triple("Only in its masks", n.limit) { if (n.grade.layers.isEmpty()) a.toast("Add a mask on the Masks tab first.") else edit { it.copy(limit = !it.limit) } }.takeIf { n.tool == Tool.GRADE },
+            Triple("Areas of nodes…", n.areas.isNotEmpty()) { chooseAreas(n) }.takeIf { n.tool == Tool.GRADE },
             Triple("Copy", false) { copiedNode = n; a.toast("Node copied") },
             Triple("Paste", false) { val c = copiedNode; if (c == null) a.toast("Copy a node first.") else edit { it.copy(grade = c.grade, tool = c.tool, label = c.label, limit = c.limit, strength = c.strength, from = c.from, to = c.to, keys = c.keys) } },
             Triple("Remove keyframes", false) { val g = grade; edit { it.copy(grade = g, keys = emptyMap()) } }.takeIf { n.keys.isNotEmpty() },
@@ -226,6 +273,19 @@ internal class Grading(private val a: MainActivity) {
     }
 
     private var copiedNode: Node? = null
+
+    /** The key mixer: lets a node work where the masks of other nodes are, joined in any way. */
+    private fun chooseAreas(n: Node) {
+        val l = nodes
+        // A node that itself needs this one cannot lend it an area.
+        val later = hashSetOf(n.id); for (x in l) if (x.inputs.any { it in later } || x.needs.any { it in later }) later += x.id
+        val can = l.filter { !it.mixer && it.id !in later && (it.grade.layers.isNotEmpty() || it.masked) }
+        if (can.isEmpty()) return a.toast("Add a mask to another node first. This node can then work where that mask is.")
+        val what = n.areas.map { b -> "Remove: ${b.how.label} node ${l.number(b.id)}" to { edit { it.copy(areas = it.areas - b) } } } +
+            (if (n.areas.size >= 4) emptyList() else can.flatMap { c -> Join.entries.filter { n.areas.isNotEmpty() || it != Join.BOTH }.map { j ->
+                (if (j == Join.ADD) "Add the area of node ${l.number(c.id)}" else if (j == Join.CUT) "Take the area of node ${l.number(c.id)} away" else "Only where node ${l.number(c.id)} is too") to { edit { it.copy(areas = it.areas + Borrow(c.id, j)) } } } })
+        AlertDialog.Builder(a).setTitle("Where node ${l.number(n.id)} works").setItems(what.map { it.first }.toTypedArray()) { _, i -> what[i].second() }.setNegativeButton("Cancel", null).show()
+    }
     private fun rename(n: Node) = ask("Name of node ${nodes.number(n.id)}", n.label) { s -> put(nodes.change(n.id) { it.copy(label = s) }) }
 
     private fun ask(title: String, now: String, f: (String) -> Unit) {
@@ -250,7 +310,7 @@ internal class Grading(private val a: MainActivity) {
     fun copy() { seg?.let { copied = it.nodes to out; a.toast("Grade copied") } }
     fun paste() { copied?.let { (l, o) -> give(l, o) } }
     /** A finished picture cannot be graded as log, so a grade that ends in one takes the output with it. */
-    fun append() { copied?.let { (l, o) -> give(seg!!.nodes.append(l), if (display(l) || display(seg!!.nodes)) Output(Look.LOG) else o) } }
+    fun append() { copied?.let { (l, o) -> give(seg!!.nodes.append(l), if (display(l) || display(seg!!.nodes)) o.copy(on = false) else o) } }
     fun reset() = give(listOf(Node("1")), a.line.color.output)
 
     private val pictures = HashMap<String, Bitmap>()
@@ -292,7 +352,7 @@ internal class Grading(private val a: MainActivity) {
         })
         a.section("LUT for other apps", galleryPage)
         a.options(listOf(65, 33).map { n -> Triple("Save .cube, $n points", false) { saveLut(n) } }, galleryPage)
-        note("65 points come closest to Frame's picture; some apps and monitors only take 33. The LUT holds all of this picture's nodes and its output, for footage recorded as ${a.media?.log?.label}. Masks with a shape cannot be part of a LUT and are left out. Keyframes count as they are at the playhead.")
+        note("65 points come closest to Frame's picture; some apps and monitors only take 33. The LUT holds all of this picture's nodes and its output, for footage recorded as ${a.media?.log?.label}. Masks with a shape cannot be part of a LUT and are left out, and so are blur, sharpening, mist and detail. Keyframes count as they are at the playhead.")
     }
 
     private fun still(s: Still) = LinearLayout(a).apply {
@@ -304,7 +364,7 @@ internal class Grading(private val a: MainActivity) {
             fun item(t: String, f: () -> Unit) = menu.add(t).setOnMenuItemClickListener { f(); true }
             item("Compare") { val b = picture(s.id); if (b == null) a.toast("The picture of this still is gone.") else a.comparing(Compare(b, a.preview.compare?.how ?: Wipe.SIDE)) }
             item("Use its grade") { give(s.nodes, s.out) }
-            item("Add its grade after this one") { give(seg!!.nodes.append(s.nodes), if (display(s.nodes) || display(seg!!.nodes)) Output(Look.LOG) else s.out) }
+            item("Add its grade after this one") { give(seg!!.nodes.append(s.nodes), if (display(s.nodes) || display(seg!!.nodes)) s.out.copy(on = false) else s.out) }
             item("Name…") { ask("Name of the still", s.name) { t -> if (t.isNotEmpty()) a.document { d -> d.copy(stills = d.stills.map { if (it.id == s.id) it.copy(name = t) else it }) } } }
             item("Delete") { a.document { d -> d.copy(stills = d.stills.filter { it.id != s.id }) } }
             show()

@@ -59,7 +59,11 @@ abstract class Control(c: Context) : View(c) {
 
 /** Colour wheel with a master slider under it. Drags are relative, so a touch never makes the picture jump. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class WheelView(c: Context, private val name: String, private val onChange: (Wheel, Boolean) -> Unit) : Control(c) {
+class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean) -> Unit) : Control(c) {
+    var name = name
+        set(v) { field = v; invalidate() }
+    /** How the master is written. */
+    var show: (Float) -> String = { "%+.2f".format(it) }
     var value = Wheel()
         set(v) { field = v; contentDescription = "$name wheel, master ${"%.2f".format(v.master)}"; invalidate() }
     private var cx = 0f; private var cy = 0f; private var r = 0f; private var barY = 0f
@@ -88,15 +92,17 @@ class WheelView(c: Context, private val name: String, private val onChange: (Whe
 
     override fun onDraw(c: Canvas) {
         label(c, name, 10 * d, 14 * d, Ui.TEXT)
-        if (!near(value.master, 0f)) label(c, "%+.2f".format(value.master), width - 10 * d, 14 * d, Ui.ACCENT, Paint.Align.RIGHT)
+        if (!near(value.master, 0f)) label(c, show(value.master), width - 10 * d, 14 * d, Ui.ACCENT, Paint.Align.RIGHT)
         c.drawCircle(cx, cy, r, ring)
         line.color = Ui.LINE
         c.drawLine(cx - r * .85f, cy, cx + r * .85f, cy, line); c.drawLine(cx, cy - r * .85f, cx, cy + r * .85f, line)
         val k = r - 8 * d
         fill.color = if (near(value.x, 0f) && near(value.y, 0f)) Ui.DIM else Ui.TEXT
-        c.drawCircle(cx + value.x * k, cy - value.y * k, 6 * d, fill)
+        // The bars can go further than the wheel shows.
+        val o = hypot(value.x, value.y).coerceAtLeast(1f); val px = cx + value.x / o * k; val py = cy - value.y / o * k
+        c.drawCircle(px, py, 6 * d, fill)
         fill.color = Ui.BG
-        c.drawCircle(cx + value.x * k, cy - value.y * k, 3 * d, fill)
+        c.drawCircle(px, py, 3 * d, fill)
         val half = width / 2f - 14 * d
         line.color = Ui.LINE; line.strokeWidth = 3 * d
         c.drawLine(cx - half, barY, cx + half, barY, line)
@@ -117,7 +123,7 @@ class WheelView(c: Context, private val name: String, private val onChange: (Whe
                 value = if (onBar) from.copy(master = (from.master + (e.x - downX) / width).coerceIn(-1f, 1f)) else {
                     val x = from.x + (e.x - downX) / r * .5f
                     val y = from.y - (e.y - downY) / r * .5f
-                    val l = hypot(x, y).coerceAtLeast(1f)
+                    val l = (hypot(x, y) / hypot(from.x, from.y).coerceAtLeast(1f)).coerceAtLeast(1f)
                     from.copy(x = x / l, y = y / l)
                 }
                 onChange(value, false)
@@ -150,9 +156,11 @@ class WheelGrid(c: Context) : ViewGroup(c) {
 /** A labelled slider. Double-tap puts it back to its starting value. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class Slider(
-    c: Context, private val name: String, private val lo: Float, private val hi: Float, private val rest: Float,
+    c: Context, private val name: String, private val lo: Float, private val hi: Float, rest: Float,
     private val show: (Float) -> String, private val onChange: (Float, Boolean) -> Unit,
 ) : Control(c) {
+    var rest = rest
+        set(v) { if (field != v) { field = v; invalidate() } }
     var value = rest
         set(v) { field = v; contentDescription = "$name ${show(v)}"; invalidate() }
     private var from = rest
@@ -207,6 +215,9 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
     /** A curve around the colour circle, where the middle line means no change. */
     var around = false
         set(v) { field = v; invalidate() }
+    /** From one end to the other, where the middle line means no change. */
+    var level = false
+        set(v) { field = v; invalidate() }
     private var held = -1
     private val area = RectF()
     private val path = Path()
@@ -231,7 +242,8 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
         line.strokeWidth = d; line.color = Ui.RAISED
         for (i in 0..4) { c.drawLine(px(i / 4f), area.top, px(i / 4f), area.bottom, line); c.drawLine(area.left, py(i / 4f), area.right, py(i / 4f), line) }
         line.color = Ui.LINE
-        if (around) {
+        if (level) c.drawLine(px(0f), py(.5f), px(1f), py(.5f), line)
+        else if (around) {
             c.drawLine(px(0f), py(.5f), px(1f), py(.5f), line)
             fill.shader = LinearGradient(area.left, 0f, area.right, 0f, hues, null, Shader.TileMode.CLAMP)
             c.drawRect(area.left, area.bottom + 3 * d, area.right, area.bottom + 9 * d, fill)
@@ -412,7 +424,7 @@ class Viewer(
 
 /** Draws a mask's shape over the picture. Drag inside to move it, or drag a dot to resize it. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, private val onPick: (Float, Float) -> Unit) : Control(c) {
+class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** A change to the number of corners. */ private val onCorners: ((Layer) -> Layer) -> Unit, private val onPick: (Float, Float) -> Unit) : Control(c) {
     var layer: Layer? = null
         set(v) { field = v; invalidate() }
     /** Where the picture is inside this view. */
@@ -423,6 +435,27 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
     /** What to tap while [picking]. */
     var asks = ""
     private var grab = 0
+    /** The corner touched last, whose handles are shown. */
+    var corner = -1
+        private set
+    private val path = Path()
+    private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val l = layer?.takeIf { it.shape.free } ?: return false
+            val i = near(l, e.x, e.y)
+            grab = 0; corner = -1
+            if (i >= 0) onCorners { it.cut(i) } else {
+                // Between the two corners whose line is closest.
+                val o = l.outline().map { place(l, it.first * l.rx, it.second * l.ry) }; val each = o.size / l.corners.size
+                val k = o.indices.minBy { k -> val a = o[k]; val b = o[(k + 1) % o.size]; val vx = b.first - a.first; val vy = b.second - a.second; val t = (((e.x - a.first) * vx + (e.y - a.second) * vy) / (vx * vx + vy * vy).coerceAtLeast(1f)).coerceIn(0f, 1f); hypot(a.first + t * vx - e.x, a.second + t * vy - e.y) }
+                onCorners { it.split(k / each) }
+            }
+            return true
+        }
+    })
+
+    private fun spot(l: Layer, i: Int, hand: Int = 0): Pair<Float, Float> = l.corners[i].let { place(l, (it.x + hand * it.hx) * l.rx, (it.y + hand * it.hy) * l.ry) }
+    private fun near(l: Layer, x: Float, y: Float): Int = l.corners.indices.minByOrNull { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } }?.takeIf { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } < 22 * d } ?: -1
     private var from = Layer()
     private var downX = 0f; private var downY = 0f
 
@@ -443,6 +476,13 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
         c.save(); c.clipRect(0, 0, width, height)
         val (x, y) = place(l, 0f, 0f)
         line.color = Ui.ACCENT; line.strokeWidth = 1.5f * d
+        if (l.shape.free) {
+            path.reset(); l.outline().forEachIndexed { i, (u, v) -> val (a, b) = place(l, u * l.rx, v * l.ry); if (i == 0) path.moveTo(a, b) else path.lineTo(a, b) }; path.close(); c.drawPath(path, line)
+            if (l.shape == Shape.CURVE && corner in l.corners.indices) for (hand in listOf(-1, 1)) { val (a, b) = spot(l, corner); val (u, v) = spot(l, corner, hand); c.drawLine(a, b, u, v, line); fill.color = Ui.ACCENT; c.drawCircle(u, v, 6 * d, fill) }
+            for (i in l.corners.indices) { val (a, b) = spot(l, i); fill.color = if (i == corner) Ui.ACCENT else Ui.TEXT; c.drawCircle(a, b, 6 * d, fill) }
+            c.restore()
+            return
+        }
         c.save(); c.rotate(l.angle * 360, x, y)
         val h = picture.height()
         when (l.shape) {
@@ -469,6 +509,12 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x; downY = e.y; from = l
+                if (l.shape.free) {
+                    // Handles lie on top of corners, and only one corner shows them.
+                    val hand = if (l.shape == Shape.CURVE && corner in l.corners.indices) listOf(1, -1).firstOrNull { h -> spot(l, corner, h).let { p -> hypot(p.first - e.x, p.second - e.y) } < 20 * d } else null
+                    if (hand != null) grab = 10 * hand else { val i = near(l, e.x, e.y); grab = if (i >= 0) 5 else 1; corner = i }
+                    invalidate(); taps.onTouchEvent(e); return true
+                }
                 val hs = handles(l)
                 val i = hs.indices.minByOrNull { k -> place(l, hs[k].first, hs[k].second).let { hypot(it.first - e.x, it.second - e.y) } }!!
                 val near = place(l, hs[i].first, hs[i].second).let { hypot(it.first - e.x, it.second - e.y) } < 26 * d
@@ -477,11 +523,14 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
             // A second finger arrived to zoom: take back what the first one moved.
             MotionEvent.ACTION_CANCEL -> { layer = from; onChange(from, true) }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                if (l.shape.free) { taps.onTouchEvent(e); if (grab == 0) return true }
                 val h = picture.height()
                 val dx = (e.x - downX) / h; val dy = (e.y - downY) / h
                 val s = sin(from.angle * 2 * PI.toFloat()); val k = cos(from.angle * 2 * PI.toFloat())
                 val n = when (grab) {
                     1 -> from.copy(cx = (from.cx + dx * h / picture.width()).coerceIn(-.2f, 1.2f), cy = (from.cy + dy).coerceIn(-.2f, 1.2f))
+                    5, 10, -10 -> { val u = (k * dx + s * dy) / from.rx; val v = (-s * dx + k * dy) / from.ry; val side = grab / 10
+                        from.copy(corners = from.corners.mapIndexed { i, q -> if (i != corner) q else if (side == 0) q.copy(x = q.x + u, y = q.y + v) else q.copy(hx = q.hx + side * u, hy = q.hy + side * v) }) }
                     2 -> from.copy(rx = (from.rx + k * dx + s * dy).coerceIn(.02f, 2f))
                     else -> from.copy(ry = (from.ry - s * dx + k * dy).coerceIn(.02f, 2f))
                 }

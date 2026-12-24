@@ -6,6 +6,7 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Desktop stand-in for Android's GL bindings, so the app's real Renderer runs on Mesa in tests. */
 public class GLES30 {
+    public static final int GL_RG = 0x8227, GL_RG32F = 0x8230;
     public static int glCreateProgram() { return org.lwjgl.opengles.GLES30.glCreateProgram(); }
     public static int glCreateShader(int t) { return org.lwjgl.opengles.GLES30.glCreateShader(t); }
     public static void glShaderSource(int s, String src) { org.lwjgl.opengles.GLES30.glShaderSource(s, src); }
@@ -56,6 +57,8 @@ public class GLES30 {
     }
     public static void glUniform4f(int l, float a, float b, float c, float d) { org.lwjgl.opengles.GLES30.glUniform4f(l, a, b, c, d); }
     public static void glGetIntegerv(int p, int[] v, int o) { org.lwjgl.opengles.GLES30.glGetIntegerv(p, v); }
+    public static void glUniform3fv(int l, int n, float[] v, int o) { org.lwjgl.opengles.GLES30.glUniform3fv(l, v); }
+    public static void glUniform4i(int l, int a, int b, int c, int d) { org.lwjgl.opengles.GLES30.glUniform4i(l, a, b, c, d); }
     public static void glUniform4fv(int l, int n, float[] v, int o) { org.lwjgl.opengles.GLES30.glUniform4fv(l, v); }
     private static long address(Buffer b) {
         return b instanceof FloatBuffer ? MemoryUtil.memAddress((FloatBuffer) b) : MemoryUtil.memAddress((ByteBuffer) b);

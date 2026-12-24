@@ -61,7 +61,10 @@ class GraphTest {
         val one = n.unkeyed(1000); assertEquals(1f, one.gradeAt(1000).exposure); val none = one.unkeyed(0); assertTrue(none.keys.isEmpty()); assertEquals(g, none.grade)
         assertEquals(1f, n.eased(0, Ease.HOLD).gradeAt(999).exposure)
         for (p in Param.all) { val v = p.get(g); if (v.isNotEmpty()) assertEquals(p.name, g, p.set(g, v)) }
-        assertEquals("every setting can have keys", Grade::class.java.declaredFields.count { !java.lang.reflect.Modifier.isStatic(it.modifiers) } - 3 + 7 + Layer.MAX, Param.all.size)
+        assertEquals("every setting can have keys", Grade::class.java.declaredFields.count { !java.lang.reflect.Modifier.isStatic(it.modifiers) } - 4 + 7 + Layer.MAX, Param.all.count { !it.rare })
+        // Of the later tools only the switch "Keep the light" has no keys. Those at rest get none, which keeps projects small.
+        assertEquals(More::class.java.declaredFields.count { !java.lang.reflect.Modifier.isStatic(it.modifiers) } - 4 + 3 + 7 + 2, Param.all.count { it.rare }); assertTrue(Node("1").keyed(0).keys.keys.none { Param[it]!!.rare })
+        val q = Node("1", Grade(more = More(boost = .2f))).keyed(0); assertTrue("boost" in q.keys); val w = q.changed(q.gradeAt(1000).let { it.copy(more = it.more.copy(blur = 1f)) }, 1000, true); assertEquals(.5f, w.gradeAt(500).more.blur, 1e-5f); assertEquals(.2f, w.gradeAt(500).more.boost, 1e-5f)
     }
 
     @Test fun nodesKnowTheirColorSpace() {

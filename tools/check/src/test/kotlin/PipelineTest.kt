@@ -309,7 +309,8 @@ class PipelineTest {
             val auto = shot(Recipe(serial(g), f)); val end = Node("2", inputs = listOf("1"), tool = Tool.SPACE)
             assertEquals("${f.log}", 0f, far(auto, codes(listOf(Node("1", g), end), f)), .2f)
             // With the output left on as well, the picture is not converted twice.
-            assertEquals("${f.log} twice", 0f, shot(Recipe(listOf(Node("1", g), end), f)).let { t -> auto.indices.filter { it % 4 != 3 && auto[it] in .1f.. .9f && t[it - it % 4] in .1f.. .9f }.maxOf { abs(auto[it] - t[it]) } * 1023 }, 40f)
+            for (o in listOf(Output(), Output(Look.FILMIC), Output(on = false))) assertArrayEquals("${f.log} is converted once, with $o", shot(Recipe(listOf(Node("1", g), end), f, Output(Look.LOG))), shot(Recipe(listOf(Node("1", g), end), f, o)), 0f)
+            if (f.log != Log.REC709) assertArrayEquals("${f.log} with all off is log", shot(Recipe(serial(g), f, Output(Look.LOG))), shot(Recipe(listOf(Node("1", g), end.copy(on = false)), f, Output(on = false))), 0f)
             if (f.log == Log.SLOG3_CINE) assertEquals(0f, far(codes(serial(g), f), codes(listOf(Node("1", g), end.copy(on = false)), f)), .1f)
         }
         // There and back again, through every space.
@@ -542,5 +543,159 @@ class PipelineTest {
         // The picker hands over what the file has there.
         yuv(500, 480, 560, true, YuvToCode(true, false, 10, false)); val o = draw(8, 8) { r.pick(Recipe(serial(Grade(exposure = 1f))), "1", 0, plain = true) }
         assertEquals(500 / 1023f + 1.5748f * 48 / 1023, o[0], .0006f); assertEquals(500 / 1023f - 1.8556f * 32 / 1023, o[2], .0006f)
+    }
+
+    // ---- The tools of version 0.7 ----
+
+    /** Loads a picture of one's own: brightness and the two color differences by place, from 0 to 1. */
+    private fun paint(n: Int = 64, f: (Int, Int) -> Triple<Float, Float, Float>) {
+        G.glGetIntegerv(G.GL_FRAMEBUFFER_BINDING, fbo); val to = fbo[0]
+        val d = Array<java.nio.ByteBuffer>(3) { java.nio.ByteBuffer.allocateDirect(n * n * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN) }
+        for (i in 0 until n * n) f(i % n, i / n).toList().forEachIndexed { p, v -> d[p].putShort(i * 2, (v * 1023).roundToInt().toShort()) }
+        r.load(Planes(n, n, 10, 1, 1, d, IntArray(3) { n * 2 }, 0), YuvToCode(true, false, 10, false)); G.glBindFramebuffer(G.GL_FRAMEBUFFER, to)
+    }
+    private fun with(m: More, vararg l: Layer) = codes(listOf(Node("1", Grade(more = m, layers = l.toList()))))
+    private fun at(p: FloatArray, x: Int, y: Int, n: Int = 64) = DoubleArray(3) { p[(y * n + x) * 4 + it].toDouble() }
+    /** Checks every pixel against [f], which gets the codes that the node gets. */
+    private fun same(what: String, o: FloatArray, src: FloatArray, tol: Double = .15, f: (DoubleArray) -> DoubleArray) {
+        var worst = 0.0; for (y in 0 until 64) for (x in 0 until 64) { val c = at(src, x, y); if (c.any { it > .99 || it < .01 }) continue; val w = f(c); if (w.any { it > .99 || it < .01 }) continue; val h = at(o, x, y); for (k in 0..2) worst = max(worst, abs(w[k] - h[k]) * 1023) }
+        println("$what: at most ${"%.3f".format(worst)} codes off"); assertEquals(what, 0.0, worst, tol)
+    }
+
+    /** The shader with every tool draws the same as the one for most nodes when none of the tools is used. */
+    @Test fun toolsAtRestChangeNothing() {
+        load(); val q = Random(4)
+        for (k in 0 until 12) { fun f(a: Float) = (q.nextFloat() - .5f) * a
+            val g = Grade(Wheel(f(1f), f(1f), f(.4f)), Wheel(f(1f), f(1f), f(.4f)), Wheel(f(1f), f(1f), f(.4f)), exposure = f(2f), temp = f(20f), contrast = 1 + f(.5f), saturation = 1 + f(1f), shadows = f(1f), curves = listOf(Curve(listOf(0f to 0f, .4f to .5f, 1f to 1f)), Curve(), Curve(), Curve()),
+                hueCurves = FLAT.let { l -> listOf(Curve(l.points.map { it.first to .5f + f(.4f) }), l, l) }, layers = List(k % 4) { Layer(it % 2 == 0, q.nextFloat(), .1f, shape = Shape.entries[(k + it) % 4], feather = .2f, exposure = f(2f), invert = it == 1) })
+            assertEquals(0f, far(codes(serial(g)), codes(serial(g.copy(more = More(logLow = .31f))))), .05f) }
+        // Softness that differs inside and out keeps the other side as it was.
+        val l = Layer(rx = .25f, ry = .25f, feather = .4f, exposure = 2f); val a = codes(serial(Grade(layers = listOf(l)))); val b = codes(serial(Grade(layers = listOf(l.copy(outer = 0f)))))
+        assertArrayEquals(at(a, 38, 32), at(b, 38, 32), 1e-5); assertTrue(at(a, 50, 32)[1] - at(b, 50, 32)[1] > .002)
+    }
+
+    @Test fun logAndZoneWheels() {
+        load(); val src = codes(emptyList()); val w = doubleArrayOf(.2126, .7152, .0722)
+        val m = More(logs = listOf(Wheel(.5f, .2f, .1f), Wheel(-.3f, .4f, 0f), Wheel(0f, -.5f, -.2f)))
+        same("log wheels", with(m), src) { c -> val y = (0..2).sumOf { c[it] * w[it] }; val lo = 1 - smooth(.22, .38, y); val hi = smooth(.47, .63, y); val p = m.logs.map { it.rgb(.1f, .3f) }; DoubleArray(3) { c[it] + lo * p[0][it] + (1 - lo - hi) * p[1][it] + hi * p[2][it] } }
+        val z = More(zones = Zone.ALL.mapIndexed { i, x -> when (i) { 2 -> x.copy(wheel = Wheel(.2f, 0f, .3f)); 4 -> x.copy(wheel = Wheel(0f, .1f, -.4f), saturation = .5f, edge = 1f, fall = .5f); 6 -> x.copy(saturation = 1.3f); else -> x } })
+        val g = Gamut.S_GAMUT3_CINE.toXyz.m
+        same("zones", with(z), src, .3) { c ->
+            var l = DoubleArray(3) { SLog3.decode(c[it]) }; val s = ln(max((0..2).sumOf { l[it] * g[3 + it] }, 1e-5) / .18) / ln(2.0)
+            val a = 1 - smooth(0.0, 2.0, s); val b = smooth(.5, 1.5, s); val p = z.zones[2].wheel.rgb(1f, 3f); val q = z.zones[4].wheel.rgb(1f, 3f)
+            l = DoubleArray(3) { l[it] * 2.0.pow(a * p[it] + b * q[it]) }; val y = (0..2).sumOf { l[it] * g[3 + it] }; val sat = (1 - .5 * b) * 1.3
+            DoubleArray(3) { SLog3.encode(y + (l[it] - y) * sat) } }
+        // Exposure of all zones together is plain exposure.
+        assertEquals(0f, far(codes(serial(Grade(exposure = 1f))), with(More(zones = Zone.ALL.mapIndexed { i, x -> if (i == 6) x.copy(wheel = Wheel(master = 1 / 3f)) else x }))), .05f)
+    }
+
+    @Test fun mixerBoostAndCurves() {
+        load(); val src = codes(emptyList()); val b = 95 / 1023.0
+        val m = More(mixer = listOf(.8f, .3f, 0f, .1f, .9f, .1f, -.1f, .2f, .8f)); same("mixer", with(m), src) { c -> DoubleArray(3) { r -> (0..2).sumOf { m.mixer[r * 3 + it] * (c[it] - b) } + b } }
+        same("mixer that keeps the light", with(m.copy(keepLight = true)), src) { c -> DoubleArray(3) { r -> (0..2).sumOf { m.mixer[r * 3 + it] * (c[it] - b) } / (0..2).sumOf { m.mixer[r * 3 + it].toDouble() } + b } }
+        same("color boost", with(More(boost = .8f)), src) { c -> val s = split(c); val k = 1 + .8 * (1 - smooth(0.0, .5, hypot(s[1], s[2]) * 3)); join(doubleArrayOf(s[0], s[1] * k, s[2] * k)) }
+        val up = Curve(listOf(0f to .5f, .5f to .9f, 1f to .5f)); val t = up.sample(1025)
+        for (i in 0..1) same("saturation curve $i", with(More(satCurves = List(2) { if (it == i) up else More.LEVEL })), src, .2) { c -> val s = split(c); val k = t[((if (i == 0) s[0] else hypot(s[1], s[2]) * 3).coerceIn(0.0, 1.0) * 1024).roundToInt()] * 2; join(doubleArrayOf(s[0], s[1] * k, s[2] * k)) }
+    }
+
+    @Test fun warperMovesWhatItIsPulledBy() {
+        // A disc of all hues at one brightness.
+        paint { x, y -> Triple(.45f, .5f + (x - 32) / 64f * .5f, .5f + (y - 32) / 64f * .5f) }; val src = codes(emptyList())
+        fun chroma(c: DoubleArray) = split(c).let { it[1] * 3 to it[2] * 3 }
+        val i = 1 + 12 * 2 + 3; val (px, py) = Warp.hue(i); val n = More.STILL_HUE.toMutableList().also { it[i * 2] = .1f; it[i * 2 + 1] = -.05f }; val o = with(More(warpHue = n))
+        var best = 9.0; var moved = 0.0 to 0.0; var still = 0.0
+        for (y in 4 until 60) for (x in 4 until 60) { val a = chroma(at(src, x, y)); val b = chroma(at(o, x, y)); val d = hypot(a.first - px, a.second - py); if (d < best) { best = d; moved = b.first - a.first to b.second - a.second }; if (d > .65) still = max(still, hypot(b.first - a.first, b.second - a.second)); assertEquals("brightness stays", split(at(src, x, y))[0], split(at(o, x, y))[0], 1e-4) }
+        assertEquals(.1, moved.first, .012); assertEquals(-.05, moved.second, .008); assertEquals("far away nothing moves", 0.0, still, 1e-3)
+        // A stroke pulls its color to the end of the stroke, and a color that is held stays.
+        val s = with(More(strokes = listOf(Stroke(.3f, .2f, .5f, .2f, .15f), Stroke(-.3f, 0f, -.3f, 0f)))); best = 9.0
+        for (y in 4 until 60) for (x in 4 until 60) { val a = chroma(at(src, x, y)); val b = chroma(at(s, x, y)); val d = hypot(a.first - .3, a.second - .2); if (d < best) { best = d; moved = b.first - a.first to b.second - a.second }; if (hypot(a.first + .3, a.second) < .1) assertEquals(0.0, hypot(b.first - a.first, b.second - a.second), 2e-3) }
+        assertEquals(.2, moved.first, .015); assertEquals(0.0, moved.second, .01)
+        // All points of the net moved alike move every color alike, the center too.
+        same("whole net", with(More(warpHue = List(More.STILL_HUE.size) { if (it % 2 == 0) .06f else -.03f })), src, .2) { c -> val k = split(c); if (hypot(k[1], k[2]) > .33) DoubleArray(3) { 1.0 } else join(doubleArrayOf(k[0], k[1] + .02, k[2] - .01)) }
+        same("brightness net", with(More(warpLight = List(More.STILL_LIGHT.size) { if (it % 2 == 0) .1f else .05f }, warpAxis = .25f)), src, .2) { c -> val k = split(c); join(doubleArrayOf(k[0] + .05, k[1], k[2] + .1 / 1.5)) }
+    }
+
+    @Test fun blurSharpenMistAndDetail() {
+        paint { x, _ -> Triple(if (x < 32) .3f else .6f, .5f, .5f) }; val src = codes(emptyList()); fun g(o: FloatArray, x: Int) = at(o, x, 32)[1]
+        // Against the exact integral of a soft edge. The sizes make the blur run at full size and four times smaller.
+        fun edge(x: Int, s: Double) = (0 until 4000).map { -5 + it / 400.0 }.sumOf { exp(-it * it / 2) * (if ((x + it * s).roundToInt() < 32) .3 else .6) } / (0 until 4000).sumOf { val t = -5 + it / 400.0; exp(-t * t / 2) }
+        for (b in listOf(.9f)) for (n in listOf(64)) { val o = with(More(blur = b)); val s = b * b * .05 * n; for (x in 12 until 52) assertEquals("$x", edge(x, s), g(o, x), .006) }
+        paint(256) { x, _ -> Triple(if (x < 128) .3f else .6f, .5f, .5f) }; val wide = draw(256, 256) { r.grade(Recipe(serial(Grade(more = More(blur = 1f))), out = Output(Look.LOG)), 0f, false) }; val s = .05 * 256
+        for (x in 64 until 192) { val t = (x + .5 - 128) / s; val z = (0 until 2000).sumOf { val u = -6 + it / 2000.0 * (t + 6); exp(-u * u / 2) } * (t + 6) / 2000 / sqrt(2 * PI); assertEquals("wide $x", .3 + .3 * z, at(wide, x, 100, 256)[1], .006) }
+        paint { x, _ -> Triple(if (x < 32) .3f else .6f, .5f, .5f) }
+        val sharp = with(More(sharpen = 1f, sharpenSize = .8f)); assertTrue(g(sharp, 31) < g(src, 31) - .01); assertTrue(g(sharp, 32) > g(src, 32) + .01); assertEquals("flat parts stay", g(src, 5), g(sharp, 5), 1e-4)
+        val mist = with(More(mist = 1f, mistSize = 1f)); assertTrue("light spreads into the dark", g(mist, 30) > g(src, 30) + .05); assertTrue(g(mist, 60) > .58)
+        val d = with(More(detail = 1f)); assertTrue(g(d, 32) > g(src, 32)); assertTrue(g(d, 31) < g(src, 31)); assertEquals(g(src, 3), g(d, 3), 1e-3)
+        for (o in listOf(sharp, mist, d)) for (x in 0 until 64) assertEquals("grey stays grey", 0.0, at(o, x, 9).let { it.max() - it.min() }, 3e-4)
+        // Blur keeps to the masks when the node does.
+        val m = codes(listOf(Node("1", Grade(more = More(blur = 1f), layers = listOf(Layer(cy = .25f, rx = 2f, ry = .15f, feather = 0f, shape = Shape.RECT))), limit = true))); assertEquals(at(src, 31, 50)[1], at(m, 31, 50)[1], 1e-5); assertTrue(at(m, 31, 16)[1] > .35)
+        // The proxy and the export blur the same share of the picture.
+        assertTrue(More(blur = .1f).spatial); assertFalse(More(blur = .1f).flat().spatial)
+    }
+
+    private fun mask(l: Layer, src: () -> Unit = {}): FloatArray { src(); val a = codes(emptyList()); val b = codes(serial(Grade(layers = listOf(l.copy(push = Wheel(master = 1 / 3f)))))); return FloatArray(4096) { (b[it * 4 + 1] - a[it * 4 + 1]) * 10 } }
+
+    @Test fun freeShapes() {
+        paint { _, _ -> Triple(.4f, .5f, .5f) }
+        // A polygon with four corners is a box.
+        val c = listOf(Corner(-1f, -1f), Corner(1f, -1f), Corner(1f, 1f), Corner(-1f, 1f)); val box = Layer(shape = Shape.RECT, rx = .3f, ry = .2f, feather = 0f)
+        val a = mask(box); val b = mask(box.copy(shape = Shape.POLYGON, corners = c)); val off = a.indices.count { abs(a[it] - b[it]) > .3f }; println("polygon and box differ in $off of 4096"); assertTrue("$off", off <= 130); assertEquals(a.sum(), b.sum(), 100f)
+        // One that is not convex, and a turned one.
+        val v = mask(box.copy(shape = Shape.POLYGON, rx = .4f, ry = .4f, corners = listOf(Corner(-1f, -1f), Corner(0f, .5f), Corner(1f, -1f), Corner(0f, 1f)))); assertEquals(0f, v[20 * 64 + 32], .01f); assertEquals(1f, v[52 * 64 + 32], .02f)
+        val turned = mask(box.copy(shape = Shape.POLYGON, corners = c, angle = .25f)); assertEquals(1f, turned[(32 - 17) * 64 + 32], .02f); assertEquals(0f, turned[32 * 64 + 32 + 17], .01f)
+        // Soft inside only, then outside only.
+        val inner = mask(box.copy(shape = Shape.POLYGON, corners = c, feather = .5f)); val outer = mask(box.copy(shape = Shape.POLYGON, corners = c, outer = .5f)); assertTrue(inner.sum() < b.sum() - 50 && outer.sum() > b.sum() + 50); assertEquals(1f, outer[32 * 64 + 48], .02f)
+        // The curve that a shape starts with is round, and a new corner hardly changes it.
+        val round = box.copy(rx = .3f, ry = .3f).shaped(Shape.CURVE); assertEquals(6, round.corners.size); val o = round.outline().map { hypot(it.first, it.second) }; assertTrue("${o.min()} ${o.max()}", o.min() > .9f && o.max() < 1.05f)
+        val more = round.split(2); assertEquals(7, more.corners.size); assertEquals(mask(round).sum(), mask(more).sum(), 25f); assertEquals(6, more.cut(3).corners.size)
+        assertEquals(round.split(1), Layer.of(round.split(1).numbers()))
+        // A close-up shows the same shape.
+        val l = listOf(Node("1", Grade(layers = listOf(round.copy(exposure = 2f, feather = .2f, outer = .2f))))); val whole = codes(l); val part = draw(64, 64) { r.grade(Recipe(l, out = Output(Look.LOG)), 0f, false, crop = listOf(.5f, .25f, .5f, .5f)) }
+        for (y in 0 until 32) for (x in 0 until 32) assertEquals("$x $y", at(whole, 32 + x, 16 + y)[1], (0..1).flatMap { j -> (0..1).map { i -> at(part, x * 2 + i, y * 2 + j)[1] } }.average(), .012)
+    }
+
+    @Test fun keysAndTheirCleaning() {
+        // Red on the left, green on the right, with specks of green in the red.
+        val pic = { x: Int, y: Int -> val green = x >= 32 || x % 9 == 4 && y % 9 == 4; if (green) Triple(.5f, .42f, .4f) else Triple(.4f, .45f, .62f) }
+        paint(f = pic); val src = codes(emptyList()); val red = at(src, 10, 10); val green = at(src, 50, 10)
+        fun share(m: FloatArray, left: Boolean) = (0 until 4096).filter { (it % 64 < 30) == left && (it % 64 < 30 || it % 64 > 34) }.map { m[it] }.average()
+        val any = Layer(key = true, shape = Shape.NONE, soft = .1f); fun around(c: DoubleArray) = c.flatMap { listOf(it.toFloat() - .05f, it.toFloat() + .05f) }
+        val rgb = any.copy(kind = KeyKind.RGB, rgb = around(green)); val k = mask(rgb); assertEquals(1.0, share(k, false), .01); assertEquals("the specks", 40 / 1920.0, share(k, true), .012)
+        fun tap(c: DoubleArray, take: Boolean = true) = split(c).let { Tapped(it[0].toFloat(), it[1].toFloat() * 3, it[2].toFloat() * 3, take) }
+        val t = any.copy(kind = KeyKind.COLORS, reach = .2f, colors = listOf(tap(green))); assertEquals(1.0, share(mask(t), false), .01); assertTrue(share(mask(t), true) < .04)
+        assertEquals("both taken", 1.0, share(mask(t.copy(colors = listOf(tap(green), tap(red)))), true), .02); assertEquals("one left out", 0.0, share(mask(t.copy(reach = 1f, colors = listOf(tap(green), tap(red, false)))), true), .04)
+        // Cleaning.
+        val calm = mask(rgb.copy(denoise = 1f)); assertEquals("specks are gone", 0.0, share(calm, true), .004); assertEquals(1.0, share(calm, false), .01)
+        val big = mask(rgb.copy(denoise = 1f, grow = 1f)); assertTrue("grown to the left", big[10 * 64 + 31] > calm[10 * 64 + 31] + .25f); val small = mask(rgb.copy(denoise = 1f, grow = -1f)); assertTrue("shrunk", small[10 * 64 + 32] < calm[10 * 64 + 32] - .25f)
+        val soft = mask(rgb.copy(denoise = 1f, blur = 1f)); assertTrue(soft[10 * 64 + 31] in .2f.. .6f && soft[10 * 64 + 60] > .95f)
+        assertEquals("nearly nothing becomes nothing", 0.0, share(mask(rgb.copy(cleanBlack = .9f, soft = 1f)), true) - 40 / 1920.0, .012)
+        // Together with a shape, and turned inside out, the cleaned key still counts.
+        val both = mask(rgb.copy(denoise = 1f, shape = Shape.RECT, cy = .25f, ry = .25f, rx = 2f, feather = 0f)); assertEquals(1f, both[8 * 64 + 50], .02f); assertEquals(0f, both[50 * 64 + 50], .01f); assertEquals(1f, mask(rgb.copy(denoise = 1f, invert = true))[10 * 64 + 4], .02f)
+        // The mask that is shown is the cleaned one.
+        val g = listOf(Node("1", Grade(layers = listOf(rgb.copy(denoise = 1f))))); val shown = shot(Recipe(g), matte = "1" to 0); assertTrue(at(shown, 4, 4)[1] < at(shown, 50, 4)[1] * .7)
+        load()
+    }
+
+    @Test fun areasFromOtherNodes() {
+        paint { _, _ -> Triple(.4f, .5f, .5f) }; fun box(cx: Float) = Grade(layers = listOf(Layer(shape = Shape.RECT, cx = cx, rx = .25f, ry = .4f, feather = 0f)))
+        val up = Grade(offset = Wheel(master = 1 / 3f))
+        fun go(vararg b: Borrow) = codes(listOf(Node("1", box(.35f)), Node("2", box(.65f), listOf("1"), on = false), Node("3", up, listOf("2"), areas = b.toList()))).let { o -> listOf(12, 32, 52, 2).map { x -> ((at(o, x, 32)[1] - .4) * 10).roundToInt() } }
+        assertEquals(listOf(1, 1, 0, 0), go(Borrow("1"))); assertEquals(listOf(1, 1, 1, 0), go(Borrow("1"), Borrow("2"))); assertEquals(listOf(1, 0, 0, 0), go(Borrow("1"), Borrow("2", Join.CUT))); assertEquals(listOf(0, 1, 0, 0), go(Borrow("1"), Borrow("2", Join.BOTH))); assertEquals(listOf(0, 0, 1, 1), go(Borrow("1", Join.CUT)))
+        load()
+    }
+
+    /** What the plan asks to run at 30 fps: a color key, two shapes and the warper in one node. */
+    @Test fun heavyNodesDrawOnlyWhatChanged() {
+        load(); val l = listOf(Layer(key = true, denoise = .5f, blur = .3f, shape = Shape.NONE), Layer().shaped(Shape.CURVE), Layer(shape = Shape.RECT)); val g = Grade(layers = l, more = More(blur = .3f, strokes = listOf(Stroke(.2f, .1f, .3f, .1f))))
+        val e = Renderer(r); val t = Target(64, 64, G.GL_RGBA32F); fun passes(x: Grade) = e.drawn.let { t.bind(); e.grade(Recipe(serial(x)), 0f, false); e.drawn - it }
+        val y = java.nio.ByteBuffer.allocateDirect(64 * 64 * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val p = Planes(64, 64, 10, 1, 1, arrayOf<java.nio.ByteBuffer>(y, y, y), IntArray(3) { 128 }, 0); e.load(p, PROXY_YUV)
+        val first = passes(g); assertEquals(1, passes(g)); e.load(p, PROXY_YUV); val next = passes(g); println("a heavy node takes $first passes, $next for the next frame"); assertTrue(next < first); assertEquals(0, G.glGetError())
+        // How much more work it is than plain nodes, at the size of a proxy. This computer has no graphics chip, so only the ratio says something.
+        val big = Target(1920, 1080, G.GL_RGBA32F); val z = java.nio.ByteBuffer.allocateDirect(1920 * 1080 * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val f = Planes(1920, 1080, 10, 1, 1, arrayOf<java.nio.ByteBuffer>(z, z, z), IntArray(3) { 3840 }, 0)
+        fun ms(l: List<Grade>): Double { var sum = 0.0; for (k in 0..3) { e.load(f, PROXY_YUV); big.bind(); G.glFinish(); val t0 = System.nanoTime(); e.grade(Recipe(serial(*l.toTypedArray()), out = Output(Look.LOG)), 0f, false); G.glFinish(); if (k > 0) sum += (System.nanoTime() - t0) / 1e6 }; return sum / 3 }
+        val rest = ms(emptyList()); val one = (ms(List(5) { Grade(exposure = .1f * (it + 1)) }) - rest) / 5
+        val asked = g.copy(more = More(strokes = g.more.strokes), layers = listOf(l[0].copy(denoise = 0f, blur = 0f), l[1], l[2]))
+        for ((n, x) in listOf("only a tool" to Grade(more = More(boost = .1f)), "key, two shapes and warper" to asked, "the same with a cleaned key" to asked.copy(layers = l), "with blur too" to g)) println("$n: %.1f times a plain node".format((ms(listOf(x)) - rest) / one))
+        big.release(); e.release(); assertEquals(0, G.glGetError()); t.release()
     }
 }

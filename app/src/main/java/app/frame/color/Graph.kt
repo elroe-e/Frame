@@ -12,6 +12,12 @@ enum class Tool(val label: String) {
     LAYER("Layer mixer"),
 }
 
+/** How the areas of several nodes come together. */
+enum class Join(val label: String) { ADD("add"), CUT("take away"), BOTH("only where both are") }
+
+/** The area in which the masks of the node [id] work, used by another node. */
+data class Borrow(val id: String, val how: Join = Join.ADD)
+
 /**
  * One step of a grade. [inputs] names the nodes whose pictures it works on, or [START] for the picture the graph begins with.
  *
@@ -24,6 +30,8 @@ data class Node(
     val limit: Boolean = false,
     /** Works where that node's masks do not. */
     val outside: String? = null,
+    /** Works only where these areas of other nodes, joined in this order, are. */
+    val areas: List<Borrow> = emptyList(),
     /** How much of the node's effect is used. */
     val strength: Float = 1f,
     /** How a layer mixer lays its inputs over each other. */
@@ -35,9 +43,12 @@ data class Node(
 ) {
     val mixer get() = tool == Tool.PARALLEL || tool == Tool.LAYER
     /** True when the masks decide where the whole node works. */
-    val masked get() = outside != null || limit && grade.layers.isNotEmpty()
+    val masked get() = outside != null || areas.isNotEmpty() || limit && grade.layers.isNotEmpty()
     /** Times of all keys. */
     val times get() = keys.values.flatMap { a -> a.keys.map { it.us } }.distinct().sorted()
+
+    /** Nodes whose areas this one needs. */
+    val needs get() = listOfNotNull(outside) + areas.map { it.id }
 
     /** The settings at one moment. */
     fun gradeAt(us: Long) = keys.entries.fold(grade) { g, (n, a) -> Param[n]?.set?.invoke(g, a.at(us)) ?: g }
@@ -69,9 +80,13 @@ data class Node(
         return n
     }
 
+    /** Changes the mask [i] at all times, for what cannot change gradually such as its kind or the number of its corners. */
+    fun mask(i: Int, f: (Layer) -> Layer) = copy(grade = grade.copy(layers = grade.layers.mapIndexed { k, l -> if (k == i) f(l) else l }),
+        keys = keys.mapValues { (n, a) -> if (n == "mask$i") a.each { v -> f(Layer.of(v.toFloatArray())).numbers().toList() } else a })
+
     /** A key at [us] for every setting as it is there. */
     fun keyed(us: Long, ease: Ease? = null): Node { val g = gradeAt(us)
-        return copy(keys = keys + Param.all.mapNotNull { p -> val v = p.get(g); if (v.isEmpty()) null else p.name to (keys[p.name]?.with(us, v, ease) ?: Anim(listOf(Key(us, v, ease ?: Ease.LINEAR)))) }) }
+        return copy(keys = keys + Param.all.mapNotNull { p -> val v = p.get(g); if (v.isEmpty() || p.rare && p.name !in keys && v == p.get(PLAIN)) null else p.name to (keys[p.name]?.with(us, v, ease) ?: Anim(listOf(Key(us, v, ease ?: Ease.LINEAR)))) }) }
 
     /** Takes all keys at [us] away. A setting that loses its last one stays as it was there. */
     fun unkeyed(us: Long): Node { val g = gradeAt(us)
@@ -83,25 +98,45 @@ data class Node(
     fun moved(us: Long) = if (keys.isEmpty() || us == 0L) this else copy(keys = keys.mapValues { (_, a) -> Anim(a.keys.map { it.copy(us = it.us + us) }) })
 
     fun toJson(): JSONObject = JSONObject().put("id", id).put("tool", tool.name).put("inputs", JSONArray(inputs)).put("on", on).put("label", label).put("limit", limit)
-        .put("outside", outside).put("strength", strength.toDouble()).put("blend", blend.name).put("from", from.name).put("to", to.name).put("grade", grade.toJson())
+        .put("outside", outside).put("areas", JSONArray(areas.map { JSONObject().put("id", it.id).put("how", it.how.name) })).put("strength", strength.toDouble()).put("blend", blend.name).put("from", from.name).put("to", to.name).put("grade", grade.toJson())
         .put("keys", JSONObject().also { o -> keys.forEach { (n, a) -> o.put(n, a.toJson()) } })
 
     companion object {
         const val START = ""
+        private val PLAIN = Grade()
         fun fromJson(j: JSONObject) = Node(j.getString("id"), Grade.fromJson(j.getJSONObject("grade")), j.getJSONArray("inputs").let { a -> List(a.length()) { a.getString(it) } },
-            Tool.valueOf(j.getString("tool")), j.optBoolean("on", true), j.optString("label"), j.optBoolean("limit"), j.optString("outside").ifEmpty { null }, j.optDouble("strength", 1.0).toFloat(),
+            Tool.valueOf(j.getString("tool")), j.optBoolean("on", true), j.optString("label"), j.optBoolean("limit"), j.optString("outside").ifEmpty { null },
+            j.optJSONArray("areas")?.let { a -> List(a.length()) { a.getJSONObject(it).let { b -> Borrow(b.getString("id"), Join.valueOf(b.getString("how"))) } } } ?: emptyList(), j.optDouble("strength", 1.0).toFloat(),
             Blend.valueOf(j.optString("blend", "NORMAL")), Log.valueOf(j.getString("from")), Log.valueOf(j.getString("to")),
-            j.optJSONObject("keys")?.let { o -> o.keys().asSequence().associateWith { Anim.fromJson(o.getJSONArray(it)) } } ?: emptyMap())
+            j.optJSONObject("keys")?.let { o -> o.keys().asSequence().associateWith { k -> Anim.fromJson(o.getJSONArray(k)).let { a ->
+                // Masks have more numbers since project format 7.
+                if (k.startsWith("mask")) a.each { v -> Layer.of(v.toFloatArray()).numbers().toList() } else a } } } ?: emptyMap())
     }
 }
 
-/** A setting of a grade that can have keys. A mask that is not there has no numbers. */
-class Param(val name: String, val get: (Grade) -> List<Float>, val set: (Grade, List<Float>) -> Grade) {
+/** A setting of a grade that can have keys. A mask that is not there has no numbers. A [rare] one gets keys only once it is used. */
+class Param(val name: String, val get: (Grade) -> List<Float>, val set: (Grade, List<Float>) -> Grade, val rare: Boolean = false) {
     companion object {
         private fun one(n: String, get: (Grade) -> Float, set: (Grade, Float) -> Grade) = Param(n, { listOf(get(it)) }, { g, v -> set(g, v[0]) })
         private fun wheel(n: String, get: (Grade) -> Wheel, set: (Grade, Wheel) -> Grade) = Param(n, { g -> get(g).let { listOf(it.x, it.y, it.master) } }, { g, v -> set(g, Wheel(v[0], v[1], v[2])) })
         private fun curve(n: String, i: Int, get: (Grade) -> List<Curve>, set: (Grade, List<Curve>) -> Grade) =
             Param(n, { g -> get(g)[i].points.flatMap { listOf(it.first, it.second) } }, { g, v -> set(g, get(g).mapIndexed { k, c -> if (k == i) Curve(v.chunked(2).map { it[0] to it[1] }) else c }) })
+
+        private fun more(n: String, get: (More) -> List<Float>, set: (More, List<Float>) -> More) = Param(n, { get(it.more) }, { g, v -> g.copy(more = set(g.more, v)) }, true)
+        private fun more1(n: String, get: (More) -> Float, set: (More, Float) -> More) = more(n, { listOf(get(it)) }, { m, v -> set(m, v[0]) })
+        private fun <T> List<T>.put(i: Int, v: T) = mapIndexed { k, x -> if (k == i) v else x }
+
+        private val rare = List(3) { i -> more("log$i", { m -> m.logs[i].let { listOf(it.x, it.y, it.master) } }) { m, v -> m.copy(logs = m.logs.put(i, Wheel(v[0], v[1], v[2]))) } } +
+            List(7) { i -> more("zone$i", { it.zones[i].numbers() }) { m, v -> m.copy(zones = m.zones.put(i, Zone.of(v))) } } +
+            List(2) { i -> more("sat$i", { m -> m.satCurves[i].points.flatMap { listOf(it.first, it.second) } }) { m, v -> m.copy(satCurves = m.satCurves.put(i, Curve(v.chunked(2).map { it[0] to it[1] }))) } } +
+            listOf(
+                more1("logLow", { it.logLow }) { m, v -> m.copy(logLow = v) }, more1("logHigh", { it.logHigh }) { m, v -> m.copy(logHigh = v) }, more("mixer", { it.mixer }) { m, v -> m.copy(mixer = v) },
+                more1("boost", { it.boost }) { m, v -> m.copy(boost = v) }, more1("detail", { it.detail }) { m, v -> m.copy(detail = v) },
+                more("warpHue", { it.warpHue }) { m, v -> m.copy(warpHue = v) }, more("warpLight", { it.warpLight }) { m, v -> m.copy(warpLight = v) }, more1("warpAxis", { it.warpAxis }) { m, v -> m.copy(warpAxis = v) },
+                // Even without strokes there is one number, because no numbers means that a setting is not there.
+                more("strokes", { m -> listOf(m.strokes.size.toFloat()) + m.strokes.flatMap { More.run { it.numbers() } } }) { m, v -> m.copy(strokes = More.strokes(v.drop(1))) },
+                more1("blur", { it.blur }) { m, v -> m.copy(blur = v) }, more1("sharpen", { it.sharpen }) { m, v -> m.copy(sharpen = v) }, more1("sharpenSize", { it.sharpenSize }) { m, v -> m.copy(sharpenSize = v) },
+                more1("mist", { it.mist }) { m, v -> m.copy(mist = v) }, more1("mistSize", { it.mistSize }) { m, v -> m.copy(mistSize = v) })
 
         val all = listOf(
             wheel("lift", { it.lift }) { g, w -> g.copy(lift = w) }, wheel("gamma", { it.gamma }) { g, w -> g.copy(gamma = w) },
@@ -110,7 +145,7 @@ class Param(val name: String, val get: (Grade) -> List<Float>, val set: (Grade, 
             one("contrast", { it.contrast }) { g, v -> g.copy(contrast = v) }, one("pivot", { it.pivot }) { g, v -> g.copy(pivot = v) }, one("saturation", { it.saturation }) { g, v -> g.copy(saturation = v) },
             one("shadows", { it.shadows }) { g, v -> g.copy(shadows = v) }, one("highlights", { it.highlights }) { g, v -> g.copy(highlights = v) },
         ) + List(4) { curve("curve$it", it, { g -> g.curves }) { g, l -> g.copy(curves = l) } } + List(3) { curve("hue$it", it, { g -> g.hueCurves }) { g, l -> g.copy(hueCurves = l) } } +
-            List(Layer.MAX) { i -> Param("mask$i", { g -> g.layers.getOrNull(i)?.numbers()?.toList() ?: emptyList() }, { g, v -> if (i in g.layers.indices) g.copy(layers = g.layers.mapIndexed { k, l -> if (k == i) Layer.of(v.toFloatArray()) else l }) else g }) }
+            List(Layer.MAX) { i -> Param("mask$i", { g -> g.layers.getOrNull(i)?.numbers()?.toList() ?: emptyList() }, { g, v -> if (i in g.layers.indices) g.copy(layers = g.layers.mapIndexed { k, l -> if (k == i) Layer.of(v.toFloatArray()) else l }) else g }) } + rare
         private val named = all.associateBy { it.name }
         operator fun get(name: String) = named[name]
     }
@@ -121,12 +156,17 @@ data class Output(
     val look: Look = Look.REC709, val lut: String = "", val lutMix: Float = 1f,
     /** True when the LUT was made for S-Log3 / S-Gamut3.Cine rather than for the clip's own log. */
     val lutSLog3: Boolean = false,
+    /** Switched off, the picture stays as the nodes leave it. */
+    val on: Boolean = true,
 ) {
-    fun toJson(): JSONObject = JSONObject().put("look", look.name).put("lut", lut).put("lutMix", lutMix.toDouble()).put("lutSLog3", lutSLog3)
+    /** Whether it changes the picture at all. */
+    val converts get() = on && look != Look.LOG
+
+    fun toJson(): JSONObject = JSONObject().put("on", on).put("look", look.name).put("lut", lut).put("lutMix", lutMix.toDouble()).put("lutSLog3", lutSLog3)
 
     companion object {
         /** Until project format 5 these were part of the last node's grade, under the same names. */
-        fun fromJson(j: JSONObject) = Output(Look.valueOf(j.optString("look", "REC709")), j.optString("lut"), j.optDouble("lutMix", 1.0).toFloat(), j.optBoolean("lutSLog3"))
+        fun fromJson(j: JSONObject) = Output(Look.valueOf(j.optString("look", "REC709")), j.optString("lut"), j.optDouble("lutMix", 1.0).toFloat(), j.optBoolean("lutSLog3"), j.optBoolean("on", true))
     }
 }
 
@@ -136,7 +176,7 @@ data class Management(val working: Log? = Log.SLOG3_CINE, val output: Output = O
 /** Everything that turns one frame of a clip into its finished picture. The nodes' settings are those of one moment. */
 data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE) {
     /** Ordinary video comes out as it went in, whichever way the picture leaves. */
-    val seen = if (footage.log == Log.REC709 && (out.look == Look.REC709 || nodes.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY })) footage.copy(log = Log.REC709_DISPLAY) else footage
+    val seen = if (footage.log == Log.REC709 && (out.on && out.look == Look.REC709 || nodes.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY })) footage.copy(log = Log.REC709_DISPLAY) else footage
     val start get() = working ?: seen.log
 
     /** The color space in which each node gets its picture. */
@@ -147,6 +187,10 @@ data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Fo
     }
     /** The space the last node leaves the picture in. */
     val end get() = spaces.getValue(Node.START)
+    /** The nodes have made the finished picture already. Converting it again would spoil it, so the output does nothing. */
+    val finished get() = end == Log.REC709_DISPLAY
+    /** The look that is really used. */
+    val look get() = if (finished || !out.on) Look.LOG else out.look
 }
 
 // ---- Building graphs ----
@@ -162,9 +206,9 @@ fun List<Node>.free() = ((mapNotNull { it.id.toIntOrNull() }.maxOrNull() ?: 0) +
 private fun List<Node>.sorted(last: String): List<Node> {
     val by = associateBy { it.id }
     val done = LinkedHashMap<String, Node>()
-    fun visit(id: String) { val n = by[id] ?: return; if (id in done) return; n.inputs.forEach(::visit); n.outside?.let(::visit); done[id] = n }
+    fun visit(id: String) { val n = by[id] ?: return; if (id in done) return; n.inputs.forEach(::visit); n.needs.forEach(::visit); done[id] = n }
     visit(last)
-    return done.values.map { n -> if (n.outside != null && n.outside !in done) n.copy(outside = null) else n }
+    return done.values.map { n -> if (n.needs.any { it !in done }) n.copy(outside = n.outside?.takeIf { it in done }, areas = n.areas.filter { it.id in done }) else n }
 }
 
 private fun List<Node>.reroute(from: String, to: String, but: String = "-") = map { n -> if (n.id != but && from in n.inputs) n.copy(inputs = n.inputs.map { if (it == from) to else it }) else n }
@@ -226,7 +270,7 @@ fun chain(vararg parts: Pair<String, List<Node>>): List<Node> {
     for ((name, l) in parts) {
         val before = all.lastOrNull()?.id ?: Node.START
         val pre = if (name.isEmpty()) "" else "$name/"
-        l.mapTo(all) { n -> n.copy(id = pre + n.id, inputs = n.inputs.map { if (it == Node.START) before else pre + it }, outside = n.outside?.let { pre + it }) }
+        l.mapTo(all) { n -> n.copy(id = pre + n.id, inputs = n.inputs.map { if (it == Node.START) before else pre + it }, outside = n.outside?.let { pre + it }, areas = n.areas.map { it.copy(id = pre + it.id) }) }
     }
     return all
 }
@@ -236,7 +280,7 @@ fun List<Node>.append(more: List<Node>): List<Node> {
     val first = if (all { it.tool == Tool.GRADE && it.grade.neutral && it.keys.isEmpty() }) emptyList() else this
     val shift = (first.mapNotNull { it.id.toIntOrNull() }.maxOrNull() ?: 0)
     val names = more.withIndex().associate { (i, n) -> n.id to "${shift + 1 + i}" }
-    return first + more.map { n -> n.copy(id = names.getValue(n.id), inputs = n.inputs.map { names[it] ?: first.lastOrNull()?.id ?: Node.START }, outside = n.outside?.let(names::get)) }
+    return first + more.map { n -> n.copy(id = names.getValue(n.id), inputs = n.inputs.map { names[it] ?: first.lastOrNull()?.id ?: Node.START }, outside = n.outside?.let(names::get), areas = n.areas.mapNotNull { b -> names[b.id]?.let { b.copy(id = it) } }) }
 }
 
 /** Where each node sits in a drawing: its column and its row. */
@@ -258,6 +302,6 @@ fun List<Node>.places(): Map<String, Pair<Int, Int>> {
  * moments have no place in it, so corrections limited to an area are left out.
  */
 fun Recipe.forTable(): Recipe = copy(footage = footage.copy(levels = Levels.AS_IS), nodes = nodes.map { n ->
-    val l = n.grade.layers.filter { it.shape == Shape.NONE }
-    if (n.outside != null || n.limit && l.size < n.grade.layers.size) n.copy(on = false, outside = null) else n.copy(grade = n.grade.copy(layers = l))
+    val l = n.grade.layers.filter { it.shape == Shape.NONE }.map { it.copy(blur = 0f, grow = 0f, denoise = 0f) }
+    if (n.outside != null || n.areas.isNotEmpty() || n.limit && l.size < n.grade.layers.size) n.copy(on = false, outside = null, areas = emptyList()) else n.copy(grade = n.grade.copy(layers = l, more = n.grade.more.flat()))
 })

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7
+- Nodes tab: Frame's own color space transform is now the last step of the graph. It shows from what to what it converts and has its own switch, and it is the same setting as on the Look tab. With it and all nodes off you see the log picture.
+- Fixed: a picture could be converted to Rec.709 twice, with a Color space node on the whole timeline over a clip that had its own output, or after choosing an output on the Look tab.
+- One + Node button beside the graph, with everything that can be added in one list.
+- Wheels tab: the same wheels as bars for each channel, log wheels with adjustable ranges, and HDR wheels with six zones of brightness and one for everything.
+- Adjust tab: color boost and an RGB mixer.
+- Curves tab: saturation by brightness and saturation by saturation.
+- Warper tab: a net over the color circle, a net of color and brightness, and strokes that pull one color to another. Find a color shows where a color of the picture lies.
+- Effects tab: blur, sharpen, midtone detail and mist.
+- Masks: polygons and curves with corners to drag, softness inside and outside the edge, keys by red, green and blue or by tapped colors, and cleaning of a key: clean outside and inside, remove specks, shrink or grow, blur.
+- A node can work where the masks of other nodes are, added together, taken away or only where they meet.
+- All new sliders, wheels, curves, nets and masks can have keyframes.
+- Project format 7. Older projects open with the same picture.
+
 ## 0.6
 - Nodes tab on the Color page: a grade is now a graph of nodes. Add nodes after, before, in parallel, as a layer, or outside another node's masks. Every node can be switched off, named, copied, reset, deleted and mixed in by strength. Below the graph all nodes are listed in the order they run.
 - A node can work only inside its masks. Before, a mask only limited its own corrections, and that is still the default.

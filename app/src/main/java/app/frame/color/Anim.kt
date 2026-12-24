@@ -55,6 +55,8 @@ data class Anim(val keys: List<Key>) {
         return Anim((keys.filter { it.us != us } + k).sortedBy { it.us })
     }
 
+    fun each(f: (List<Float>) -> List<Float>) = Anim(keys.map { it.copy(value = f(it.value)) })
+
     /** Null when no key is left. */
     fun without(us: Long) = keys.filter { it.us != us }.takeIf { it.isNotEmpty() }?.let(::Anim)
 

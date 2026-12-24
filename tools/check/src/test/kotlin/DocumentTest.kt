@@ -80,8 +80,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(6, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 7)) }
+        val j = d.toJson(); assertEquals(7, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 8)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -143,6 +143,15 @@ class DocumentTest {
         assertEquals(listOf(null, Look.FILMIC, Look.LOG, Look.LUT, Look.FILMIC), Document.fromJson(j.put("version", 4)).segments.map { it.out?.look })
     }
 
+    /** A project that version 0.6 itself wrote. Masks had one softness for both sides of their edge, also in their keyframes. */
+    @Test fun opensVersion06Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-6.json")!!.readText())); check(d, "0.6")
+        val n = d.segments[0].nodes; assertEquals(listOf("1", "2", "3"), n.map { it.id }); assertEquals("1", n[1].outside); assertEquals(Tool.SPACE, n[2].tool); assertEquals(Output(Look.LOG), d.segments[0].out)
+        val want = listOf(Layer(rx = .2f, feather = .25f, exposure = 1f), Layer(key = true, hue = .4f, shape = Shape.RECT, invert = true)); assertEquals(want, n[0].gradeAt(0).layers); assertEquals(.25f, n[0].gradeAt(0).layers[0].outer)
+        val half = n[0].gradeAt(500_000); assertEquals(.65f, half.layers[0].cx, 1e-5f); assertEquals(.7f, half.exposure, 1e-5f); assertEquals("old and new keys still blend", .8f, n[0].changed(half.copy(layers = listOf(half.layers[0].copy(outer = 0f), half.layers[1])), 500_000).gradeAt(1_000_000).layers[0].cx, 1e-5f)
+        assertEquals(More.NONE, n[1].grade.more); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
     private fun Document.regrade(id: String, g: Grade) = withTimeline(timeline.change(id) { it.with(g) }).synced(id)
 
     @Test fun versionsAndEverythingNewSurviveSaving() {
@@ -154,9 +163,17 @@ class DocumentTest {
         d = d.withTimeline(d.timeline.copy(lanes = d.timeline.lanes.map { l -> if (l.id != "v1") l else l.copy(items = l.items + s.copy(id = "twin", startUs = 90_000_000, versions = emptyList(), version = null, shared = false, link = null)) }))
         d = d.useVersion("twin", "r", true).regrade("twin", Grade(exposure = .9f)); assertEquals(.9f, d.timeline[a]!!.grade.exposure); assertEquals(.2f, d.useVersion(a, "v2", false).timeline[a]!!.grade.exposure)
         assertEquals("the other piece keeps the shared one", .9f, d.useVersion(a, "v2", false).timeline["twin"]!!.grade.exposure)
-        val n = Node("3", Grade(layers = listOf(Layer())), listOf("1", "2"), Tool.LAYER, false, "Sky", true, "1", .5f, Blend.SCREEN, Log.VLOG, Log.LOGC4).keyed(40_000, Ease.SMOOTH)
+        val n = Node("3", Grade(layers = listOf(Layer())), listOf("1", "2"), Tool.LAYER, false, "Sky", true, "1", listOf(Borrow("2", Join.CUT)), .5f, Blend.SCREEN, Log.VLOG, Log.LOGC4).keyed(40_000, Ease.SMOOTH)
         d = d.withTimeline(d.timeline.copy(nodes = serial(Grade(tint = .01f)), groups = listOf(Group("g", "Night", serial(Grade()), listOf(n))), color = Management(null, Output(Look.LUT, "x", .5f, true)))).copy(stills = listOf(Still("q", "One", listOf(n), Output(Look.LOG))))
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(d, d.settled())
+        // Every tool of version 0.7, also with keyframes.
+        val m = More(List(3) { Wheel(it * .1f, .2f, -.1f) }, .2f, .6f, Zone.ALL.map { it.copy(wheel = Wheel(.1f, 0f, .2f), fall = 2f) }, List(9) { it * .1f }, true, .3f, -.2f, List(2) { Curve(listOf(0f to .5f, .5f to .7f, 1f to .5f)) },
+            List(More.STILL_HUE.size) { it * .001f }, List(More.STILL_LIGHT.size) { it * .001f }, .7f, listOf(Stroke(.1f, .2f, .3f, .4f), Stroke(0f, 0f, 0f, 0f, .5f)), .1f, .2f, .4f, .3f, .5f)
+        val k = Node("1", Grade(more = m, layers = listOf(Layer(key = true, kind = KeyKind.COLORS, outer = .1f, rgb = List(6) { it * .1f }, cleanBlack = .1f, cleanWhite = .2f, blur = .3f, grow = -.4f, denoise = .5f, reach = .6f, colors = listOf(Tapped(.1f, .2f, .3f), Tapped(.4f, .5f, .6f, false))).shaped(Shape.CURVE))))
+        val e = d.regrade(a, Grade()).let { it.withTimeline(it.timeline.change(a) { s -> s.copy(nodes = listOf(k, k.copy(id = "2", inputs = listOf("1")).keyed(0).changed(k.grade.copy(more = m.copy(boost = 1f, strokes = emptyList())), 80_000))) }) }
+        assertEquals(e, Document.fromJson(JSONObject(e.toJson().toString()))); assertEquals(1f, e.timeline[a]!!.nodes[1].gradeAt(80_000).more.boost)
+        // A corner added to a mask with keyframes is added to all of them, and the mask still moves.
+        val s2 = k.copy(grade = Grade(layers = k.grade.layers)).keyed(0).let { it.changed(it.grade.copy(layers = listOf(it.grade.layers[0].copy(cx = .9f))), 100_000) }.mask(0) { it.split(0) }; assertEquals(listOf(7, 7, 7), listOf(0L, 50_000L, 100_000L).map { s2.gradeAt(it).layers[0].corners.size }); assertEquals(.7f, s2.gradeAt(50_000).layers[0].cx, 1e-5f)
         val gone = d.dropVersion(a, "r", true); assertEquals("a version in use stays", d, gone)
         assertTrue(d.useVersion(a, "v2", false).dropVersion(a, "r", true).let { it.timeline["twin"]!!.grade.exposure == .9f && !it.timeline["twin"]!!.shared && it[s.media]!!.grades.isEmpty() })
     }

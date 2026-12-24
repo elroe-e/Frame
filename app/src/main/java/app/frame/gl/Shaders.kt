@@ -232,19 +232,243 @@ void main() {
 }
 """
 
-    /** One node of the grade. [app.frame.color.GradeParams] fills the uniforms. Alpha carries where its masks let it work. */
-    const val NODE = """$HEAD$LOG$TRANSFER
+    /** Everything that only [node] with all tools has. */
+    private const val MORE = """
+uniform highp sampler2D uBlurred, uSharp, uMist, uWide, uClean0, uClean1, uClean2, uClean3, uShapes, uWarp, uWarpLight;
+uniform vec4 uAround, uSteps, uCleanSteps; // how much of blur, sharpening, mist and detail, and how many times smaller their pictures are
+uniform bool uZonesOn, uLogOn, uMixerOn, uSatOn, uWarpOn, uWarpLightOn;
+uniform vec4 uZone[7], uZoneEdge[7];
+uniform vec3 uLight, uLogs[3];
+uniform vec2 uLogRange, uAxis;
+uniform mat3 uMixer;
+uniform float uBoost;
+uniform vec4 uRgbLo[4], uRgbHi[4], uColors[32];
+// Reads a picture that is some times smaller than this one. Blended by hand, because 32-bit textures cannot be.
+vec4 big(sampler2D t, float step) {
+    if (step < 1.5) return texelFetch(t, ivec2(gl_FragCoord.xy), 0);
+    vec2 q = gl_FragCoord.xy / step - 0.5;
+    ivec2 i = ivec2(floor(q)), e = textureSize(t, 0) - 1;
+    vec2 f = q - vec2(i);
+    return mix(mix(texelFetch(t, clamp(i, ivec2(0), e), 0), texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), e), 0), f.x),
+        mix(texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), e), 0), texelFetch(t, clamp(i + 1, ivec2(0), e), 0), f.x), f.y);
+}
+vec3 around(vec3 c) {
+    const vec3 LIGHT = vec3(0.2126, 0.7152, 0.0722);
+    vec3 t = c;
+    if (uAround.x > 0.0) c = big(uBlurred, uSteps.x).rgb;
+    if (uAround.y > 0.0) c += uAround.y * (t - big(uSharp, uSteps.y).rgb);
+    if (uAround.w != 0.0) {
+        float y = dot(c, LIGHT);
+        c += uAround.w * (dot(t, LIGHT) - dot(big(uWide, uSteps.w).rgb, LIGHT)) * smoothstep(0.1, 0.3, y) * (1.0 - smoothstep(0.6, 0.85, y));
+    }
+    // Light that spreads from the bright parts, over a slightly softer picture.
+    if (uAround.z > 0.0) { vec3 b = big(uMist, uSteps.z).rgb; c = mix(c, max(c, b) * 0.8 + b * 0.2, uAround.z); }
+    return c;
+}
+vec3 zones(vec3 l) {
+    float s = log2(max(dot(l, uLight), 1e-5) / 0.18), sat = 1.0;
+    vec3 e = vec3(0.0);
+    for (int i = 0; i < 7; i++) {
+        if (uZoneEdge[i].w < 0.5) continue;
+        float w = uZoneEdge[i].z == 0.0 ? 1.0 : smoothstep(-uZoneEdge[i].y, uZoneEdge[i].y, (s - uZoneEdge[i].x) * uZoneEdge[i].z);
+        e += w * uZone[i].rgb; sat *= mix(1.0, uZone[i].a, w);
+    }
+    l *= exp2(e);
+    float y = dot(l, uLight);
+    return y + (l - y) * sat;
+}
+vec3 wheelsAndMixer(vec3 c) {
+    if (uLogOn) {
+        float y = dot(c, vec3(0.2126, 0.7152, 0.0722)), w = 0.08;
+        float lo = 1.0 - smoothstep(uLogRange.x - w, uLogRange.x + w, y), hi = smoothstep(uLogRange.y - w, uLogRange.y + w, y);
+        c += lo * uLogs[0] + max(1.0 - lo - hi, 0.0) * uLogs[1] + hi * uLogs[2];
+    }
+    if (uMixerOn) c = uMixer * (c - uBlack) + uBlack;
+    return c;
+}
+"""
+
+    /** Color tools and keys that need the ways to split a color. */
+    private const val KEYS = """
+vec3 boosted(vec3 c) {
+    if (uBoost == 0.0 && !uSatOn) return c;
+    vec3 s = split(c);
+    float a = length(s.yz) * 3.0, k = 1.0 + uBoost * (1.0 - smoothstep(0.0, 0.5, a));
+    if (uSatOn) {
+        vec2 t = clamp(vec2(s.x, a), 0.0, 1.0) * 1023.0;
+        ivec2 i = min(ivec2(t), 1022);
+        k *= mix(texelFetch(uCurves, ivec2(i.x, 2), 0).r, texelFetch(uCurves, ivec2(i.x + 1, 2), 0).r, t.x - float(i.x))
+           * mix(texelFetch(uCurves, ivec2(i.y, 2), 0).g, texelFetch(uCurves, ivec2(i.y + 1, 2), 0).g, t.y - float(i.y));
+    }
+    return join(vec3(s.x, s.yz * k));
+}
+vec2 net(sampler2D t, vec2 q, bool wrap) {
+    ivec2 n = textureSize(t, 0), i = min(ivec2(q), ivec2(wrap ? n.x - 1 : n.x - 2, n.y - 2)), j = ivec2(wrap ? (i.x + 1) % n.x : i.x + 1, i.y + 1);
+    vec2 f = q - vec2(i);
+    return mix(mix(texelFetch(t, i, 0).rg, texelFetch(t, ivec2(j.x, i.y), 0).rg, f.x), mix(texelFetch(t, ivec2(i.x, j.y), 0).rg, texelFetch(t, j, 0).rg, f.x), f.y);
+}
+vec3 warped(vec3 c) {
+    if (!uWarpOn && !uWarpLightOn) return c;
+    vec3 s = split(c);
+    if (uWarpOn) s.yz += net(uWarp, vec2(hueOf(s.yz), min(length(s.yz) * 3.0, 1.0)) * vec2(textureSize(uWarp, 0) - ivec2(0, 1)), true) / 3.0;
+    if (uWarpLightOn) {
+        vec2 d = net(uWarpLight, clamp(vec2(dot(s.yz, uAxis) * 1.5 + 0.5, s.x), 0.0, 1.0) * vec2(textureSize(uWarpLight, 0) - 1), false);
+        s.yz += uAxis * d.x / 1.5; s.x += d.y;
+    }
+    return join(s);
+}
+float inside(int i, vec3 c) {
+    vec3 f = vec3(uKeyA[i].z * 0.2 + 0.001), m = smoothstep(uRgbLo[i].rgb - f, uRgbLo[i].rgb, c) * (1.0 - smoothstep(uRgbHi[i].rgb, uRgbHi[i].rgb + f, c));
+    return m.r * m.g * m.b;
+}
+float tapped(int i, vec3 s) {
+    float take = 0.0, leave = 0.0;
+    for (int k = 0; k < int(uShapeC[i].z + 0.5); k++) {
+        vec4 q = uColors[i * 8 + k];
+        float d = length(vec3((s.x - q.x) * 0.7, s.yz * 3.0 - q.yz)), m = 1.0 - smoothstep(uShapeC[i].w, uShapeC[i].w + uKeyA[i].z * 0.3 + 0.01, d);
+        if (q.w > 0.0) take = max(take, m); else leave = max(leave, m);
+    }
+    return take * (1.0 - leave);
+}
+float cleaned(int i) {
+    if (i == 0) return big(uClean0, uCleanSteps.x).r;
+    if (i == 1) return big(uClean1, uCleanSteps.y).r;
+    if (i == 2) return big(uClean2, uCleanSteps.z).r;
+    return big(uClean3, uCleanSteps.w).r;
+}
+"""
+
+    private const val FETCH = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uTex;
+out vec4 o;
+ivec2 within(ivec2 p) { return clamp(p, ivec2(0), textureSize(uTex, 0) - 1); }
+"""
+    /** The same picture some times smaller, each pixel the mean of those it replaces. */
+    const val SMALL = """$FETCH
+uniform int uStep;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy) * uStep;
+    vec4 s = vec4(0.0);
+    for (int y = 0; y < uStep; y++) for (int x = 0; x < uStep; x++) s += texelFetch(uTex, within(p + ivec2(x, y)), 0);
+    o = s / float(uStep * uStep);
+}
+"""
+    /** One direction of a soft blur. */
+    const val BLUR = """$FETCH
+uniform ivec2 uWay;
+uniform float uSigma;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 s = texelFetch(uTex, p, 0);
+    float n = 1.0;
+    for (int i = 1; i <= int(ceil(uSigma * 3.0)); i++) {
+        float w = exp(-0.5 * float(i * i) / (uSigma * uSigma));
+        s += w * (texelFetch(uTex, within(p + uWay * i), 0) + texelFetch(uTex, within(p - uWay * i), 0));
+        n += 2.0 * w;
+    }
+    o = s / n;
+}
+"""
+    /** Takes one key out of the picture of all keys and cleans it: specks first, then what is nearly nothing or nearly all. */
+    const val CLEAN = """$FETCH
+uniform int uWhich;
+uniform vec3 uClean;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float m = texelFetch(uTex, p, 0)[uWhich];
+    if (uClean.z > 0.0) {
+        float s = 0.0;
+        for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) s += texelFetch(uTex, within(p + ivec2(x, y)), 0)[uWhich];
+        m = mix(m, smoothstep(0.25, 0.75, s / 25.0), uClean.z);
+    }
+    o = vec4(clamp((m - uClean.x * 0.9) / max(1.0 - (uClean.x + uClean.y) * 0.9, 0.02), 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+"""
+    /** One direction of growing, or with a negative size shrinking, a mask by [uSize] pixels. */
+    const val GROW = """$FETCH
+uniform ivec2 uWay;
+uniform float uSize;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float m = texelFetch(uTex, p, 0).r, r = abs(uSize);
+    int n = int(ceil(r));
+    for (int i = -n; i <= n; i++) {
+        // The last pixel counts in part, so that the size can change smoothly.
+        float v = texelFetch(uTex, within(p + uWay * i), 0).r, w = clamp(r + 1.0 - abs(float(i)), 0.0, 1.0);
+        m = uSize > 0.0 ? max(m, v * w) : min(m, 1.0 - (1.0 - v) * w);
+    }
+    o = vec4(m, 0.0, 0.0, 1.0);
+}
+"""
+    /** How far each pixel is from the outlines of free shapes, one in each channel and negative inside, in picture heights. */
+    const val DISTANCE = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uLines;
+uniform ivec4 uCount;
+uniform vec4 uCrop;
+uniform vec2 uSize;
+uniform float uAspect;
+out vec4 o;
+void main() {
+    vec2 p = (uCrop.xy + gl_FragCoord.xy / uSize * uCrop.zw) * vec2(uAspect, 1.0);
+    vec4 all4 = vec4(1.0);
+    for (int k = 0; k < 4; k++) {
+        int n = uCount[k];
+        if (n < 3) continue;
+        float d = 1e9, side = 1.0;
+        vec2 a = texelFetch(uLines, ivec2(n - 1, k), 0).rg;
+        for (int i = 0; i < n; i++) {
+            vec2 b = texelFetch(uLines, ivec2(i, k), 0).rg, e = a - b, w = p - b, q = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+            d = min(d, dot(q, q));
+            bvec3 c = bvec3(p.y >= b.y, p.y < a.y, e.x * w.y > e.y * w.x);
+            if (all(c) || all(not(c))) side = -side;
+            a = b;
+        }
+        all4[k] = side * sqrt(d);
+    }
+    o = all4;
+}
+"""
+    /** Joins the areas of up to four nodes. */
+    const val AREAS = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uArea0, uArea1, uArea2, uArea3;
+uniform ivec4 uHow; // -1 for none, else the order of [app.frame.color.Join]
+out vec4 o;
+float joined(float m, float a, int how) { return how < 0 ? m : how == 0 ? max(m, a) : how == 1 ? min(m, 1.0 - a) : min(m, a); }
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float m = uHow.x == 0 ? 0.0 : 1.0; // taking away starts from everything
+    m = joined(m, texelFetch(uArea0, p, 0).a, uHow.x);
+    if (uHow.y >= 0) m = joined(m, texelFetch(uArea1, p, 0).a, uHow.y);
+    if (uHow.z >= 0) m = joined(m, texelFetch(uArea2, p, 0).a, uHow.z);
+    if (uHow.w >= 0) m = joined(m, texelFetch(uArea3, p, 0).a, uHow.w);
+    o = vec4(m);
+}
+"""
+
+    /**
+     * One node of the grade. [app.frame.color.GradeParams] fills the uniforms. Alpha carries where its masks let it work.
+     * With [more] it has every tool; without, only those that most nodes use, which is less work for the phone.
+     */
+    fun node(more: Boolean): String {
+        fun String.ifMore() = if (more) this else ""
+        return """$HEAD$LOG$TRANSFER
 uniform highp sampler2D uCurves, uKey;
 uniform mat3 uLin;
 uniform vec3 uLift, uGamma, uGain, uOffset;
 uniform float uContrast, uPivot, uSaturation, uShadows, uHighlights;
 uniform int uLayers, uMatte, uStage;
-uniform bool uBalance, uHue, uOwn, uLimit, uOutside;
+uniform bool uBalance, uHue, uOwn, uLimit, uOutside, uAreas;
 uniform float uBlack, uStrength;
 uniform float uAspect;
 uniform vec4 uCrop;
-uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uAdjustA[4], uAdjustB[4];
-
+uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uShapeC[4], uAdjustA[4], uAdjustB[4];
+${MORE.ifMore()}
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 // Brightness and colour difference. The angle of yz is the hue as a vectorscope shows it.
 vec3 split(vec3 c) { float y = dot(c, LUMA); return vec3(y, (c.b - y) / 1.8556, (c.r - y) / 1.5748); }
@@ -266,19 +490,26 @@ float band(float x, float lo, float hi, float soft) {
     float f = soft * 0.2 + 0.001;
     return smoothstep(lo - f, lo, x) * (1.0 - smoothstep(hi, hi + f, x));
 }
-float mask(int i, vec3 s, vec2 pic) {
+${KEYS.ifMore()}
+float key(int i, vec3 s, vec3 c) {
     float m = 1.0;
+    ${"if (uKeyA[i].w > 1.5) return uKeyA[i].w > 2.5 ? tapped(i, s) : inside(i, c);".ifMore()}
     if (uKeyA[i].w > 0.5) {
         float d = abs(fract(hueOf(s.yz) - uKeyA[i].x + 0.5) - 0.5);
         m = 1.0 - smoothstep(uKeyA[i].y, uKeyA[i].y + uKeyA[i].z * 0.12 + 0.002, d);
         m *= band(length(s.yz) * 3.0, uKeyB[i].x, uKeyB[i].y, uKeyA[i].z * 0.3) * band(s.x, uKeyB[i].z, uKeyB[i].w, uKeyA[i].z);
     }
+    return m;
+}
+float mask(int i, vec3 s, vec3 c, vec2 pic) {
+    float m = ${if (more) "uShapeC[i].y > 0.5 ? cleaned(i) : key(i, s, c)" else "key(i, s, c)"};
     int shape = int(uShapeB[i].z + 0.5);
+    ${"if (shape > 3) { float d = big(uShapes, 2.0)[i]; m *= 1.0 - smoothstep(-uShapeB[i].y * 0.3, uShapeC[i].x * 0.3 + 0.0015, d); shape = 0; }".ifMore()}
     if (shape > 0) {
         vec2 q = turn((pic - uShapeA[i].xy) * vec2(uAspect, 1.0), -uShapeB[i].x) / uShapeA[i].zw;
         float d = shape == 1 ? length(q) : shape == 2 ? max(abs(q.x), abs(q.y)) : q.y + 1.0;
-        float f = shape == 3 ? 1.0 : uShapeB[i].y;
-        m *= 1.0 - smoothstep(1.0 - f, 1.0 + f + 0.002, d);
+        vec2 f = shape == 3 ? vec2(1.0) : vec2(uShapeB[i].y, uShapeC[i].x);
+        m *= 1.0 - smoothstep(1.0 - f.x, 1.0 + f.y + 0.002, d);
     }
     return uShapeB[i].w > 0.5 ? 1.0 - m : m;
 }
@@ -296,8 +527,11 @@ void main() {
     vec4 t = texture(uTex, uv());
     vec3 c = t.rgb;
     if (uStage == 2) { o = t; return; }
+    ${"c = around(c);".ifMore()}
     if (uBalance) {
-        c = toLog(uLin * (uOwn ? vec3(transfer(c.r, -0.1, 1.2, 0), transfer(c.g, -0.1, 1.2, 0), transfer(c.b, -0.1, 1.2, 0)) : toLinear(c)));
+        vec3 l = uLin * (uOwn ? vec3(transfer(c.r, -0.1, 1.2, 0), transfer(c.g, -0.1, 1.2, 0), transfer(c.b, -0.1, 1.2, 0)) : toLinear(c));
+        ${"if (uZonesOn) l = zones(l);".ifMore()}
+        c = toLog(l);
         if (uOwn) c = vec3(transfer(c.r, -0.1, 1.3, 1), transfer(c.g, -0.1, 1.3, 1), transfer(c.b, -0.1, 1.3, 1));
     }
     vec3 n = (c - uBlack) / (1.0 - uBlack) * uGain;
@@ -307,28 +541,35 @@ void main() {
     c = uPivot + (c - uPivot) * uContrast;
     float y = dot(c, LUMA);
     c += uShadows * 0.15 * (1.0 - smoothstep(uBlack, 0.5, y)) + uHighlights * 0.15 * smoothstep(0.4, 0.8, y);
+    ${"c = wheelsAndMixer(c);".ifMore()}
     c = curve(c);
     y = dot(c, LUMA);
     c = y + (c - y) * uSaturation;
+    ${"c = boosted(c);".ifMore()}
     if (uHue) c = hueCurves(c);
-    if (uStage == 1) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
+    ${"if (uStage != 5) c = warped(c);".ifMore()}
+    if (uStage == 1 || uStage == 5) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
+    ${"vec4 keys = vec4(0.0);".ifMore()}
     vec2 pic = uCrop.xy + (gl_FragCoord.xy - uView.xy) * uView.zw * uCrop.zw;
     float matte = 1.0, all = uLayers > 0 ? 0.0 : 1.0;
     for (int i = 0; i < uLayers; i++) {
         vec3 k = split(c);
-        float m = mask(i, k, pic);
+        ${"if (uStage == 4) keys[i] = key(i, k, c);".ifMore()}
+        float m = mask(i, k, c, pic);
         if (i == uMatte) matte = m;
         all = max(all, m);
         vec3 a = c + uAdjustA[i].x + uAdjustB[i].rgb;
         k = split(uPivot + (a - uPivot) * uAdjustA[i].y);
         c = mix(c, join(vec3(k.x, turn(k.yz, uAdjustA[i].w) * uAdjustA[i].z)), m);
     }
+    ${"if (uStage == 4) { o = keys; return; }".ifMore()}
     if (uStage == 3) { o = vec4(vec3(matte), 1.0); return; }
     float use = uLimit ? all : 1.0;
+    if (uAreas) { float k = texelFetch(uKey, ivec2(gl_FragCoord.xy), 0).a; use *= k; all *= k; }
     if (uOutside) { float k = 1.0 - texelFetch(uKey, ivec2(gl_FragCoord.xy), 0).a; use *= k; all *= k; }
     o = vec4(mix(t.rgb, c, use * uStrength), all);
 }
-"""
+""" }
 
     /** Look and output: S-Log3 to Rec.709 or through a LUT, then dither. */
     val OUTPUT = """$HEAD$LOG$TRANSFER$DISPLAY

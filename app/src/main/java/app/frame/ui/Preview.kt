@@ -154,7 +154,7 @@ class Preview(
     private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs))
 
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
-    fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
+    fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent
         val s = slotOf(piece) ?: return@queueEvent
         val recipe = p.now(s)
@@ -162,7 +162,7 @@ class Preview(
         if (!raw && recipe.nodes.none { it.id == node }) return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        if (raw) s.r!!.raw(p.rotation) else s.r!!.pick(recipe, node, p.rotation, plain)
+        if (raw) s.r!!.raw(p.rotation) else s.r!!.pick(recipe, node, p.rotation, plain, warper)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)

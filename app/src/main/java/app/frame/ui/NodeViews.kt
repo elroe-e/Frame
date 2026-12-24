@@ -12,7 +12,9 @@ import android.text.TextUtils
 import android.view.GestureDetector
 import android.view.MotionEvent
 import app.frame.color.Ease
+import app.frame.color.Look
 import app.frame.color.Node
+import app.frame.color.Output
 import app.frame.color.Tool
 import app.frame.color.places
 import kotlin.math.hypot
@@ -22,11 +24,17 @@ fun Node.title() = label.ifEmpty { when (tool) { Tool.SPACE -> to.label; Tool.GR
 /** Mixers have no number. */
 fun List<Node>.number(id: String) = filter { !it.mixer }.indexOfFirst { it.id == id } + 1
 
-/** The graph of a grade. The picture runs from left to right. Tap a node to choose it, tap it twice to switch it on or off, and hold it for more. */
+/** What an output is called. */
+fun Output.title() = when (look) { Look.REC709 -> "Rec.709"; Look.FILMIC -> "Rec.709, before 0.5.2"; Look.LOG -> "No conversion"; Look.LUT -> lut }
+
+/** The graph of a grade. The picture runs from left to right. Tap a node to choose it, tap it twice to switch it on or off, and hold it for more. The color space transform at the end switches with one tap. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class GraphView(c: Context, private val onChoose: (String) -> Unit, private val onSwitch: (String) -> Unit, private val onHold: (String) -> Unit) : Control(c) {
+class GraphView(c: Context, private val onChoose: (String) -> Unit, private val onSwitch: (String) -> Unit, private val onOutput: () -> Unit, private val onHold: (String) -> Unit) : Control(c) {
     var nodes: List<Node> = emptyList()
         set(v) { if (field == v) return; field = v; at = v.places(); requestLayout(); invalidate(); describe() }
+    /** Whether Frame's own output converts the picture after the last node. */
+    var output = true
+        set(v) { if (field == v) return; field = v; invalidate(); describe() }
     var chosen = ""
         set(v) { field = v; invalidate(); describe() }
     private var at: Map<String, Pair<Int, Int>> = emptyMap()
@@ -36,14 +44,14 @@ class GraphView(c: Context, private val onChoose: (String) -> Unit, private val 
     private val dashes = DashPathEffect(floatArrayOf(4 * d, 4 * d), 0f)
     private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
-        override fun onSingleTapUp(e: MotionEvent): Boolean { hit(e)?.let { onChoose(it.id) }; return true }
+        override fun onSingleTapUp(e: MotionEvent): Boolean { val n = hit(e); if (n != null) onChoose(n.id) else if (end().apply { inset(-6 * d, -5 * d) }.contains(e.x, e.y)) onOutput(); return true }
         override fun onDoubleTap(e: MotionEvent): Boolean { hit(e)?.takeIf { !it.mixer }?.let { onSwitch(it.id) }; return true }
         override fun onLongPress(e: MotionEvent) { hit(e)?.let { performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); onHold(it.id) } }
     })
 
-    private fun describe() { contentDescription = "Node graph, ${nodes.count { !it.mixer }} nodes, node ${nodes.number(chosen)} chosen" }
+    private fun describe() { contentDescription = "Node graph, ${nodes.count { !it.mixer }} nodes, node ${nodes.number(chosen)} chosen, transform ${if (output) "on" else "off"}" }
     override fun onMeasure(w: Int, h: Int) {
-        val wide = (EDGE * 2 + ((at.values.maxOfOrNull { it.first } ?: 0) + 1) * STEP) * d; val high = (((at.values.maxOfOrNull { it.second } ?: 0) + 1) * ROW + 12) * d
+        val wide = (EDGE * 2 + ((at.values.maxOfOrNull { it.first } ?: 0) + 1) * STEP + OUT) * d; val high = (((at.values.maxOfOrNull { it.second } ?: 0) + 1) * ROW + 12) * d
         setMeasuredDimension(maxOf(wide.toInt(), MeasureSpec.getSize(w)), high.toInt())
     }
 
@@ -51,6 +59,8 @@ class GraphView(c: Context, private val onChoose: (String) -> Unit, private val 
     fun place(id: String): RectF? = at[id]?.let { (c, r) -> val n = nodes.first { it.id == id }
         val x = (EDGE + c * STEP) * d; val y = (6 + r * ROW) * d
         if (n.mixer) RectF(x + 18 * d, y + 8 * d, x + 46 * d, y + 36 * d) else RectF(x, y, x + 64 * d, y + 44 * d) }
+    /** Where the output is drawn, behind the last node. */
+    fun end(): RectF { val b = nodes.lastOrNull()?.let { place(it.id) } ?: RectF(0f, 6 * d, EDGE * d, 50 * d); return RectF(b.right + 24 * d, b.centerY() - 22 * d, b.right + (24 + OUT) * d, b.centerY() + 22 * d) }
     private fun hit(e: MotionEvent) = nodes.firstOrNull { n -> place(n.id)!!.apply { inset(-8 * d, -5 * d) }.contains(e.x, e.y) }
 
     private fun wire(c: Canvas, x0: Float, y0: Float, x1: Float, y1: Float) {
@@ -67,13 +77,18 @@ class GraphView(c: Context, private val onChoose: (String) -> Unit, private val 
         for (n in nodes) {
             val to = place(n.id)!!
             for (i in n.inputs) { val from = place(i); wire(c, from?.right ?: (10 * d), from?.centerY() ?: middle, to.left, to.centerY()) }
-            n.outside?.let { o -> place(o)?.let { from ->
+            n.needs.forEach { o -> place(o)?.let { from ->
                 line.pathEffect = dashes; line.color = Ui.ACCENT
                 path.reset(); path.moveTo(from.centerX(), from.bottom); path.cubicTo(from.centerX(), from.bottom + 8 * d, to.centerX(), to.bottom + 8 * d, to.centerX(), to.bottom); c.drawPath(path, line)
                 line.pathEffect = null; line.color = Ui.DIM } }
         }
         fill.color = Ui.DIM; c.drawCircle(8 * d, middle, 4 * d, fill)
-        nodes.lastOrNull()?.let { place(it.id)!!.let { b -> c.drawLine(b.right, b.centerY(), b.right + 16 * d, b.centerY(), line); c.drawCircle(b.right + 18 * d, b.centerY(), 4 * d, fill) } }
+        nodes.lastOrNull()?.let { place(it.id)!!.let { b -> c.drawLine(b.right, b.centerY(), b.right + 24 * d, b.centerY(), line) } }
+        end().let { b ->
+            fill.color = if (output) 0xFF23364A.toInt() else Ui.RAISED; c.drawRoundRect(b, 6 * d, 6 * d, fill); line.color = Ui.LINE; line.strokeWidth = d; c.drawRoundRect(b, 6 * d, 6 * d, line)
+            ink.isStrikeThruText = false; ink.color = if (output) Ui.TEXT else Ui.DIM
+            text(c, "Transform", b.centerX(), b.centerY() - 1 * d, b.width(), 10.5f, Paint.Align.CENTER); text(c, if (output) "On" else "Off", b.centerX(), b.centerY() + 12 * d, b.width(), 10.5f, Paint.Align.CENTER)
+        }
         for (n in nodes) {
             box.set(place(n.id)!!)
             val now = n.id == chosen
@@ -101,7 +116,7 @@ class GraphView(c: Context, private val onChoose: (String) -> Unit, private val 
     }
 
     override fun onTouchEvent(e: MotionEvent) = taps.onTouchEvent(e)
-    private companion object { const val EDGE = 22; const val STEP = 88; const val ROW = 58 }
+    private companion object { const val EDGE = 22; const val STEP = 88; const val ROW = 58; const val OUT = 66 }
 }
 
 /** The way from one key to the next as a curve with two handles to drag. */

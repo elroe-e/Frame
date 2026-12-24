@@ -64,7 +64,18 @@ val FLAT = Curve(List(6) { (it / 6f + 1 / 24f) to .5f })
 
 /** What happens after the last node. [FILMIC] is the Rec.709 output of versions before 0.5.2. The order is the shader's. */
 enum class Look { FILMIC, LOG, LUT, REC709 }
-enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient") }
+enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve");
+    /** Drawn from points instead of a formula. */
+    val free get() = this == POLYGON || this == CURVE
+}
+/** What a color key goes by: hue, saturation and brightness; red, green and blue; or how close a color is to those that were tapped. */
+enum class KeyKind(val label: String) { HSL("Hue, sat, light"), RGB("Red, green, blue"), COLORS("Tapped colors") }
+
+/** A color that was tapped: its brightness and its place on the color circle. [take] is false for one that the key leaves out. */
+data class Tapped(val light: Float, val x: Float, val y: Float, val take: Boolean = true)
+
+/** A corner of a free shape, in units of its size around its center, with a handle that bends the line on both sides. */
+data class Corner(val x: Float, val y: Float, val hx: Float = 0f, val hy: Float = 0f)
 
 /**
  * A correction limited to part of the picture: a colour key, a shape, or both together.
@@ -74,16 +85,65 @@ data class Layer(
     val key: Boolean = false, val hue: Float = .3f, val hueWidth: Float = .06f, val satLo: Float = .02f, val satHi: Float = 1f,
     val lumLo: Float = 0f, val lumHi: Float = 1f, val soft: Float = .3f,
     val shape: Shape = Shape.ELLIPSE, val cx: Float = .5f, val cy: Float = .5f, val rx: Float = .3f, val ry: Float = .3f,
+    /** [feather] softens the edge inward and [outer] outward. */
     val angle: Float = 0f, val feather: Float = .3f, val invert: Boolean = false,
     val exposure: Float = 0f, val contrast: Float = 1f, val saturation: Float = 1f, val hueShift: Float = 0f, val push: Wheel = Wheel(),
+    val outer: Float = feather, val kind: KeyKind = KeyKind.HSL,
+    /** Lowest and highest red, green and blue. */
+    val rgb: List<Float> = ANY,
+    /** Cleaning of the key: what counts as nothing, what counts as all, softening, growing or shrinking, and taking specks away. */
+    val cleanBlack: Float = 0f, val cleanWhite: Float = 0f, val blur: Float = 0f, val grow: Float = 0f, val denoise: Float = 0f,
+    val reach: Float = .3f, val colors: List<Tapped> = emptyList(), val corners: List<Corner> = emptyList(),
 ) {
+    /** The key needs passes of its own. */
+    val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
+
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
-        angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master)
+        angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(),
+        *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
+
+    /** The outline of a free shape as short straight lines, in the shape's own units. */
+    fun outline(): List<Pair<Float, Float>> = if (shape == Shape.POLYGON) corners.map { it.x to it.y } else corners.indices.flatMap { i ->
+        val a = corners[i]; val b = corners[(i + 1) % corners.size]
+        List(BEND) { k -> val t = k / BEND.toFloat(); val u = 1 - t
+            fun at(p: Float, h: Float, g: Float, q: Float) = u * u * u * p + 3 * u * u * t * (p + h) + 3 * u * t * t * (q - g) + t * t * t * q
+            at(a.x, a.hx, b.hx, b.x) to at(a.y, a.hy, b.hy, b.y) }
+    }
+
+    /** The shape [s], with corners to start from when it needs them. */
+    fun shaped(s: Shape): Layer = copy(shape = s, corners = if (!s.free) corners else if (corners.isEmpty()) START else corners).let { l -> if (s == Shape.CURVE && l.corners.all { it.hx == 0f && it.hy == 0f }) l.rounded() else l }
+
+    /** Handles along the line between the neighbours, for a smooth way through all corners. */
+    private fun rounded() = copy(corners = corners.mapIndexed { i, c -> val a = corners[(i + corners.size - 1) % corners.size]; val b = corners[(i + 1) % corners.size]; c.copy(hx = (b.x - a.x) * .19f, hy = (b.y - a.y) * .19f) })
+
+    /** A new corner in the middle of the line after corner [i]. The outline hardly changes. */
+    fun split(i: Int): Layer {
+        if (corners.size >= CORNERS || i !in corners.indices) return this
+        val j = (i + 1) % corners.size; val a = corners[i]; val b = corners[j]
+        if (shape == Shape.POLYGON) return copy(corners = corners.toMutableList().also { it.add(i + 1, Corner((a.x + b.x) / 2, (a.y + b.y) / 2)) })
+        // Halving a Bezier curve. The handles are the same on both sides of a corner, so the new neighbours keep theirs.
+        fun mid(p: Float, h: Float, g: Float, q: Float) = (p + 3 * (p + h) + 3 * (q - g) + q) / 8
+        fun way(p: Float, h: Float, g: Float, q: Float) = ((q - g + q) - (p + p + h)) / 8
+        return copy(corners = corners.toMutableList().also { it.add(i + 1, Corner(mid(a.x, a.hx, b.hx, b.x), mid(a.y, a.hy, b.hy, b.y), way(a.x, a.hx, b.hx, b.x), way(a.y, a.hy, b.hy, b.y))) })
+    }
+    fun cut(i: Int) = if (corners.size <= 3) this else copy(corners = corners.filterIndexed { k, _ -> k != i })
 
     companion object {
         const val MAX = 4
-        internal fun of(n: FloatArray) = Layer(n[0] > 0, n[1], n[2], n[3], n[4], n[5], n[6], n[7], Shape.entries[n[8].toInt()], n[9], n[10], n[11], n[12],
-            n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
+        /** Most corners of a free shape, most tapped colors, and lines for each bend. */
+        const val CORNERS = 16; const val COLORS = 8; const val BEND = 8
+        val ANY = listOf(0f, 1f, 0f, 1f, 0f, 1f)
+        private val START = List(6) { i -> val a = i * PI / 3; Corner(cos(a).toFloat(), sin(a).toFloat()) }
+        /** Until project format 6 a mask had only the first 23 numbers, and one softness for both sides. */
+        internal fun of(n: FloatArray): Layer {
+            val l = Layer(n[0] > 0, n[1], n[2], n[3], n[4], n[5], n[6], n[7], Shape.entries[n[8].toInt()], n[9], n[10], n[11], n[12],
+                n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
+            if (n.size < 38) return l
+            val rest = n.drop(38); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
+            return l.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+                colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
+        }
     }
 }
 
@@ -97,6 +157,7 @@ data class Grade(
     /** Hue against hue, saturation and brightness. */
     val hueCurves: List<Curve> = List(3) { FLAT },
     val layers: List<Layer> = emptyList(),
+    val more: More = More.NONE,
 ) {
     /** True when this grade leaves the picture alone, so it need not be drawn. */
     val neutral get() = this == NONE
@@ -110,6 +171,7 @@ data class Grade(
             .forEach { (n, v) -> put(n, v.toDouble()) }
         fun of(l: List<Curve>) = JSONArray(l.map { c -> JSONArray(c.points.flatMap { listOf(it.first.toDouble(), it.second.toDouble()) }) })
         put("curves", of(curves)); put("hueCurves", of(hueCurves))
+        if (more != More.NONE) put("more", more.toJson())
         put("layers", JSONArray(layers.map { l -> JSONArray(l.numbers().map { it.toDouble() }) }))
     }
 
@@ -127,7 +189,7 @@ data class Grade(
             return Grade(
                 w("lift"), w("gamma"), w("gain"), w("offset"),
                 f("exposure", 0f), f("temp", 0f), f("tint", 0f), f("contrast", 1f), f("pivot", d.pivot), f("saturation", 1f),
-                f("shadows", 0f), f("highlights", 0f), curves("curves", d.curves), curves("hueCurves", d.hueCurves), layers ?: emptyList(),
+                f("shadows", 0f), f("highlights", 0f), curves("curves", d.curves), curves("hueCurves", d.hueCurves), layers ?: emptyList(), j.optJSONObject("more")?.let(More::fromJson) ?: More.NONE,
             )
         }
     }
@@ -175,10 +237,17 @@ class GradeParams(g: Grade, val space: Log = Log.SLOG3_CINE) {
     // Shader arrays, four numbers per layer.
     private fun pack(g: Grade, f: (Layer) -> List<Float>) = FloatArray(Layer.MAX * 4).also { a -> g.layers.take(Layer.MAX).forEachIndexed { i, l -> f(l).forEachIndexed { k, v -> a[i * 4 + k] = v } } }
     val layers = g.layers.size.coerceAtMost(Layer.MAX)
-    val keyA = pack(g) { listOf(it.hue, it.hueWidth, it.soft, if (it.key) 1f else 0f) }
+    val keyA = pack(g) { listOf(it.hue, it.hueWidth, it.soft, if (it.key) 1f + it.kind.ordinal else 0f) }
     val keyB = pack(g) { listOf(it.satLo, it.satHi, it.lumLo, it.lumHi) }
     val shapeA = pack(g) { listOf(it.cx, it.cy, it.rx.coerceAtLeast(.001f), it.ry.coerceAtLeast(.001f)) }
     val shapeB = pack(g) { listOf(it.angle, it.feather, it.shape.ordinal.toFloat(), if (it.invert) 1f else 0f) }
+    /** Softness outward, whether the key was cleaned in passes of its own, and how many colors were tapped and how close they have to be. */
+    val shapeC = pack(g) { listOf(it.outer, if (it.finesse) 1f else 0f, minOf(it.colors.size, Layer.COLORS).toFloat(), it.reach * .4f) }
+    val rgbLo = pack(g) { listOf(it.rgb[0], it.rgb[2], it.rgb[4]) }
+    val rgbHi = pack(g) { listOf(it.rgb[1], it.rgb[3], it.rgb[5]) }
+    val colors = FloatArray(Layer.MAX * Layer.COLORS * 4).also { a -> g.layers.take(Layer.MAX).forEachIndexed { i, l -> l.colors.take(Layer.COLORS).forEachIndexed { k, c -> listOf(c.light, c.x, c.y, if (c.take) 1f else -1f).forEachIndexed { q, v -> a[(i * Layer.COLORS + k) * 4 + q] = v } } } }
+    /** Null when the node uses none of the tools of [More] and only simple masks, which is less work for the phone. */
+    val more = if (g.more != More.NONE || g.layers.any { it.finesse || it.shape.free || it.key && it.kind != KeyKind.HSL }) MoreParams(g.more, space) else null
     val adjustA = pack(g) { listOf(it.exposure * STOP, it.contrast, it.saturation, it.hueShift) }
     val adjustB = pack(g) { it.push.rgb(.1f, .3f).toList() + 0f }
 

@@ -8,6 +8,7 @@ import app.frame.color.Grade
 import app.frame.color.GradeParams
 import app.frame.color.Log
 import app.frame.color.Look
+import app.frame.color.MoreParams
 import app.frame.color.Node
 import app.frame.color.Recipe
 import app.frame.color.Tool
@@ -103,7 +104,14 @@ class Renderer(with: Renderer? = null) {
         val same by lazy { Program(Shaders.SAME) }
         val parallel by lazy { Program(Shaders.PARALLEL) }
         val layer by lazy { Program(Shaders.LAYER) }
-        val node by lazy { Program(Shaders.NODE) }
+        val node by lazy { Program(Shaders.node(false)) }
+        val nodeMore by lazy { Program(Shaders.node(true)) }
+        val small by lazy { Program(Shaders.SMALL) }
+        val blur by lazy { Program(Shaders.BLUR) }
+        val clean by lazy { Program(Shaders.CLEAN) }
+        val grow by lazy { Program(Shaders.GROW) }
+        val distance by lazy { Program(Shaders.DISTANCE) }
+        val areas by lazy { Program(Shaders.AREAS) }
         val output = Program(Shaders.OUTPUT)
         val copy by lazy { Program(Shaders.COPY) }
         val planar by lazy { Program(Shaders.PLANAR) }
@@ -111,7 +119,6 @@ class Renderer(with: Renderer? = null) {
     private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
         private set
-    private val node get() = shared.node
     private val output get() = shared.output
     private val copy get() = shared.copy
     private val planar get() = shared.planar
@@ -129,7 +136,9 @@ class Renderer(with: Renderer? = null) {
         var picture: Target? = null
         var made = -1
         var curves = 0
-        var params: GradeParams? = null
+        /** The warper's nets, or the outlines of free shapes. */
+        var nets = IntArray(0)
+        fun free() { if (curves != 0) GL.glDeleteTextures(1, intArrayOf(curves), 0); GL.glDeleteTextures(nets.size, nets, 0) }
         var loaded: Grade? = null
     }
 
@@ -267,7 +276,12 @@ class Renderer(with: Renderer? = null) {
      * A picture part way through the graph. [rotation] and [crop] are still to be applied when the loaded frame itself is
      * drawn, which is the stage without a [step].
      */
-    private class Stage(val step: Step?, val stamp: Int, val inputs: List<Stage>, val fresh: Boolean, val rotation: Int = 0, val crop: List<Float> = WHOLE, val draw: (Step) -> Unit = {}) { var uses = 0 }
+    private class Stage(val step: Step?, val stamp: Int, val inputs: List<Stage>, val fresh: Boolean, val rotation: Int = 0, val crop: List<Float> = WHOLE,
+        /** How many times smaller than the target its picture is. */
+        val div: Int = 1, val draw: (Step) -> Unit = {}) { var uses = 0 }
+
+    /** Pictures that a node's shader reads besides the one it changes. */
+    private class Extra(val around: List<Stage?>, val keys: List<Stage?>, val shapes: Stage?, val areas: Stage?) { val all get() = around + keys + shapes + areas }
 
     private val Stage.texture get() = step?.picture?.texture ?: source!!.texture
 
@@ -278,13 +292,13 @@ class Renderer(with: Renderer? = null) {
         private val used = HashMap<String, Stage?>()
         private val stages = HashMap<String, Stage>()
 
-        private fun pass(name: String, inputs: List<Stage>, what: List<Any?>, draw: (Step) -> Unit): Stage {
+        private fun pass(name: String, inputs: List<Stage>, what: List<Any?>, div: Int = 1, draw: (Step) -> Unit): Stage {
             used[name]?.let { return it }
             val s = passes.steps.getOrPut(name, ::Step)
-            val from = listOf(inputs.map { it.stamp }, what, w, h)
+            val from = listOf(inputs.map { it.stamp }, what, w, h, div)
             val same = s.from == from
             if (!same) { s.from = from; s.stamp = ++stamps }
-            return Stage(s, s.stamp, inputs, same, draw = draw).also { used[name] = it }
+            return Stage(s, s.stamp, inputs, same, div = div, draw = draw).also { used[name] = it }
         }
 
         private fun uv(s: Stage) = uv(false, s.rotation, s.crop)
@@ -321,14 +335,62 @@ class Renderer(with: Renderer? = null) {
             GL.glUseProgram(shared.same.id); texture(0, GL.GL_TEXTURE_2D, s.texture); shared.same.set("uTex", 0); draw(shared.same, uv(s))
         }
 
+        /** A picture softened by [sigma] pixels. A wide blur is made from a smaller picture, which costs little and looks the same. */
+        private fun soft(name: String, from: Stage, sigma: Float): Stage {
+            var div = 1; while (sigma / div > 4 && div < 64) div *= 2
+            val s = if (div == 1) flat(from) else pass("$name small", listOf(flat(from)), emptyList(), div) { val p = shared.small; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, flat(from).texture); p.set("uTex", 0); p.set("uStep", div); draw(p) }
+            return ways("$name blur", s, div, listOf(sigma)) { x -> shared.blur.also { p -> GL.glUseProgram(p.id); p.set("uSigma", x / div) } }
+        }
+        /** The same pass across and then down. */
+        private fun ways(name: String, from: Stage, div: Int, what: List<Float>, program: (Float) -> Program): Stage = (0..1).fold(from) { s, k -> pass("$name $k", listOf(s), what, div) {
+            val p = program(what[0]); texture(0, GL.GL_TEXTURE_2D, s.texture); p.set("uTex", 0); GL.glUniform2i(p["uWay"], 1 - k, k); draw(p) } }
+
+        /** The height of the whole picture in pixels of this drawing. Sizes of blurs count in it, so that a proxy looks like the export. */
+        private val tall = h / crop[3]
+
+        /** The areas that a node borrows from others, as one. */
+        private fun joined(n: Node): Stage? {
+            val l = n.areas.take(4).mapNotNull { b -> recipe.nodes.firstOrNull { it.id == b.id }?.let { k -> area(k)?.let { it to b.how } } }
+            if (l.isEmpty()) return null
+            return pass("areas ${n.id}", l.map { it.first }, l.map { it.second }) {
+                val p = shared.areas; GL.glUseProgram(p.id)
+                for (i in 0..3) { texture(i, GL.GL_TEXTURE_2D, l.getOrElse(i) { l[0] }.first.texture); p.set("uArea$i", i) }
+                GL.glUniform4i(p["uHow"], l[0].second.ordinal, l.getOrNull(1)?.second?.ordinal ?: -1, l.getOrNull(2)?.second?.ordinal ?: -1, l.getOrNull(3)?.second?.ordinal ?: -1)
+                draw(p)
+            }
+        }
+        /** The picture whose alpha says where a node works, also while the node is off. Null without any mask. */
+        private fun area(k: Node): Stage? = if (k.grade.layers.isEmpty() && !k.masked) null else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on || k.strength == 0f } ?: k.id)
+
+        private fun extra(n: Node, b: Stage, params: GradeParams): Extra {
+            val m = n.grade.more; val layers = n.grade.layers.take(app.frame.color.Layer.MAX)
+            val around = listOf(m.blur * m.blur * .05f, .0006f + m.sharpenSize * m.sharpenSize * .01f, .008f + m.mistSize * .05f, .02f).zip(listOf(m.blur > 0, m.sharpen > 0, m.mist > 0, m.detail != 0f))
+                .mapIndexed { i, (size, on) -> if (on) soft("around$i ${n.id}", b, maxOf(size * tall, .3f)) else null }
+            val keys = arrayOfNulls<Stage>(4)
+            var shapes: Stage? = null
+            if (layers.any { it.shape.free }) shapes = pass("shapes ${n.id}", emptyList(), layers.map { if (it.shape.free) listOf(it.shape, it.corners, it.cx, it.cy, it.rx, it.ry, it.angle) else null } + crop, 2) { st -> distance(st, layers, w / crop[2] / tall, crop) }
+            if (layers.any { it.finesse }) {
+                val raw = pass("keys ${n.id}", listOfNotNull(b) + around.filterNotNull(), listOf(n.grade, params.space, crop)) { st -> node(st, b.texture, n, params, w / crop[2] / tall, crop, -1, uv(b), 4, Extra(around, keys.toList(), shapes, null)) }
+                layers.forEachIndexed { i, l -> if (l.finesse) {
+                    var s = pass("clean$i ${n.id}", listOf(raw), listOf(l.cleanBlack, l.cleanWhite, l.denoise)) { val p = shared.clean; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, raw.texture); p.set("uTex", 0); p.set("uWhich", i); p.set("uClean", l.cleanBlack, l.cleanWhite, l.denoise); draw(p) }
+                    if (l.grow != 0f) s = ways("grow$i ${n.id}", s, 1, listOf(l.grow * .02f * tall)) { x -> shared.grow.also { p -> GL.glUseProgram(p.id); p.set("uSize", x) } }
+                    if (l.blur > 0) s = soft("soft$i ${n.id}", s, maxOf(l.blur * l.blur * .04f * tall, .3f))
+                    keys[i] = s
+                } }
+            }
+            return Extra(around, keys.toList(), shapes, null)
+        }
+
         private val before get() = { id: String -> stages[id] ?: begin }
 
         fun grade(n: Node, b: Stage, matte: Int = -1, stage: Int = 0, name: String = n.id): Stage {
-            val key = n.outside?.let { o -> recipe.nodes.first { it.id == o }.let { k -> if (k.grade.layers.isEmpty() && k.outside == null) null else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on } ?: k.id) } }
+            val key = n.outside?.let { o -> area(recipe.nodes.first { it.id == o }) }
             // Without any mask there is nothing outside it either.
             if (n.outside != null && key == null) return b
             val space = recipe.spaces.getValue(n.id)
-            return pass(name, listOfNotNull(b, key), listOf(n.grade, n.limit, n.strength, space, matte, stage, crop)) { st -> node(st, b.texture, key?.texture ?: 0, n, space, w / crop[2] / (h / crop[3]), crop, matte, uv(b), stage) }
+            val params = params(n.grade, space)
+            val x = (if (params.more != null) extra(n, b, params) else Extra(emptyList(), emptyList(), null, null)).let { if (n.areas.isEmpty()) it else Extra(it.around, it.keys, it.shapes, joined(n)) }
+            return pass(name, listOfNotNull(b, key) + x.all.filterNotNull(), listOf(n.grade, n.limit, n.strength, space, matte, stage, crop, key == null, x.areas == null)) { st -> node(st, b.texture, n, params, w / crop[2] / tall, crop, matte, uv(b), stage, x, key?.texture ?: 0) }
         }
 
         private fun mix(n: Node): Stage {
@@ -381,7 +443,7 @@ class Renderer(with: Renderer? = null) {
         }
 
         /** The result in the space that the output starts from. */
-        fun finished(): Stage = run().let { if (recipe.out.look == Look.LOG) it else convert("out", it, recipe.end, Log.SLOG3_CINE) }
+        fun finished(): Stage = run().let { if (recipe.look == Look.LOG) it else convert("out", it, recipe.end, Log.SLOG3_CINE) }
 
         /** Where the mask [layer] of a node works. */
         fun matte(id: String, layer: Int): Stage? = recipe.nodes.firstOrNull { it.id == id }?.let { grade(it, before(it.inputs[0]), layer, 3, "matte") }
@@ -391,7 +453,7 @@ class Renderer(with: Renderer? = null) {
             // The loaded frame is read at another size or 1:1. That is the same for every pass here.
             val s = source!!
             smooth(s, crop != WHOLE || if (rotation % 180 == 0) s.width != w || s.height != h else s.width != h || s.height != w)
-            passes.spare.removeAll { t -> (t.width != w || t.height != h).also { if (it) t.release() } }
+            passes.spare.removeAll { t -> (!mine(t) || used.values.none { it != null && wide(it.div) == t.width && high(it.div) == t.height }).also { if (it) t.release() } }
             val order = ArrayList<Stage>(); val seen = HashSet<Stage>(); val kept = HashSet<Step>()
             fun visit(x: Stage) {
                 val step = x.step ?: return
@@ -404,12 +466,13 @@ class Renderer(with: Renderer? = null) {
                 order += x
             }
             ends.forEach(::visit)
-            passes.steps.entries.removeAll { (n, step) -> (n !in used).also { gone -> if (gone) { give(step); if (step.curves != 0) GL.glDeleteTextures(1, intArrayOf(step.curves), 0) } } }
+            passes.steps.entries.removeAll { (n, step) -> (n !in used).also { gone -> if (gone) { give(step); step.free() } } }
             // Out of date pictures go first, then those that no pass left to draw will read.
             for (step in passes.steps.values) if (step.picture != null && step.made != step.stamp) give(step)
+            val still = used.values.filter { it != null && it.inputs.isEmpty() }.mapTo(HashSet()) { it!!.step }
             for (x in order) {
                 val step = x.step!!
-                val t = passes.spare.removeLastOrNull() ?: Target(w, h, GL.GL_RGBA32F)
+                val t = passes.spare.indexOfLast { it.width == wide(x.div) && it.height == high(x.div) }.let { if (it < 0) null else passes.spare.removeAt(it) } ?: Target(wide(x.div), high(x.div), GL.GL_RGBA32F)
                 t.bind()
                 step.picture = t
                 x.draw(step)
@@ -417,12 +480,16 @@ class Renderer(with: Renderer? = null) {
                 step.made = x.stamp
                 x.inputs.forEach { it.uses-- }
                 val busy = seen.filter { it.uses > 0 }.mapTo(HashSet()) { it.step }
-                passes.steps.values.filter { it.picture != null && it !in busy && it !in kept && it !== step }.sortedBy { it.made }.dropLast(keep).forEach(::give)
+                // What no frame changes, such as the outlines of shapes, is worth keeping while it is used.
+                passes.steps.values.filter { it.picture != null && it !in still && it !in busy && it !in kept && it !== step }.sortedBy { it.made }.dropLast(keep).forEach(::give)
             }
         }
 
         /** Frees a pass's picture for the next one. Their number stays small, because every pass takes a free one first. */
-        private fun give(s: Step) { val t = s.picture ?: return; s.picture = null; if (t.width == w && t.height == h) passes.spare += t else t.release() }
+        private fun give(s: Step) { val t = s.picture ?: return; s.picture = null; if (mine(t)) passes.spare += t else t.release() }
+        private fun wide(div: Int) = (w + div - 1) / div
+        private fun high(div: Int) = (h + div - 1) / div
+        private fun mine(t: Target) = generateSequence(1) { it * 2 }.takeWhile { it <= 64 }.any { wide(it) == t.width && high(it) == t.height }
     }
 
     /** Blends between pixels only when the size changes. At 1:1 even a tiny weight would let neighbours leak in. */
@@ -431,40 +498,96 @@ class Renderer(with: Renderer? = null) {
         for (k in intArrayOf(GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER)) GL.glTexParameteri(GL.GL_TEXTURE_2D, k, if (on) GL.GL_LINEAR else GL.GL_NEAREST)
     }
 
-    private fun node(st: Step, from: Int, key: Int, n: Node, space: Log, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, stage: Int) {
-        val g = n.grade
+    /** Settings worked out for the shader, for as long as they are in use. Making their tables takes longer than finding them here. */
+    private val ready = object : LinkedHashMap<Pair<Grade, Log>, GradeParams>(32, .75f, true) { override fun removeEldestEntry(e: Map.Entry<Pair<Grade, Log>, GradeParams>) = size > 48 }
+    private fun params(g: Grade, space: Log) = ready.getOrPut(g to space) { GradeParams(g, space) }
+
+    private fun net(id: Int, unit: Int, w: Int, h: Int, v: FloatArray): Int {
+        GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+        val t = if (id != 0) id.also { GL.glBindTexture(GL.GL_TEXTURE_2D, it) } else newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST).also { GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RG32F, w, h) }
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RG, GL.GL_FLOAT, v.direct())
+        return t
+    }
+
+    /** Draws how far each pixel is from the outlines of the free shapes in [layers]. */
+    private fun distance(st: Step, layers: List<app.frame.color.Layer>, aspect: Float, crop: List<Float>) {
+        val most = app.frame.color.Layer.CORNERS * app.frame.color.Layer.BEND
+        val v = FloatArray(most * 4 * 2); val count = IntArray(4)
+        layers.forEachIndexed { k, l -> if (l.shape.free) {
+            val s = kotlin.math.sin(l.angle * 2 * Math.PI).toFloat(); val c = kotlin.math.cos(l.angle * 2 * Math.PI).toFloat()
+            val o = l.outline(); count[k] = o.size
+            o.forEachIndexed { i, (x, y) -> val a = x * l.rx; val b = y * l.ry; v[(k * most + i) * 2] = l.cx * aspect + c * a - s * b; v[(k * most + i) * 2 + 1] = l.cy + s * a + c * b }
+        } }
+        st.nets = intArrayOf(net(st.nets.firstOrNull() ?: 0, 0, most, 4, v))
+        val p = shared.distance
+        GL.glGetIntegerv(GL.GL_VIEWPORT, view, 0)
+        GL.glUseProgram(p.id); p.set("uLines", 0); GL.glUniform4i(p["uCount"], count[0], count[1], count[2], count[3]); GL.glUniform4f(p["uCrop"], crop[0], crop[1], crop[2], crop[3])
+        p.set("uSize", view[2].toFloat(), view[3].toFloat()); p.set("uAspect", aspect)
+        draw(p)
+    }
+
+    private fun node(st: Step, from: Int, n: Node, p: GradeParams, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, stage: Int, x: Extra? = null, key: Int = 0) {
+        val g = n.grade; val space = p.space; val m = p.more
         if (st.curves == 0) {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             st.curves = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
-            GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA32F, GradeParams.CURVE_SIZE, 2)
+            GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA32F, GradeParams.CURVE_SIZE, 3)
         }
         texture(1, GL.GL_TEXTURE_2D, st.curves)
         val old = st.loaded
-        if (old != g || st.params!!.space != space) st.params = GradeParams(g, space).also {
-            if (old != null && old.curves == g.curves && old.hueCurves == g.hueCurves) return@also
-            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
-            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, GradeParams.CURVE_SIZE, 2, GL.GL_RGBA, GL.GL_FLOAT, (it.curves + it.hue).direct())
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        fun row(y: Int, n: Int, v: FloatArray) = GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, y, GradeParams.CURVE_SIZE, n, GL.GL_RGBA, GL.GL_FLOAT, v.direct())
+        if (old == null || old.curves != g.curves || old.hueCurves != g.hueCurves) row(0, 2, p.curves + p.hue)
+        if (m != null && m.satOn && (old == null || old.more.satCurves != g.more.satCurves)) row(2, 1, m.sat)
+        if (m != null && (m.hueOn || m.lightOn)) {
+            if (st.nets.isEmpty()) st.nets = IntArray(2)
+            if (m.hueOn && (st.nets[0] == 0 || old == null || old.more.warpHue != g.more.warpHue || old.more.strokes != g.more.strokes)) st.nets[0] = net(st.nets[0], 13, MoreParams.AROUND, MoreParams.OUT, m.hue)
+            if (m.lightOn && (st.nets[1] == 0 || old == null || old.more.warpLight != g.more.warpLight)) st.nets[1] = net(st.nets[1], 14, MoreParams.FINE, MoreParams.FINE, m.lights)
         }
         st.loaded = g
-        val p = st.params!!
         texture(0, GL.GL_TEXTURE_2D, from)
         val own = space != Log.SLOG3_CINE
-        if (key != 0) texture(2, GL.GL_TEXTURE_2D, key)
+        (x?.areas?.texture ?: key).let { if (it != 0) texture(2, GL.GL_TEXTURE_2D, it) }
         if (own) transfer(space, 3)
+        val node = if (m == null) shared.node else shared.nodeMore
         GL.glUseProgram(node.id)
         with(node) {
             set("uTex", 0); set("uCurves", 1); set("uKey", 2); set("uTransfer", 3)
-            set("uOwn", if (own) 1 else 0); set("uBlack", p.black); set("uStrength", n.strength); set("uLimit", if (n.limit) 1 else 0); set("uOutside", if (key != 0) 1 else 0)
-            mat("uLin", p.lin.gl()); set("uBalance", if (p.linOn) 1 else 0)
+            set("uOwn", if (own) 1 else 0); set("uBlack", p.black); set("uStrength", n.strength); set("uLimit", if (n.limit) 1 else 0); set("uOutside", if (key != 0) 1 else 0); set("uAreas", if (x?.areas != null) 1 else 0)
+            mat("uLin", p.lin.gl()); set("uBalance", if (p.linOn || m?.zonesOn == true) 1 else 0)
             set("uLift", *p.lift); set("uGamma", *p.gamma); set("uGain", *p.gain); set("uOffset", *p.offset)
             set("uContrast", p.contrast); set("uPivot", p.pivot); set("uSaturation", p.saturation)
             set("uShadows", p.shadows); set("uHighlights", p.highlights)
             set("uHue", if (p.hueOn) 1 else 0); set("uLayers", p.layers); set("uMatte", matte); set("uStage", stage)
             set("uAspect", aspect); GL.glUniform4f(this["uCrop"], crop[0], crop[1], crop[2], crop[3])
-            for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
+            // Keys that are only now being made cannot have been cleaned yet.
+            val shapeC = if (stage == 0 || stage == 3) p.shapeC else p.shapeC.copyOf().also { for (i in 0..3) it[i * 4 + 1] = 0f }
+            for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uShapeC" to shapeC, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
                 GL.glUniform4fv(this[n], app.frame.color.Layer.MAX, v, 0)
+            if (m != null) more(this, st, p, m, g.more, x)
         }
         draw(node, uv)
+    }
+
+    /** What only the shader with every tool has. */
+    private fun more(to: Program, st: Step, p: GradeParams, m: MoreParams, g: app.frame.color.More, x: Extra?) = with(to) {
+        // Every sampler needs a unit of its own kind, used or not.
+        fun read(name: String, unit: Int, s: Stage?) { set(name, unit); if (s != null) texture(unit, GL.GL_TEXTURE_2D, s.texture) }
+        listOf("uBlurred", "uSharp", "uMist", "uWide").forEachIndexed { i, n -> read(n, 4 + i, x?.around?.getOrNull(i)) }
+        for (i in 0..3) read("uClean$i", 8 + i, x?.keys?.getOrNull(i))
+        read("uShapes", 12, x?.shapes); set("uWarp", 13); set("uWarpLight", 14)
+        if (m.hueOn) texture(13, GL.GL_TEXTURE_2D, st.nets[0])
+        if (m.lightOn) texture(14, GL.GL_TEXTURE_2D, st.nets[1])
+        fun four(n: String, v: List<Float>) = GL.glUniform4f(this[n], v[0], v[1], v[2], v[3])
+        fun Stage?.on(v: Float) = if (this == null) 0f else v
+        val a = List(4) { x?.around?.getOrNull(it) }
+        four("uAround", listOf(a[0].on(1f), a[1].on(g.sharpen * 3), a[2].on(g.mist), a[3].on(g.detail)))
+        four("uSteps", a.map { it?.div?.toFloat() ?: 1f }); four("uCleanSteps", List(4) { x?.keys?.getOrNull(it)?.div?.toFloat() ?: 1f })
+        set("uZonesOn", if (m.zonesOn) 1 else 0); set("uLogOn", if (m.logOn) 1 else 0); set("uMixerOn", if (m.mixerOn) 1 else 0); set("uSatOn", if (m.satOn) 1 else 0); set("uWarpOn", if (m.hueOn) 1 else 0); set("uWarpLightOn", if (m.lightOn) 1 else 0)
+        GL.glUniform4fv(this["uZone"], 7, m.zones, 0); GL.glUniform4fv(this["uZoneEdge"], 7, m.edges, 0); GL.glUniform3fv(this["uLogs"], 3, m.logs, 0)
+        set("uLight", *m.light); set("uLogRange", m.logLow, m.logHigh); set("uAxis", *m.axis); mat("uMixer", m.mixer); set("uBoost", m.boost)
+        GL.glUniform4fv(this["uRgbLo"], 4, p.rgbLo, 0); GL.glUniform4fv(this["uRgbHi"], 4, p.rgbHi, 0); GL.glUniform4fv(this["uColors"], 32, p.colors, 0)
     }
 
     private val box = IntArray(4)
@@ -505,7 +628,7 @@ class Renderer(with: Renderer? = null) {
     fun again(recipe: Recipe, dither: Float, toSurface: Boolean) {
         val s = graded ?: return
         val out = recipe.out; val cube = recipe.cube; val log = recipe.seen.log
-        val look = if (out.look == Look.LUT && cube == null) Look.REC709 else out.look
+        val look = if (recipe.look == Look.LUT && cube == null) Look.REC709 else recipe.look
         transfer(log, 3); lut(cube, 2); texture(0, GL.GL_TEXTURE_2D, s.texture)
         masked?.let { texture(1, GL.GL_TEXTURE_2D, it.texture) }
         GL.glUseProgram(output.id)
@@ -521,13 +644,13 @@ class Renderer(with: Renderer? = null) {
 
     private val picker = Step()
 
-    /** Draw hue, saturation and brightness as the masks of the node [id] see them, for picking a colour. [plain] gives the codes that reach the node instead. */
-    fun pick(recipe: Recipe, id: String, rotation: Int, plain: Boolean = false) {
+    /** Draw hue, saturation and brightness as the masks of the node [id] see them, for picking a colour. [plain] gives the codes that reach the node instead, and [warper] the color as the node's warper gets it. */
+    fun pick(recipe: Recipe, id: String, rotation: Int, plain: Boolean = false, warper: Boolean = false) {
         if (source == null) return
         val n = recipe.nodes.first { it.id == id }
         val (w, h) = keepingTarget { w, h -> w to h }
         val before = keepingTarget { _, _ -> with(Plan(recipe, w, h, rotation, WHOLE, 1)) { run(id).also { draw(listOf(it)) } } }
-        node(picker, before.texture, 0, n, recipe.spaces.getValue(id), w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), if (plain) 2 else 1)
+        node(picker, before.texture, n, params(n.grade, recipe.spaces.getValue(id)), w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), if (plain) 2 else if (warper) 5 else 1)
     }
 
     /** Draw the camera's own codes, turned the way the picture is seen. */
@@ -562,8 +685,8 @@ class Renderer(with: Renderer? = null) {
     /** Lets the graphics memory go. */
     fun release() {
         source?.release(); source = null; graded = null; masked = null
-        for (c in chains) { c.steps.values.forEach { it.picture?.release(); if (it.curves != 0) GL.glDeleteTextures(1, intArrayOf(it.curves), 0) }; c.spare.forEach { it.release() }; c.steps.clear(); c.spare.clear() }
-        if (picker.curves != 0) GL.glDeleteTextures(1, intArrayOf(picker.curves), 0)
+        for (c in chains) { c.steps.values.forEach { it.picture?.release(); it.free() }; c.spare.forEach { it.release() }; c.steps.clear(); c.spare.clear() }
+        picker.free()
         GL.glDeleteTextures(planes.size + tables.size + 1, planes + tables.values + lut, 0)
         planes = IntArray(0); planesKey = ""; tables.clear(); lut = 0
     }
