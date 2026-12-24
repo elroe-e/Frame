@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6
+- Nodes tab on the Color page: a grade is now a graph of nodes. Add nodes after, before, in parallel, as a layer, or outside another node's masks. Every node can be switched off, named, copied, reset, deleted and mixed in by strength. Below the graph all nodes are listed in the order they run.
+- A node can work only inside its masks. Before, a mask only limited its own corrections, and that is still the default.
+- Color space node: from any of the log types to any other, or to a Rec.709 picture with highlights rolled off. One that makes the finished picture replaces the clip's output, so switching it off shows the log picture.
+- White balance node: goes first in the graph and starts Pick white straight away.
+- Keyframes on every setting of a node, masks and curves included, with even, smooth, slow start, slow end, hold or your own curve in between. They stay on their picture when the clip is moved or cut.
+- Gallery tab: versions of a grade for one piece or shared by all pieces of a clip, copy, paste and add after, groups of clips with nodes before and after their own, stills with wipe and side by side, and saving the grade as a .cube LUT with 65 or 33 points.
+- Nodes over the whole timeline.
+- Look tab: the timeline has a color space for its nodes and a usual output. Each clip can follow it or have its own. Color management can be switched off to do everything with nodes.
+- Look tab, Read a color: shows the camera's own code values under a finger, and the color tags in the file.
+- Grades from earlier versions become one node with the same picture. Project format 6.
+
 ## 0.5.2
 - New Rec.709 output with full blacks and more contrast in the shadows: S-Log3 is tone mapped to 100 nits and goes out through the Rec.709 camera curve for a gamma 2.4 screen.
 - Strong colors inside Rec.709 keep their full strength. Before, they were softened well before the limit.

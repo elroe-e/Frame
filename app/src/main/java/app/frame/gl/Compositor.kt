@@ -2,17 +2,15 @@ package app.frame.gl
 
 import android.opengl.GLES30 as GL
 import app.frame.Blend
-import app.frame.color.Cube
-import app.frame.color.Footage
-import app.frame.color.Grade
+import app.frame.color.Recipe
 
 /** A rectangle by its left top corner and size. */
 data class Box(val x: Float, val y: Float, val w: Float, val h: Float)
 
 /** One track's frame, loaded in its own [renderer], and how to show it. [width] and [height] are those of the upright picture. */
 class Picture(
-    val renderer: Renderer, val nodes: List<Grade>, val footage: Footage, val cube: Cube?, val rotation: Int,
-    val width: Int, val height: Int, val fill: Boolean = false, val opacity: Float = 1f, val blend: Blend = Blend.NORMAL, val matte: Int = -1,
+    val renderer: Renderer, val recipe: Recipe, val rotation: Int,
+    val width: Int, val height: Int, val fill: Boolean = false, val opacity: Float = 1f, val blend: Blend = Blend.NORMAL, val matte: Pair<String, Int>? = null,
 )
 
 /** Stacks the tracks' pictures into one frame. The preview and the exporter share it, so both look the same. */
@@ -43,7 +41,7 @@ class Compositor {
         val one = l.singleOrNull()?.takeIf { it.opacity == 1f && it.blend == Blend.NORMAL }
         if (one != null || l.isEmpty()) {
             clear()
-            if (one != null) part(one, canvas, frame, x, y, w, h, toSurface) { crop -> one.renderer.grade(one.nodes, one.footage, one.cube, dither, toSurface, one.rotation, one.matte, crop, chain) }
+            if (one != null) part(one, canvas, frame, x, y, w, h, toSurface) { crop -> one.renderer.grade(one.recipe, dither, toSurface, one.rotation, one.matte, crop, chain) }
             back()
             return
         }
@@ -53,7 +51,7 @@ class Compositor {
         sums[at]!!.bind(); GL.glClearColor(0f, 0f, 0f, 1f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
         for (p in l) {
             top!!.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            part(p, canvas, frame, 0, 0, w, h, false) { crop -> p.renderer.grade(p.nodes, p.footage, p.cube, 0f, false, p.rotation, p.matte, crop, chain) }
+            part(p, canvas, frame, 0, 0, w, h, false) { crop -> p.renderer.grade(p.recipe, 0f, false, p.rotation, p.matte, crop, chain) }
             sums[1 - at]!!.bind()
             GL.glUseProgram(blend.id)
             for ((i, t) in listOf(top!!, sums[at]!!).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, t.texture) }
@@ -69,7 +67,7 @@ class Compositor {
     /** Draws the frame made last into another viewport, such as the scopes', where [draw] was given the whole frame. */
     fun again(l: List<Picture>, toSurface: Boolean) {
         val one = l.singleOrNull()
-        if (sum >= 0) show(toSurface, 0f) else one?.renderer?.again(one.nodes, one.footage, one.cube, 0f, toSurface)
+        if (sum >= 0) show(toSurface, 0f) else one?.renderer?.again(one.recipe, 0f, toSurface)
     }
 
     private fun show(flip: Boolean, dither: Float) {
@@ -80,6 +78,21 @@ class Compositor {
         copy.mat("uUv", if (flip) floatArrayOf(1f, 0f, 0f, 0f, -1f, 0f, 0f, 1f, 1f) else floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
         GL.glUniform4f(copy["uView"], box[0].toFloat(), box[1].toFloat(), 1f / box[2], 1f / box[3])
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    }
+
+    /** Draws a kept picture over [part] of the viewport, both in pixels from its left top corner. [frame] is where the whole of it would lie. */
+    fun still(texture: Int, frame: Box, part: Box) {
+        GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
+        val (x, y, w, h) = box
+        GL.glEnable(GL.GL_SCISSOR_TEST)
+        GL.glScissor(x + part.x.toInt(), y + h - (part.y + part.h).toInt(), part.w.toInt().coerceAtLeast(0), part.h.toInt().coerceAtLeast(0))
+        GL.glUseProgram(copy.id)
+        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
+        copy.set("uTex", 0); copy.set("uDither", 0f)
+        copy.mat("uUv", floatArrayOf(w / frame.w, 0f, 0f, 0f, -h / frame.h, 0f, -frame.x / frame.w, (h - frame.y) / frame.h, 1f))
+        GL.glUniform4f(copy["uView"], x.toFloat(), y.toFloat(), 1f / w, 1f / h)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+        GL.glDisable(GL.GL_SCISSOR_TEST)
     }
 
     /** Aims at the pixels one picture covers and says which part of it falls there. */

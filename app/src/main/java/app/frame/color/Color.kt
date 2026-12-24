@@ -121,12 +121,12 @@ object Display {
 }
 
 /**
- * The temperature and tint that turn a color of the scene (linear S-Gamut3.Cine) into neutral grey, as far as the controls
+ * The temperature and tint that turn a color of the scene (linear, in [gamut]) into neutral grey, as far as the controls
  * reach. Null for a color too dark to tell.
  */
-fun neutralize(rgb: DoubleArray): Pair<Double, Double>? {
+fun neutralize(rgb: DoubleArray, gamut: Gamut = Gamut.S_GAMUT3_CINE): Pair<Double, Double>? {
     if (rgb.min() < .001) return null
-    val g = Gamut.S_GAMUT3_CINE.toXyz
+    val g = gamut.toXyz
     // How far red and blue are from green after a correction.
     fun off(t: Double, i: Double) = (g.inverse() * whiteBalance(t, i) * g * rgb).let { doubleArrayOf(kotlin.math.ln(it[0].coerceAtLeast(1e-6) / it[1].coerceAtLeast(1e-6)), kotlin.math.ln(it[2].coerceAtLeast(1e-6) / it[1].coerceAtLeast(1e-6))) }
     var t = 0.0; var i = 0.0

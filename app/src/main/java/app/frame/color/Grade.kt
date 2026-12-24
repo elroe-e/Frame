@@ -97,30 +97,25 @@ data class Grade(
     /** Hue against hue, saturation and brightness. */
     val hueCurves: List<Curve> = List(3) { FLAT },
     val layers: List<Layer> = emptyList(),
-    val look: Look = Look.REC709, val lut: String = "", val lutMix: Float = 1f,
-    /** True when the LUT was made for S-Log3 / S-Gamut3.Cine rather than for the clip's own log. */
-    val lutSLog3: Boolean = false,
 ) {
-    /** The same output with no creative changes, for the compare button. */
-    fun neutral() = Grade(look = look, lut = lut, lutMix = lutMix, lutSLog3 = lutSLog3)
-
-    /** True when this step leaves the picture alone, so it need not be drawn. */
-    val neutral get() = this == neutral()
+    /** True when this grade leaves the picture alone, so it need not be drawn. */
+    val neutral get() = this == NONE
 
     fun toJson(): JSONObject = JSONObject().apply {
         listOf("lift" to lift, "gamma" to gamma, "gain" to gain, "offset" to offset).forEach { (n, w) ->
             put(n, JSONArray(listOf(w.x.toDouble(), w.y.toDouble(), w.master.toDouble())))
         }
         listOf("exposure" to exposure, "temp" to temp, "tint" to tint, "contrast" to contrast, "pivot" to pivot,
-            "saturation" to saturation, "shadows" to shadows, "highlights" to highlights, "lutMix" to lutMix)
+            "saturation" to saturation, "shadows" to shadows, "highlights" to highlights)
             .forEach { (n, v) -> put(n, v.toDouble()) }
         fun of(l: List<Curve>) = JSONArray(l.map { c -> JSONArray(c.points.flatMap { listOf(it.first.toDouble(), it.second.toDouble()) }) })
         put("curves", of(curves)); put("hueCurves", of(hueCurves))
         put("layers", JSONArray(layers.map { l -> JSONArray(l.numbers().map { it.toDouble() }) }))
-        put("look", look.name); put("lut", lut); put("lutSLog3", lutSLog3)
     }
 
     companion object {
+        private val NONE = Grade()
+
         fun fromJson(j: JSONObject): Grade {
             val d = Grade()
             fun w(n: String) = j.optJSONArray(n)?.let { Wheel(it.getDouble(0).toFloat(), it.getDouble(1).toFloat(), it.getDouble(2).toFloat()) } ?: Wheel()
@@ -133,29 +128,21 @@ data class Grade(
                 w("lift"), w("gamma"), w("gain"), w("offset"),
                 f("exposure", 0f), f("temp", 0f), f("tint", 0f), f("contrast", 1f), f("pivot", d.pivot), f("saturation", 1f),
                 f("shadows", 0f), f("highlights", 0f), curves("curves", d.curves), curves("hueCurves", d.hueCurves), layers ?: emptyList(),
-                Look.valueOf(j.optString("look", d.look.name)), j.optString("lut"), f("lutMix", 1f), j.optBoolean("lutSLog3"),
             )
         }
     }
 }
 
-/** Brings a clip into the space every grade works in, from its recording type and levels. */
-class InputParams(f: Footage) {
-    val matrix = f.log.gamut.to(Gamut.S_GAMUT3_CINE)
-    val codeScale = if (f.expanded) 1023f / 876f else 1f
-    val codeAdd = if (f.expanded) -64f / 876f else 0f
-    /** True when the clip is in that space already. */
-    val nothing = f.log == Log.SLOG3_CINE && !f.expanded
-}
-
-/** The numbers the grading shader needs, worked out once per change. */
-class GradeParams(g: Grade) {
+/** The numbers the grading shader needs, worked out once per change. The node gets its picture in the color space [space]. */
+class GradeParams(g: Grade, val space: Log = Log.SLOG3_CINE) {
     /** White balance and exposure, in linear light. */
     val lin: Mat3 = run {
         val wb = whiteBalance(g.temp.toDouble(), g.tint.toDouble())
-        val m = Gamut.S_GAMUT3_CINE.toXyz.inverse() * wb * Gamut.S_GAMUT3_CINE.toXyz
+        val m = space.gamut.toXyz.inverse() * wb * space.gamut.toXyz
         Mat3(DoubleArray(9) { m.m[it] * 2.0.pow(g.exposure.toDouble()) })
     }
+    /** The code of black, around which the wheels work. */
+    val black = maxOf(0.0, space.encode(0.0)).toFloat()
     val linOn = g.temp != 0f || g.tint != 0f || g.exposure != 0f
     val lift = g.lift.rgb(.15f, .3f)
     val gamma = g.gamma.rgb(.4f, 1f).map { 2f.pow(-it) }.toFloatArray()
@@ -168,7 +155,7 @@ class GradeParams(g: Grade) {
     val highlights = g.highlights
 
     /** RGBA rows of [CURVE_SIZE] texels: the master curve followed by each channel's own curve. */
-    val curves: FloatArray = run {
+    val curves: FloatArray by lazy {
         val s = g.curves.map { it.sample(CURVE_SIZE) }
         fun at(c: FloatArray, x: Float): Float {
             val p = x.coerceIn(0f, 1f) * (CURVE_SIZE - 1)
@@ -179,7 +166,7 @@ class GradeParams(g: Grade) {
     }
 
     /** RGBA rows: hue turn (0..1 is a full circle), saturation gain and brightness change, by hue. */
-    val hue: FloatArray = run {
+    val hue: FloatArray by lazy {
         val s = g.hueCurves.map { it.sampleAround(CURVE_SIZE) }
         FloatArray(CURVE_SIZE * 4) { val v = if (it % 4 == 3) 0f else s[it % 4][it / 4]; when (it % 4) { 0 -> (v - .5f) / 3; 1 -> v * 2; 2 -> (v - .5f) * .4f; else -> 1f } }
     }

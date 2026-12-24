@@ -23,8 +23,7 @@ import app.frame.SoundLink
 import app.frame.newId
 import app.frame.R
 import app.frame.Segment
-import app.frame.color.Grade
-import app.frame.color.Look
+import app.frame.color.Recipe
 import app.frame.color.YuvToCode
 import app.frame.gl.Compositor
 import app.frame.visible
@@ -319,7 +318,7 @@ private fun small(r: Renderer, m: Media, side: Int): Bitmap {
     val h = even((if (turned) i.width else i.height) * k)
     val t = Target(w, h, GLES30.GL_RGBA8)
     t.bind()
-    r.grade(Grade(), m.footage, null, 0f, toSurface = false, rotation = i.rotation)
+    r.grade(Recipe(footage = m.footage), 0f, toSurface = false, rotation = i.rotation)
     val b = ByteBuffer.allocateDirect(w * h * 4)
     GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
     GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
@@ -490,7 +489,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
     val total = line.endUs.coerceAtLeast(1)
     VideoWriter(out, w, h, line.rate.fps, bitrate, 1f, audio).use { v ->
         GlContext(v.surface, v.tenBit).use { gl ->
-            val first = Renderer(); val mixer = Compositor()
+            val first = Renderer().also { it.keep = 0 }; val mixer = Compositor()
             // Engines are used again by later pieces, because each one holds a lot of graphics memory.
             val spare = arrayListOf(first)
             val reels = LinkedHashMap<String, Reel>()
@@ -502,11 +501,11 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
                     reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
                     val pictures = now.map { s ->
                         val m = d[s.media] ?: throw IOException("A clip is missing from the project.")
-                        val g = s.nodes.last().grade
-                        val cube = if (g.look == Look.LUT) project.cube(g.lut) ?: throw IOException("The LUT \"${g.lut}\" is missing.") else null
-                        val reel = reels.getOrPut(s.id) { Reel(c, s, m, spare.removeLastOrNull() ?: Renderer(first)) }
+                        val recipe = line.recipe(s, m, t) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
+                        // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
+                        val reel = reels.getOrPut(s.id) { Reel(c, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
                         reel.show(t)
-                        app.frame.gl.Picture(reel.r, s.nodes.map { it.grade }, m.footage, cube, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend)
+                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend)
                     }
                     gl.bind(w, h)
                     mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)

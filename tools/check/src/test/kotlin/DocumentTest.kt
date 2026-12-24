@@ -78,10 +78,10 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(old.toString()))
         assertEquals(Media("a", "content://1", "C1.MP4", info(9), true, true, null, Log.SAMSUNG, Levels.EXPAND), d.media.single())
         assertEquals(grades.size, d.segments.size)
-        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade) } }
+        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(5, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 6)) }
+        val j = d.toJson(); assertEquals(6, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 7)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -90,7 +90,7 @@ class DocumentTest {
         now.put("version", 2).remove("bins")
         now.getJSONArray("media").let { a -> for (i in 0 until a.length()) for (k in listOf("soundOnly", "notes", "bin", "rating", "take", "sound", "proxySide")) a.getJSONObject(i).remove(k) }
         val d = Document.fromJson(JSONObject(now.toString()))
-        assertEquals(start.withSegments(start.segments.map { it.with(Grade(exposure = .5f, look = Look.FILMIC)) }), d)
+        assertEquals(start.withSegments(start.segments.map { it.with(Grade(exposure = .5f)).copy(out = Output(Look.FILMIC)) }), d)
         assertNull("the camera's notes are still to be read", d.media[0].notes); assertTrue(d.bins.isEmpty())
     }
 
@@ -125,18 +125,55 @@ class DocumentTest {
         val j = start.copy(media = media).toJson().put("version", 3).put("timelines", JSONArray(listOf(JSONObject().put("id", "1").put("name", "Timeline 1").put("tracks", JSONArray(listOf(JSONObject().put("id", "1").put("kind", "VIDEO").put("items", JSONArray(listOf(seg("x", "m1", 1_000_000, 3_500_000), seg("y", "m0", 0, 2_000_000), seg("z", "new", 0, -1))))))))))
         val d = Document.fromJson(JSONObject(j.toString())); val t = d.timeline; check(d, "0.4")
         assertEquals(listOf("x", "y"), d.segments.map { it.id }); assertEquals(listOf(0L, 2_520_000L), d.segments.map { it.startUs }) // 2.5 s is between two frames at 25 fps
-        assertEquals(listOf(.25f, .25f), t.audio[0].items.map { it.volume }); assertEquals(d.segments.map { it.link }, t.audio[0].items.map { it.link }); assertTrue(d.segments.all { it.grade == g.copy(look = Look.FILMIC) && it.link != null })
+        assertEquals(listOf(.25f, .25f), t.audio[0].items.map { it.volume }); assertEquals(d.segments.map { it.link }, t.audio[0].items.map { it.link }); assertTrue(d.segments.all { it.grade == g && it.out == Output(Look.FILMIC) && it.link != null })
         assertEquals(3840 to 2160, t.width to t.height); assertEquals(Rate(25), t.rate); assertTrue(t.lanes.all { it.target })
         // The clip that was still being read takes its place when it is done.
         val done = d.withMedia("new") { it.copy(info = info(3)) }.settled(); assertEquals(listOf("m1", "m0", "new"), done.segments.map { it.media }); assertEquals(done, Document.fromJson(JSONObject(done.toJson().toString())))
     }
 
-    /** 0.5.2 has a new Rec.709 output. Whatever was graded with the old one keeps it. */
-    @Test fun oldGradesKeepTheirLook() {
-        val looks = listOf(Grade(), Grade(exposure = .5f), Grade(contrast = 1.2f, look = Look.LOG), Grade(look = Look.LUT, lut = "x"))
-        val d = start.withTimeline(start.timeline.append(start.media[0]).let { t -> t.copy(lanes = t.lanes.map { l -> if (l.kind == Kind.AUDIO) l else l.copy(items = l.items.mapIndexed { i, s -> s.with(looks[i]) }) }) })
-        val old = Document.fromJson(JSONObject(d.toJson().put("version", 4).toString()))
-        assertEquals(listOf(Look.REC709, Look.FILMIC, Look.LOG, Look.LUT), old.segments.map { it.grade.look }); assertEquals(.5f, old.segments[1].grade.exposure)
-        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(old, Document.fromJson(JSONObject(old.toJson().toString())))
+    /** A project that version 0.5.2 itself wrote. The graph has the same nodes one after another, and the output is on its own. */
+    @Test fun opensVersion05Projects() {
+        val j = JSONObject(javaClass.getResource("/project-format-5.json")!!.readText())
+        val d = Document.fromJson(j); check(d, "0.5.2")
+        assertEquals(listOf(null, Output(Look.FILMIC), Output(Look.LOG), Output(Look.LUT, "x", .5f, true), null), d.segments.map { it.out })
+        assertEquals(listOf(Grade(), Grade(exposure = .5f, gain = Wheel(.2f, .1f, .1f)), Grade(contrast = 1.2f), Grade(saturation = 1.3f, layers = listOf(Layer(exposure = 1f))), Grade(temp = -20f)), d.segments.map { it.grade })
+        assertEquals(serial(Grade(temp = -20f), Grade(exposure = 1f)), d.segments[4].nodes); assertEquals(Management(), d.timeline.color)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+        // Before format 5, graded clips had the old Rec.709 output under the new one's name.
+        assertEquals(listOf(null, Look.FILMIC, Look.LOG, Look.LUT, Look.FILMIC), Document.fromJson(j.put("version", 4)).segments.map { it.out?.look })
+    }
+
+    private fun Document.regrade(id: String, g: Grade) = withTimeline(timeline.change(id) { it.with(g) }).synced(id)
+
+    @Test fun versionsAndEverythingNewSurviveSaving() {
+        val a = start.segments[0].id
+        var d = start.regrade(a, Grade(exposure = .1f)).newVersion(a, "Version 2", false, "v2").regrade(a, Grade(exposure = .2f))
+        assertEquals(.1f, d.useVersion(a, "1", false).timeline[a]!!.grade.exposure); assertEquals(.2f, d.useVersion(a, "1", false).useVersion(a, "v2", false).timeline[a]!!.grade.exposure)
+        // A shared version is one grade for every piece of the clip that uses it, on any timeline.
+        d = d.newVersion(a, "Shared 1", true, "r"); val s = d.timeline[a]!!
+        d = d.withTimeline(d.timeline.copy(lanes = d.timeline.lanes.map { l -> if (l.id != "v1") l else l.copy(items = l.items + s.copy(id = "twin", startUs = 90_000_000, versions = emptyList(), version = null, shared = false, link = null)) }))
+        d = d.useVersion("twin", "r", true).regrade("twin", Grade(exposure = .9f)); assertEquals(.9f, d.timeline[a]!!.grade.exposure); assertEquals(.2f, d.useVersion(a, "v2", false).timeline[a]!!.grade.exposure)
+        assertEquals("the other piece keeps the shared one", .9f, d.useVersion(a, "v2", false).timeline["twin"]!!.grade.exposure)
+        val n = Node("3", Grade(layers = listOf(Layer())), listOf("1", "2"), Tool.LAYER, false, "Sky", true, "1", .5f, Blend.SCREEN, Log.VLOG, Log.LOGC4).keyed(40_000, Ease.SMOOTH)
+        d = d.withTimeline(d.timeline.copy(nodes = serial(Grade(tint = .01f)), groups = listOf(Group("g", "Night", serial(Grade()), listOf(n))), color = Management(null, Output(Look.LUT, "x", .5f, true)))).copy(stills = listOf(Still("q", "One", listOf(n), Output(Look.LOG))))
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(d, d.settled())
+        val gone = d.dropVersion(a, "r", true); assertEquals("a version in use stays", d, gone)
+        assertTrue(d.useVersion(a, "v2", false).dropVersion(a, "r", true).let { it.timeline["twin"]!!.grade.exposure == .9f && !it.timeline["twin"]!!.shared && it[s.media]!!.grades.isEmpty() })
+    }
+
+    @Test fun recipesPutGroupsAndTheTimelineAroundTheClip() {
+        val s = start.segments[0]; val m = start[s.media]!!; val x = Grade(exposure = 1f)
+        val t = start.timeline.copy(groups = listOf(Group("g", "G", serial(x), serial(x, x))), nodes = serial(x)).change(s.id) { it.copy(group = "g") }
+        val r = t.recipe(t[s.id]!!, m, 0) { null }
+        assertEquals(listOf("pre/1", "1", "post/1", "post/2", "all/1"), r.nodes.map { it.id }); assertEquals(listOf("", "pre/1", "1", "post/1", "post/2"), r.nodes.map { it.inputs.single() })
+        assertEquals(listOf("1"), start.timeline.recipe(s, m, 0) { null }.nodes.map { it.id })
+        // Keys count from the start of the file, so they stay on their picture when the piece is cut and moved.
+        val k = start.timeline.change(s.id) { it.copy(nodes = listOf(Node("1").changed(x, 1_000_000, true).changed(Grade(exposure = 2f), 2_000_000, true))) }
+        val cut = k.cut(1_520_000, setOf(s.id)); val b = cut.video[0].items[1]; val moved = b.copy(startUs = b.startUs + 10_000_000)
+        assertEquals(1.52f, cut.recipe(b, m, 1_520_000) { null }.nodes[0].grade.exposure, 1e-4f); assertEquals(1.72f, cut.recipe(moved, m, 11_720_000) { null }.nodes[0].grade.exposure, 1e-4f)
     }
 }
+
+/** The grade of the first node, which is all that most tests need. */
+internal val Segment.grade get() = nodes[0].grade
+internal fun Segment.with(g: Grade) = copy(nodes = listOf(nodes[0].copy(grade = g)) + nodes.drop(1))

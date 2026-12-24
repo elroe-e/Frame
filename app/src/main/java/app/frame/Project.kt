@@ -36,6 +36,7 @@ class Project private constructor(private val dir: File) {
             // Nothing can bring back clips that were removed, because undo starts afresh here.
             val used = d.media.mapTo(HashSet()) { it.id }
             dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used || it.name.endsWith(".strip.jpg")) it.delete() } // .strip.jpg is from 0.4
+            File(dir, "stills").listFiles { f -> d.stills.none { it.id == f.name.substringBefore('.') } }?.forEach { it.delete() }
             // A proxy that is gone, for example after going back to a backup, is made again.
             history.now = d.copy(media = d.media.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
             doc = history.now
@@ -116,6 +117,8 @@ class Project private constructor(private val dir: File) {
     fun unlisten(l: () -> Unit) { listeners -= l }
 
     fun proxyFile(id: String) = File(dir, "$id.mp4")
+    private val stillDir = File(dir, "stills").apply { mkdirs() }
+    fun stillFile(id: String) = File(stillDir, "$id.jpg")
     fun thumbFile(id: String) = File(dir, "$id.jpg")
     /** Small frames from all through the clip, in rows. */
     fun stripFile(id: String) = File(dir, "$id.frames.jpg")

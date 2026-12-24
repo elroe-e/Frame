@@ -41,6 +41,11 @@ class PipelineTest {
         fun std(i: VideoInfo) = YuvToCode(i.fullRange, i.bt2020, i.depth, false)
     }
 
+    /** Nodes one after another and then an output, the way most of these tests need them. */
+    private fun Renderer.grade(l: List<Grade>, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, matte: Int = -1, crop: List<Float> = Renderer.WHOLE, look: Look = Look.REC709) =
+        grade(Recipe(serial(*l.toTypedArray()), ft, Output(look), cube), dither, toSurface, rotation, if (matte < 0) null else "${l.size}" to matte, crop)
+    private fun Renderer.grade(g: Grade, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, look: Look = Look.REC709) = grade(listOf(g), ft, cube, dither, toSurface, rotation, look = look)
+
     private fun smooth(a: Double, b: Double, x: Double) = ((x - a) / (b - a)).coerceIn(0.0, 1.0).let { it * it * (3 - 2 * it) }
 
     /** Independent double-precision version of the grading shader. */
@@ -49,9 +54,9 @@ class PipelineTest {
     private fun hue(s: DoubleArray) = ((atan2(s[2], s[1]) / 2 / PI) + 1) % 1.0
     private fun turn(x: Double, y: Double, a: Double) = (a * 2 * PI).let { doubleArrayOf(cos(it) * x - sin(it) * y, sin(it) * x + cos(it) * y) }
 
-    private fun reference(g: Grade, code: DoubleArray, ft: Footage = Footage(), px: Double = .5, py: Double = .5): DoubleArray {
-        val ft = ft.seenAs(g.look); val p = GradeParams(g); val inp = InputParams(ft); val b = 95 / 1023.0; val w = doubleArrayOf(.2126, .7152, .0722)
-        var c = (p.lin * inp.matrix * DoubleArray(3) { ft.log.decode((code[it] * inp.codeScale + inp.codeAdd).coerceIn(-.1, 1.1)) }).map { SLog3.encode(it) }.toDoubleArray()
+    private fun reference(g: Grade, code: DoubleArray, ft: Footage = Footage(), px: Double = .5, py: Double = .5, look: Look = Look.REC709): DoubleArray {
+        val ft = Recipe(footage = ft, out = Output(look)).seen; val p = GradeParams(g); val b = 95 / 1023.0; val w = doubleArrayOf(.2126, .7152, .0722)
+        var c = (p.lin * ft.log.gamut.to(Gamut.S_GAMUT3_CINE) * DoubleArray(3) { ft.log.decode((if (ft.expanded) (code[it] * 1023 - 64) / 876 else code[it]).coerceIn(-.1, 1.1)) }).map { SLog3.encode(it) }.toDoubleArray()
         c = DoubleArray(3) {
             var n = (c[it] - b) / (1 - b) * p.gain[it]
             n += p.lift[it] * (1 - n.coerceIn(0.0, 1.0))
@@ -88,12 +93,12 @@ class PipelineTest {
             val h = turn(a[1], a[2], l.hueShift.toDouble()); val z = join(doubleArrayOf(a[0], h[0] * l.saturation, h[1] * l.saturation))
             c = DoubleArray(3) { c[it] + (z[it] - c[it]) * m }
         }
-        if (g.look == Look.REC709) {
+        if (look == Look.REC709) {
             val l = Gamut.S_GAMUT3_CINE.to(Gamut.REC709) * DoubleArray(3) { SLog3.decode(min(c[it], 1.1)) }
             val pk = max(l.max(), 1e-6)
             c = l.map { val d = (pk - it) / pk; val o = max(d - .95, 0.0); Display.encode(pk - pk * (min(d, .95) + o / (1 + o / .05))) }.toDoubleArray()
         }
-        if (g.look == Look.FILMIC) {
+        if (look == Look.FILMIC) {
             var l = Gamut.S_GAMUT3_CINE.to(Gamut.REC709) * DoubleArray(3) { SLog3.decode(min(c[it], 1.1)) }
             val pk = max(l.max(), 1e-6)
             l = l.map { val d = (pk - it) / pk; val o = max(d - .8, 0.0); pk - pk * (min(d, .8) + o / (1 + o / .3)) }.toDoubleArray()
@@ -134,7 +139,7 @@ class PipelineTest {
             assertEquals(name, 0, bad)
             // GPU: neutral grade in log view returns the camera's code values.
             r.load(f, std(s.info))
-            val o = draw(w, h) { r.grade(Grade(look = Look.LOG), Footage(), null, 0f, toSurface = false) }
+            val o = draw(w, h) { r.grade(Grade(), Footage(), null, 0f, toSurface = false, look = Look.LOG) }
             var e = 0f
             // The top half is a grey ramp: luma code = x % 1024.
             for (x in 0 until w) if (x % 1024 in 2..1021) for (k in 0..2) e = max(e, abs(o[(10 * w + x) * 4 + k] - x % 1024 / 1023f))
@@ -159,13 +164,13 @@ class PipelineTest {
             val g = if (n == 0) Grade() else Grade(wh(), wh(), wh(), wh(), f(1.5f), f(50f), f(.02f), 1 + f(.4f), .41f, 1 + f(.8f), f(1f), f(1f),
                 listOf(c, Curve(), c, Curve()),
                 if (n % 2 == 0) List(3) { Curve(List(6) { i -> (i / 6f + .04f) to .5f + f(.3f) }) } else List(3) { FLAT },
-                List(n % 5) { i -> Layer(i % 2 == 0, rnd.nextFloat(), .1f, .05f, .7f, .2f, .7f, .5f, Shape.entries[(n + i) % 4], .5f + f(.3f), .5f + f(.3f), .3f, .2f, f(.2f), .3f, i == 1, f(1f), 1 + f(.3f), 1 + f(.5f), f(.1f), Wheel(f(.5f), f(.5f), f(.2f))) },
-                if (n % 4 == 0) Look.LOG else if (n % 4 == 1) Look.FILMIC else Look.REC709)
+                List(n % 5) { i -> Layer(i % 2 == 0, rnd.nextFloat(), .1f, .05f, .7f, .2f, .7f, .5f, Shape.entries[(n + i) % 4], .5f + f(.3f), .5f + f(.3f), .3f, .2f, f(.2f), .3f, i == 1, f(1f), 1 + f(.3f), 1 + f(.5f), f(.1f), Wheel(f(.5f), f(.5f), f(.2f))) })
+            val look = if (n % 4 == 0 && n > 0) Look.LOG else if (n % 4 == 1) Look.FILMIC else Look.REC709
             val ft = Footage(Log.entries[n % Log.entries.size], if (n % 5 == 0) Levels.EXPAND else Levels.AUTO, n % 2 == 0)
-            val o = draw(w, h) { r.grade(g, ft, null, 0f, toSurface = false) }
+            val o = draw(w, h) { r.grade(g, ft, null, 0f, toSurface = false, look = look) }
             var e = 0.0; var where = 0
-            for (i in 0 until w * h) { val q = reference(g, DoubleArray(3) { src[i * 4 + it].toDouble() }, ft, (i % w + .5) / w, (i / w + .5) / h); for (k in 0..2) { // Close to black the display curve is so steep that only the linear difference is meaningful.
-                val v = o[i * 4 + k].toDouble(); val x = if (g.look != Look.LOG && abs(q[k].pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q[k] - v); if (x > e) { e = x; where = i } } }
+            for (i in 0 until w * h) { val q = reference(g, DoubleArray(3) { src[i * 4 + it].toDouble() }, ft, (i % w + .5) / w, (i / w + .5) / h, look); for (k in 0..2) { // Close to black the display curve is so steep that only the linear difference is meaningful.
+                val v = o[i * 4 + k].toDouble(); val x = if (look != Look.LOG && abs(q[k].pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q[k] - v); if (x > e) { e = x; where = i } } }
             assertTrue("grade $n off by ${e * 1023} codes, $ft at ${src.slice(where * 4..where * 4 + 2)} $g", e < 1.5 / 1023)
         }
     }
@@ -176,11 +181,11 @@ class PipelineTest {
         val d = Array<java.nio.ByteBuffer>(3) { p -> java.nio.ByteBuffer.allocateDirect(w * h * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN).also { b -> val a = j.getJSONArray("yuv").getJSONArray(p); for (i in 0 until w * h) b.putShort(i * 2, a.getInt(i).toShort()) } }
         r.load(Planes(w, h, 10, 1, 1, d, IntArray(3) { w * 2 }, 0), YuvToCode(true, false, 10, false))
         val all = j.getJSONArray("grades"); var most = 0.0
-        for (n in 0 until all.length()) { val o = all.getJSONObject(n); val g = Grade.fromJson(o.getJSONObject("grade")).let { if (it.look == Look.REC709) it.copy(look = Look.FILMIC) else it }; val a = o.getJSONArray("rgb")
-            val x = draw(w, h) { r.grade(g, Footage(Log.valueOf(o.getString("log")), Levels.valueOf(o.getString("levels")), o.getBoolean("videoRange")), null, 0f, toSurface = false) }
+        for (n in 0 until all.length()) { val o = all.getJSONObject(n); val g = Grade.fromJson(o.getJSONObject("grade")); val look = Output.fromJson(o.getJSONObject("grade")).look.let { if (it == Look.REC709) Look.FILMIC else it }; val a = o.getJSONArray("rgb")
+            val x = draw(w, h) { r.grade(g, Footage(Log.valueOf(o.getString("log")), Levels.valueOf(o.getString("levels")), o.getBoolean("videoRange")), null, 0f, toSurface = false, look = look) }
             for (i in 0 until w * h * 3) { val v = x[i / 3 * 4 + i % 3].toDouble(); val q = a.getInt(i) / 65535.0
                 // Next to black the display curve is so steep that only the difference in light means anything.
-                val e = if (g.look != Look.LOG && abs(q.pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q - v)
+                val e = if (look != Look.LOG && abs(q.pow(2.4) - v.pow(2.4)) < 1e-4) 0.0 else abs(q - v)
                 most = max(most, e); assertTrue("grade $n is ${e * 1023} codes off", e <= 1.0 / 1023) } }
         println("largest difference from version 0.2: ${"%.2f".format(most * 1023)} codes")
     }
@@ -191,7 +196,7 @@ class PipelineTest {
         fun passes(f: () -> Unit) = r.drawn.let { f(); r.drawn - it }
         val f = Footage(Log.VLOG)
         assertEquals("input, two nodes, look", 4, passes { r.grade(listOf(a, b), f, null, 0f, false) })
-        assertEquals("only the look", 1, passes { r.grade(listOf(a, b.copy(look = Look.LOG)), f, null, 0f, false) })
+        assertEquals("only the look", 1, passes { r.grade(listOf(a, b), f, null, 0f, false, look = Look.LOG) })
         assertEquals("second node and look", 2, passes { r.grade(listOf(a, b.copy(contrast = 1.1f)), f, null, 0f, false) })
         assertEquals("first node onwards", 3, passes { r.grade(listOf(a.copy(tint = .01f), b.copy(contrast = 1.1f)), f, null, 0f, false) })
         assertEquals("nothing to do but the look", 1, passes { r.grade(Grade(), Footage(), null, 0f, false) })
@@ -199,13 +204,13 @@ class PipelineTest {
         load(); t.bind(); r.grade(listOf(a, b), f, null, 0f, false); val y = read(64, 64)
         assertFalse(x.contentEquals(y))
         // A graded chain equals its nodes run by hand, one after the other.
-        val src = draw(64, 64) { r.copy(false) }; val o = draw(64, 64) { r.grade(listOf(a, b.copy(look = Look.LOG)), Footage(), null, 0f, false) }
-        for (i in 0 until 4096 step 7) { val one = reference(a.copy(look = Look.LOG), DoubleArray(3) { src[i * 4 + it].toDouble() })
-            val two = reference(b.copy(look = Look.LOG), one, Footage(), (i % 64 + .5) / 64, (i / 64 + .5) / 64)
+        val src = draw(64, 64) { r.copy(false) }; val o = draw(64, 64) { r.grade(listOf(a, b), Footage(), null, 0f, false, look = Look.LOG) }
+        for (i in 0 until 4096 step 7) { val one = reference(a, DoubleArray(3) { src[i * 4 + it].toDouble() }, look = Look.LOG)
+            val two = reference(b, one, Footage(), (i % 64 + .5) / 64, (i / 64 + .5) / 64, Look.LOG)
             for (k in 0..2) if (one[k] < .99) assertEquals(two[k], o[i * 4 + k].toDouble(), 1.0 / 1023) }
         // Picking a colour sees the picture before the masks, and leaves the shown picture right.
-        t.bind(); r.pick(listOf(b), 0, Footage(), 0); val p = read(64, 64)
-        val q = split(reference(b.copy(layers = emptyList(), look = Look.LOG), DoubleArray(3) { src[2000 * 4 + it].toDouble() }))
+        t.bind(); r.pick(Recipe(serial(b)), "1", 0); val p = read(64, 64)
+        val q = split(reference(b.copy(layers = emptyList()), DoubleArray(3) { src[2000 * 4 + it].toDouble() }, look = Look.LOG))
         assertEquals(q[0], p[2000 * 4 + 2].toDouble(), 1e-3); assertEquals(hue(q), p[2000 * 4].toDouble(), 6e-3)
         t.release()
     }
@@ -237,7 +242,7 @@ class PipelineTest {
         for (b in 0 until n) for (g in 0 until n) for (q in 0 until n) txt.append("${1 - q / 32f} ${g / 32f} ${b / 64f}\n")
         val cube = Cube.parse(txt.toString().byteInputStream())
         val src = draw(64, 64) { load(); r.copy(false) }
-        val o = draw(64, 64) { load(); r.grade(Grade(look = Look.LUT), Footage(), cube, 0f, toSurface = false) }
+        val o = draw(64, 64) { load(); r.grade(Grade(), Footage(), cube, 0f, toSurface = false, look = Look.LUT) }
         for (i in 0 until 64 * 64) { val s = FloatArray(3) { src[i * 4 + it].coerceIn(0f, 1f) }
             assertEquals(1 - s[0], o[i * 4], 1.5e-3f); assertEquals(s[1], o[i * 4 + 1], 1.5e-3f); assertEquals(s[2] / 2, o[i * 4 + 2], 1.5e-3f) }
         assertThrows(IllegalArgumentException::class.java) { Cube.parse("LUT_3D_SIZE 2\n0 0 0\n".byteInputStream()) }
@@ -269,14 +274,116 @@ class PipelineTest {
         for (l in Log.entries) { assertEquals(l.label, FLAT, FLAT); for (i in 26..95) assertEquals("${l.label} round trip at $i", i / 100.0, l.encode(l.decode(i / 100.0)), 2e-4) }
     }
 
+    private fun shot(x: Recipe, w: Int = 64, matte: Pair<String, Int>? = null) = draw(w, w) { r.grade(x, 0f, false, 0, matte) }
+    private fun codes(n: List<Node>, f: Footage = Footage()) = shot(Recipe(n, f, Output(Look.LOG)))
+    private fun far(a: FloatArray, b: FloatArray) = a.indices.filter { it % 4 != 3 }.maxOf { abs(a[it] - b[it]) } * 1023
+
+    @Test fun graphsAddUpAndLayer() {
+        load(); val src = draw(64, 64) { r.copy(false) }
+        val a = Grade(offset = Wheel(master = .1f)); val b = Grade(saturation = .3f, layers = listOf(Layer(cx = .3f, exposure = 1f)))
+        val one = codes(serial(a)); val two = codes(serial(b))
+        fun mix(t: Tool, f: (Node) -> Node = { it }) = listOf(Node("1", a), Node("2", b).let(f), Node("3", inputs = listOf("1", "2"), tool = t))
+        val sum = codes(mix(Tool.PARALLEL)); for (i in sum.indices) if (i % 4 != 3 && sum[i] in .01f.. .99f && one[i] < .99f && two[i] in .001f.. .99f) assertEquals(one[i] + two[i] - src[i], sum[i], 1f / 1023)
+        assertEquals("a branch that is off adds nothing", 0f, far(one, codes(mix(Tool.PARALLEL) { it.copy(on = false) })), .1f)
+        // Without a mask the upper layer hides the lower one. With one it shows where the mask is.
+        assertEquals(0f, far(two, codes(mix(Tool.LAYER))), .1f); assertEquals(0f, far(one, codes(mix(Tool.LAYER) { it.copy(on = false) })), .1f); assertEquals(0f, far(one, codes(mix(Tool.LAYER) { it.copy(grade = Grade()) })), .1f)
+        val l = codes(mix(Tool.LAYER) { it.copy(limit = true) }); fun at(p: FloatArray, x: Int, y: Int) = p[(y * 64 + x) * 4 + 1]
+        assertEquals(at(two, 19, 32), at(l, 19, 32), 1e-3f); assertEquals(at(one, 60, 4), at(l, 60, 4), 1e-3f)
+    }
+
+    @Test fun masksLimitWholeNodesAndTheirOutside() {
+        load(); val src = draw(64, 64) { r.copy(false) }; val up = Grade(offset = Wheel(master = .2f), layers = listOf(Layer(rx = .2f, ry = .2f, feather = .05f)))
+        fun at(p: FloatArray, x: Int, y: Int) = p[(y * 64 + x) * 4 + 1]
+        val inside = codes(listOf(Node("1", up, limit = true))); assertEquals(at(src, 2, 2), at(inside, 2, 2), 1e-4f); assertTrue(at(inside, 32, 32) > at(src, 32, 32) + .03f)
+        val out = codes(listOf(Node("1", up.copy(offset = Wheel())), Node("2", up.copy(layers = emptyList()), listOf("1"), outside = "1"))); assertEquals(at(src, 32, 32), at(out, 32, 32), 1e-4f); assertTrue(at(out, 2, 2) > at(src, 2, 2) + .03f)
+        assertEquals("an outside node still has its area when the other node is off", 0f, far(out, codes(listOf(Node("1", up.copy(offset = Wheel()), on = false), Node("2", up.copy(layers = emptyList()), listOf("1"), outside = "1")))), .1f)
+        val half = codes(listOf(Node("1", Grade(offset = Wheel(master = .2f)), strength = .5f))); val full = codes(serial(Grade(offset = Wheel(master = .2f)))); for (i in half.indices) if (i % 4 != 3 && full[i] < .99f && src[i] > .01f) assertEquals((src[i] + full[i]) / 2, half[i], 1e-3f)
+        // The mask can be shown for any node, also under others.
+        val m = shot(Recipe(listOf(Node("1", up), Node("2", Grade(exposure = .1f), listOf("1")))), matte = "1" to 0); assertTrue(at(m, 32, 32) > at(m, 2, 2) * 1.5f)
+    }
+
+    /** A color space node to the screen, with no output after it, is the automatic output, and it can be switched off. */
+    @Test fun spaceNodeTakesThePlaceOfTheOutput() {
+        load(); val g = Grade(exposure = .5f, saturation = 1.2f)
+        for (f in listOf(Footage(), Footage(Log.SAMSUNG), Footage(Log.REC709))) {
+            val auto = shot(Recipe(serial(g), f)); val end = Node("2", inputs = listOf("1"), tool = Tool.SPACE)
+            assertEquals("${f.log}", 0f, far(auto, codes(listOf(Node("1", g), end), f)), .2f)
+            // With the output left on as well, the picture is not converted twice.
+            assertEquals("${f.log} twice", 0f, shot(Recipe(listOf(Node("1", g), end), f)).let { t -> auto.indices.filter { it % 4 != 3 && auto[it] in .1f.. .9f && t[it - it % 4] in .1f.. .9f }.maxOf { abs(auto[it] - t[it]) } * 1023 }, 40f)
+            if (f.log == Log.SLOG3_CINE) assertEquals(0f, far(codes(serial(g), f), codes(listOf(Node("1", g), end.copy(on = false)), f)), .1f)
+        }
+        // There and back again, through every space.
+        val src = codes(emptyList()); for (l in Log.spaces - Log.REC709_DISPLAY - Log.SLOG3_CINE) { val o = codes(listOf(Node("1", tool = Tool.SPACE, to = l), Node("2", inputs = listOf("1"), tool = Tool.SPACE, from = l, to = Log.SLOG3_CINE)))
+            var e = 0f; for (i in src.indices) if ((0..2).all { src[i - i % 4 + it] in .2f..(if (l == Log.HLG) .6f else .8f) } && i % 4 != 3) // HLG ends 4 stops over grey
+                e = max(e, abs(src[i] - o[i]) * 1023); assertTrue("$l is $e codes off", e < 1.5f) }
+    }
+
+    @Test fun workingSpaceChangesWhereNodesWork() {
+        load(); val f = Footage(Log.VLOG); val plain = shot(Recipe(footage = f))
+        for (w in listOf(Log.LOGC3, Log.VLOG, null)) { val x = shot(Recipe(footage = f, working = w)); var e = 0f; for (i in x.indices) if (i % 4 != 3 && plain[i] in .05f.. .95f) e = max(e, abs(x[i] - plain[i]) * 1023); assertTrue("$w is $e codes off", e < 2.5f) }
+        // One stop of light is one stop in any space.
+        val a = shot(Recipe(serial(Grade(exposure = 1f)), f)); val b = shot(Recipe(serial(Grade(exposure = 1f)), f, working = Log.VLOG)); var e = 0f; for (i in a.indices) if (i % 4 != 3 && a[i] in .1f.. .9f && plain[i] > .1f) e = max(e, abs(a[i] - b[i]) * 1023); assertTrue("exposure differs by $e", e < 3f)
+    }
+
+    @Test fun largeGraphsStayCheap() {
+        load(); val l = serial(*Array(20) { Grade(exposure = .01f * (it + 1)) }); val t = Target(64, 64, G.GL_RGBA32F); t.bind(); val e = Renderer(r)
+        val y = java.nio.ByteBuffer.allocateDirect(64 * 64 * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val p = Planes(64, 64, 10, 1, 1, arrayOf<java.nio.ByteBuffer>(y, y, y), IntArray(3) { 128 }, 0)
+        fun passes(f: () -> Unit) = e.drawn.let { f(); e.drawn - it }
+        fun go(x: List<Node>) = passes { t.bind(); e.grade(Recipe(x), 0f, false) }
+        e.load(p, PROXY_YUV); assertEquals(21, go(l)); assertEquals("nothing changed", 1, go(l))
+        fun turn(k: Int, v: Float) = l.change("$k") { it.copy(grade = Grade(exposure = v)) }
+        // The first move finds out where the hand is. From then on only what follows it is drawn.
+        go(turn(15, .1f)); assertEquals(7, go(turn(15, .2f))); assertEquals(7, go(turn(15, .3f)))
+        val f = Renderer::class.java.getDeclaredField("chains").apply { isAccessible = true }.get(e) as List<*>
+        val held = f[0]!!.let { c -> (c.javaClass.getDeclaredField("steps").apply { isAccessible = true }.get(c) as Map<*, *>).values.count { it!!.javaClass.getDeclaredField("picture").apply { isAccessible = true }.get(it) != null } +
+            (c.javaClass.getDeclaredField("spare").apply { isAccessible = true }.get(c) as List<*>).size }
+        assertTrue("$held pictures in memory", held <= 7); assertEquals(0, G.glGetError()); e.release(); assertEquals(0, G.glGetError()); t.release()
+        // Letting go of pictures early must not change the result.
+        load(); val a = Node("1", Grade(exposure = .3f)); val g = listOf(a, Node("2", Grade(contrast = 1.2f, layers = listOf(Layer())), listOf("1")), Node("3", Grade(temp = 9f), listOf("1")), Node("4", inputs = listOf("2", "3"), tool = Tool.PARALLEL), Node("5", Grade(tint = .01f), listOf("4"), outside = "2"))
+        val keep = codes(g); r.keep = 0; load(); val none = codes(g); r.keep = 3; assertEquals(0f, far(keep, none), 0f)
+    }
+
+    /** A still in front of the line and the live picture behind it, also in a close-up. */
+    @Test fun wipesAStillOverThePicture() {
+        val m = Compositor(); val t = newTexture(G.GL_TEXTURE_2D, G.GL_NEAREST); val px = java.nio.ByteBuffer.allocateDirect(8 * 4 * 4)
+        for (y in 0 until 4) for (x in 0 until 8) px.put((x * 30).toByte()).put((y * 60).toByte()).put(-1).put(-1); px.position(0)
+        G.glPixelStorei(G.GL_UNPACK_ALIGNMENT, 4); G.glTexStorage2D(G.GL_TEXTURE_2D, 1, G.GL_RGBA8, 8, 4); G.glTexSubImage2D(G.GL_TEXTURE_2D, 0, 0, 0, 8, 4, G.GL_RGBA, G.GL_UNSIGNED_BYTE, px)
+        fun at(o: FloatArray, w: Int, h: Int, x: Int, y: Int) = o.copyOfRange(((h - 1 - y) * w + x) * 4, ((h - 1 - y) * w + x) * 4 + 3) // the screen's first row is the lowest
+        val a = draw(16, 8) { m.still(t, Box(0f, 0f, 16f, 8f), Box(0f, 0f, 8f, 8f)) }
+        assertArrayEquals(floatArrayOf(90 / 255f, 60 / 255f, 1f), at(a, 16, 8, 7, 3), 1e-3f); assertArrayEquals(FloatArray(3), at(a, 16, 8, 8, 3), 0f)
+        val b = draw(16, 8) { m.still(t, Box(-16f, -8f, 32f, 16f), Box(0f, 0f, 16f, 4f)) }; assertArrayEquals(floatArrayOf(120 / 255f, 120 / 255f, 1f), at(b, 16, 8, 1, 1), 1e-3f); assertEquals(0f, at(b, 16, 8, 1, 6)[2])
+    }
+
+    /** What another app makes of an exported LUT is what Frame shows. */
+    @Test fun exportedLutMatchesThePreview() {
+        load(); val g = listOf(Node("1", Grade(Wheel(.05f, -.1f, .02f), Wheel(-.1f, .1f, .1f), Wheel(.1f, .1f, .05f), exposure = .4f, temp = 12f, contrast = 1.15f, saturation = 1.2f, curves = listOf(Curve(listOf(0f to 0f, .3f to .27f, .7f to .74f, 1f to 1f))) + List(3) { Curve() })),
+            Node("2", Grade(saturation = 1.1f, layers = listOf(Layer(shape = Shape.NONE, key = true, hue = .3f, hueWidth = .1f, soft = 1f, saturation = 1.2f))), listOf("1")))
+        for (f in listOf(Footage(), Footage(Log.SAMSUNG, videoRange = true), Footage(Log.VLOG))) for (n in listOf(33, 65)) {
+            val e = Renderer(r); val c = Cube.parse(e.table(Recipe(g, f), n).write("Test").byteInputStream()); e.release(); assertEquals(n, c.size)
+            // The other app reads the clip's levels as Frame does, and then uses the table, tetrahedral as most do.
+            load(); val src = draw(64, 64) { r.copy(false) }; val want = shot(Recipe(g, f)); val all = ArrayList<Double>(); val calm = ArrayList<Double>()
+            for (i in 0 until 4096) { val v = DoubleArray(3) { src[i * 4 + it].toDouble().let { x -> if (f.expanded) (x * 1023 - 64) / 876 else x } }; if (v.any { it !in 0.1.. .9 }) continue
+                val o = tetra(c, v); for (q in 0..2) { val d = abs(o[q] - want[i * 4 + q]); all += d; if (v.max() - v.min() < .06) calm += d } }
+            all.sort(); calm.sort(); fun of(l: List<Double>) = "%.2f%% on average, %.2f%% for 19 of 20, %.2f%% at most".format(l.average() * 100, l[l.size * 19 / 20] * 100, l.last() * 100)
+            println("LUT of $n points for ${f.log.label}: ${of(all)}; colors of ordinary strength ${of(calm)}")
+            // A table is only exact at its points. In between, dark strong colors stray the most, and 33 points are coarse for log.
+            assertTrue(all.average() < if (n == 65) .002 else .007); if (n == 65) assertTrue(all[all.size * 19 / 20] < .01) }
+        assertTrue(Recipe(listOf(Node("1", Grade(layers = listOf(Layer())), limit = true))).forTable().nodes.none { it.on })
+    }
+    private fun tetra(c: Cube, v: DoubleArray): DoubleArray { val n = c.size; val x = DoubleArray(3) { v[it] * (n - 1) }; val i = IntArray(3) { min(x[it].toInt(), n - 2) }; val f = DoubleArray(3) { x[it] - i[it] }
+        fun at(p: IntArray, k: Int) = c.rgb[(p[0] + p[1] * n + p[2] * n * n) * 3 + k].toDouble()
+        val order = (0..2).sortedByDescending { f[it] }; val p = i.clone(); val o = DoubleArray(3) { at(p, it) }
+        for (a in order) { val was = DoubleArray(3) { at(p, it) }; p[a]++; for (k in 0..2) o[k] += f[a] * (at(p, k) - was[k]) }
+        return o }
+
     @Test fun ordinaryVideoAndLutsPassThrough() {
         load(); val src = draw(64, 64) { r.copy(false) }
         // Greys of normal video leave the Rec.709 look as they came in.
-        for (v in listOf(.1, .4, .7, .95)) for (k in listOf(Look.REC709, Look.FILMIC)) assertEquals(v, reference(Grade(look = k), DoubleArray(3) { v }, Footage(Log.REC709))[1], 3e-3)
+        for (v in listOf(.1, .4, .7, .95)) for (k in listOf(Look.REC709, Look.FILMIC)) assertEquals(v, reference(Grade(), DoubleArray(3) { v }, Footage(Log.REC709), look = k)[1], 3e-3)
         // A do-nothing LUT made for the clip's log must give back the clip's own signal.
         val n = 2; val cube = Cube(n, FloatArray(3), FloatArray(3) { 1f }, FloatArray(24) { val i = it / 3; (if (it % 3 == 0) i % 2 else if (it % 3 == 1) i / 2 % 2 else i / 4).toFloat() })
         for (l in listOf(Log.SAMSUNG, Log.SLOG3, Log.VLOG, Log.APPLE)) {
-            val o = draw(64, 64) { r.grade(Grade(look = Look.LUT), Footage(l), cube, 0f, toSurface = false) }
+            val o = draw(64, 64) { r.grade(Grade(), Footage(l), cube, 0f, toSurface = false, look = Look.LUT) }
             for (i in 0 until 4096) for (k in 0..2) if (src[i * 4 + k] in .2f.. .9f && (0..2).all { src[i * 4 + it] in .15f.. .95f }) assertEquals("${l.label}", src[i * 4 + k], o[i * 4 + k], 1.2e-3f)
         }
     }
@@ -298,9 +405,9 @@ class PipelineTest {
         // 90 degrees: the stored bottom-left corner lands at the display's top left.
         val d = Array<java.nio.ByteBuffer>(3) { p -> java.nio.ByteBuffer.allocateDirect(8) .order(java.nio.ByteOrder.LITTLE_ENDIAN).also { b -> for (i in 0..3) b.putShort(i * 2, (if (p == 0) 200 + 100 * i else 512).toShort()) } }
         r.load(Planes(2, 2, 10, 1, 1, d, IntArray(3) { 4 }, 0), YuvToCode(true, false, 10, false))
-        val o = draw(2, 2) { r.grade(Grade(look = Look.LOG), Footage(), null, 0f, toSurface = false, rotation = 90) }
+        val o = draw(2, 2) { r.grade(Grade(), Footage(), null, 0f, toSurface = false, rotation = 90, look = Look.LOG) }
         assertEquals(listOf(400, 200, 500, 300), (0..3).map { (o[it * 4] * 1023).roundToInt() })
-        val s = draw(2, 2) { r.grade(Grade(look = Look.LOG), Footage(), null, 0f, toSurface = true) }
+        val s = draw(2, 2) { r.grade(Grade(), Footage(), null, 0f, toSurface = true, look = Look.LOG) }
         assertEquals("surfaces are bottom-up", listOf(400, 500, 200, 300), (0..3).map { (s[it * 4] * 1023).roundToInt() })
     }
 
@@ -334,8 +441,7 @@ class PipelineTest {
         fun plane(n: Int, x: Int) = java.nio.ByteBuffer.allocateDirect(n * 2).order(java.nio.ByteOrder.nativeOrder()).also { b -> for (i in 0 until n) b.putShort(i * 2, x.toShort()) }
         e.load(Planes(w, h, 10, 1, 1, arrayOf(plane(w * h, v), plane(w * h, 512), plane(w * h, 512)), intArrayOf(w * 2, w * 2, w * 2), 0), YuvToCode(true, false, 10, false))
     }
-    private val asIs = listOf(Grade(look = Look.LOG))
-    private fun pic(e: Renderer, w: Int, h: Int, fill: Boolean = false, o: Float = 1f, b: app.frame.Blend = app.frame.Blend.NORMAL, g: List<Grade> = asIs) = Picture(e, g, Footage(), null, 0, w, h, fill, o, b)
+    private fun pic(e: Renderer, w: Int, h: Int, fill: Boolean = false, o: Float = 1f, b: app.frame.Blend = app.frame.Blend.NORMAL, g: List<Grade>? = null) = Picture(e, Recipe(serial(*(g ?: emptyList()).toTypedArray()), out = Output(if (g == null) Look.LOG else Look.REC709)), 0, w, h, fill, o, b)
 
     @Test fun stacksTracks() {
         val a = Renderer(r); val b = Renderer(r); val m = Compositor(); flat(a, 64, 36, 700); flat(b, 36, 64, 300)
@@ -398,9 +504,9 @@ class PipelineTest {
     /** Playing a 4K camera file without a proxy loads it at half its size. */
     @Test fun loadsSmaller() {
         FfmpegSource(File(clips, "hevc422.mp4").path).use { src ->
-            val f = src.next()!!; r.load(f, std(src.info)); val g = listOf(Grade(look = Look.LOG)); val w = f.width; val h = f.height
-            val full = draw(w, h) { r.grade(g, Footage(), null, 0f, false) }; val e = Renderer(r); e.load(f, std(src.info), 2)
-            val half = draw(w / 2, h / 2) { e.grade(g, Footage(), null, 0f, false) }
+            val f = src.next()!!; r.load(f, std(src.info)); val w = f.width; val h = f.height
+            val full = draw(w, h) { r.grade(Grade(), Footage(), null, 0f, false, look = Look.LOG) }; val e = Renderer(r); e.load(f, std(src.info), 2)
+            val half = draw(w / 2, h / 2) { e.grade(Grade(), Footage(), null, 0f, false, look = Look.LOG) }
             var worst = 0f
             for (y in 0 until h / 2 step 3) for (x in 0 until w / 2 step 3) for (c in 0..2) { fun a(dx: Int, dy: Int) = full[((y * 2 + dy) * w + x * 2 + dx) * 4 + c]
                 val l = listOf(a(0, 0), a(1, 0), a(0, 1), a(1, 1)); if (l.all { it in .02f.. .98f }) worst = max(worst, abs(half[(y * (w / 2) + x) * 4 + c] - l.average().toFloat())) }
@@ -417,12 +523,12 @@ class PipelineTest {
     @Test fun greyStaysNeutral() {
         var worst = 0f
         for (l in Log.choices) for (look in listOf(Look.REC709, Look.FILMIC)) for (full in listOf(true, false)) for (bt2020 in listOf(true, false)) for (y in 100..900 step 160) {
-            yuv(y, 512, 512, full, YuvToCode(full, bt2020, 10, false)); val o = draw(8, 8) { r.grade(Grade(look = look), Footage(l, videoRange = !full), null, 0f, false) }
+            yuv(y, 512, 512, full, YuvToCode(full, bt2020, 10, false)); val o = draw(8, 8) { r.grade(Grade(), Footage(l, videoRange = !full), null, 0f, false, look = look) }
             worst = max(worst, maxOf(abs(o[0] - o[1]), abs(o[2] - o[1])))
         }
         println("neutral greys differ by at most ${worst * 1023} of 1023"); assertEquals(0f, worst, .5f / 1023)
         // The proxy's own round trip through 10-bit video.
-        for (c in 100..900 step 50) { val y = Math.round(64 + 876.0 * c / 1023).toInt(); yuv(y, 512, 512, false, PROXY_YUV); val o = draw(8, 8) { r.grade(Grade(look = Look.LOG), Footage(), null, 0f, false) }; for (k in 0..2) assertEquals(c / 1023f, o[k], 1f / 1023) }
+        for (c in 100..900 step 50) { val y = Math.round(64 + 876.0 * c / 1023).toInt(); yuv(y, 512, 512, false, PROXY_YUV); val o = draw(8, 8) { r.grade(Grade(), Footage(), null, 0f, false, look = Look.LOG) }; for (k in 0..2) assertEquals(c / 1023f, o[k], 1f / 1023) }
     }
 
     @Test fun picksWhite() {
@@ -434,7 +540,7 @@ class PipelineTest {
         }
         assertNull(neutralize(DoubleArray(3)))
         // The picker hands over what the file has there.
-        yuv(500, 480, 560, true, YuvToCode(true, false, 10, false)); val o = draw(8, 8) { r.pick(listOf(Grade(exposure = 1f)), 0, Footage(), 0, plain = true) }
+        yuv(500, 480, 560, true, YuvToCode(true, false, 10, false)); val o = draw(8, 8) { r.pick(Recipe(serial(Grade(exposure = 1f))), "1", 0, plain = true) }
         assertEquals(500 / 1023f + 1.5748f * 48 / 1023, o[0], .0006f); assertEquals(500 / 1023f - 1.8556f * 32 / 1023, o[2], .0006f)
     }
 }

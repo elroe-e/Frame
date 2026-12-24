@@ -135,6 +135,76 @@ class ScreenTest {
         }
     }
 
+    private fun has(a: MainActivity, s: String) = all(a.window.decorView).any { it is TextView && it.isShown && it.text.contains(s) }
+    private fun pickItem(i: Int) { val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog(); d.listView.performItemClick(null, i, i.toLong()); idle() }
+
+    /** Like [tab], for a button that another page has too. */
+    private fun press(a: MainActivity, s: String) { all(a.window.decorView).first { it is TextView && it.isShown && it.text == s }.performClick() }
+
+    @Test fun nodeGraph() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a)
+            val n = { p.segments[0].nodes }; var from = 400f; fun exposure(v: Float) { press(a, "Adjust"); idle(); from += 120; val e = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Exposure") }; drag(e, from, 90f, from + v, 92f); idle() }
+            exposure(120f); press(a, "Nodes"); idle(); shot(a, "nodes1")
+            press(a, "+ After"); idle(); exposure(-150f); assertTrue(n()[0].grade.exposure > .2f && n()[1].grade.exposure < -.2f); shot(a, "nodes-bar")
+            press(a, "Nodes"); press(a, "+ Parallel"); idle(); press(a, "Masks"); press(a, "+ Mask"); idle(); press(a, "Nodes"); press(a, "+ Outside"); idle()
+            assertEquals(listOf("1", "2", "3", "5", "4"), n().map { it.id }); assertEquals("3", n()[3].outside); assertTrue(has(a, "Outside node 3"))
+            press(a, "+ Color space"); idle(); assertEquals("behind the chosen node, in its branch", listOf("5"), n().first { it.tool == Tool.SPACE }.inputs); assertEquals(Output(Look.LOG), p.segments[0].out)
+            press(a, "Delete"); idle(); assertNull("the automatic output comes back", p.segments[0].out); assertEquals(5, n().size)
+            val g = all(a.window.decorView).filterIsInstance<GraphView>().first { it.isShown }; fun tap(id: String) { val b = g.place(id)!!; for ((i, act) in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).withIndex()) g.dispatchTouchEvent(MotionEvent.obtain(0L, i * 10L, act, b.centerX(), b.centerY(), 0)); idle() }
+            tap("2"); assertEquals("2", g.chosen); assertTrue(has(a, "Node 2")); shot(a, "nodes2")
+            press(a, "Turn off"); idle(); assertFalse(n()[1].on); shot(a, "nodes-off"); find(a, "Node off").performClick(); idle(); assertTrue(n()[1].on)
+            find(a, "Next node").performClick(); idle(); assertEquals("3", g.chosen); press(a, "Only in its masks"); idle(); assertTrue(n()[2].limit)
+            press(a, "Copy"); tap("1"); press(a, "Paste"); idle(); assertEquals(1, n()[0].grade.layers.size); find(a, "Undo").performClick(); idle(); assertEquals(0, n()[0].grade.layers.size)
+            assertEquals("the other clip is as it was", listOf(Node("1")), p.segments[1].nodes)
+            // White balance gets its own node ahead of everything, and Pick white works on that one.
+            press(a, "+ White balance"); idle(); assertEquals("White balance", n()[0].label); a.white(floatArrayOf(.55f, .52f, .45f)); idle(); assertTrue(n()[0].grade.temp < -5); assertEquals(0f, n()[1].grade.temp)
+            shot(a, "nodes3")
+            // The whole timeline has nodes of its own.
+            press(a, "Whole timeline"); idle(); exposure(100f); assertTrue(p.document.timeline.nodes[0].grade.exposure > 0); press(a, "Nodes"); press(a, "This clip"); idle()
+            find(a, "Undo").performClick(); idle(); assertTrue(p.document.timeline.nodes.isEmpty())
+            press(a, "Look"); idle(); shot(a, "look6"); a.read(floatArrayOf(.55f, .52f, .45f)); idle(); assertTrue(has(a, "Red +31, blue −72 against green")); shot(a, "look-read")
+            p.flush(); assertEquals(p.document.timelines, open(p.thumbFile("a").parentFile!!).document.timelines) // the tests share one project, so its folder may be an earlier one's
+            // Twenty nodes with keyframes must not slow the playhead down.
+            val many = serial(*Array(20) { Grade(exposure = it * .1f, layers = listOf(Layer())) }).map { it.keyed(0).keyed(2_000_000) }
+            p.change { d -> d.withTimeline(d.timeline.change("s1") { it.copy(nodes = many) }) }; press(a, "Nodes"); idle(); shot(a, "nodes20")
+            val ms = (1..60).map { k -> val t = System.nanoTime(); a.seekTo(k * 40_000L); (System.nanoTime() - t) / 1e6 }.drop(20).sorted(); println("moving the playhead with 20 nodes: ${"%.1f".format(ms[20])} ms, at most ${"%.1f".format(ms.last())}"); assertTrue(ms[20] < 8)
+        }
+    }
+
+    @Test fun keyframes() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); press(a, "Adjust"); idle()
+            fun e() = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Exposure") }
+            val n = { p.segments[0].nodes[0] }
+            find(a, "Add a keyframe").performClick(); idle(); assertEquals(listOf(0L), n().times)
+            a.seekTo(2_000_000); idle(); drag(e(), 300f, 90f, 500f, 92f); idle(); assertEquals(listOf(0L, 2_000_000L), n().times); val top = n().gradeAt(2_000_000).exposure; assertTrue(top > .5f)
+            a.seekTo(1_000_000); idle(); assertEquals("the slider follows the playhead", top / 2, e().value, 1e-3f); shot(a, "keys")
+            find(a, "Previous keyframe").performClick(); idle(); assertEquals(0L, a.posUs); assertEquals(0f, e().value)
+            find(a, "How the keyframe leads to the next").performClick(); idle(); pickItem(1); assertEquals(Ease.SMOOTH, n().keys["exposure"]!!.keys[0].ease); assertTrue(n().gradeAt(400_000).exposure < top * .15f)
+            // The keys go with the picture when the clip is cut.
+            a.seekTo(1_000_000); find(a, "Split at the playhead").performClick(); idle(); a.seekTo(2_000_000); idle(); assertEquals(top, e().value, 1e-4f)
+            find(a, "Remove this keyframe").performClick(); idle(); assertEquals(listOf(0L), p.segments[1].nodes[0].times); assertEquals(listOf(0L, 2_000_000L), n().times)
+            assertEquals("the second clip has none", emptyMap<String, Anim>(), p.segments[2].nodes[0].keys)
+        }
+    }
+
+    @Test fun gallery() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); val s = { p.segments[0] }
+            p.change { d -> d.withTimeline(d.timeline.change("s1") { it.with(Grade(exposure = 1f)) }) }; idle(); press(a, "Gallery"); idle(); shot(a, "gallery0")
+            press(a, "+ Version"); idle(); assertEquals(2, s().versions.size); press(a, "Adjust"); idle(); val e = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Exposure") }; drag(e, 500f, 90f, 300f, 92f); idle(); assertTrue(s().grade.exposure < 1f)
+            press(a, "Gallery"); press(a, "Version 1"); idle(); assertEquals(1f, s().grade.exposure); press(a, "Version 2"); idle(); assertTrue(s().grade.exposure < 1f)
+            press(a, "+ Group"); idle(); assertEquals("Group 1", p.document.timeline.groups.single().name); press(a, "Nodes"); press(a, "Group, before clip"); idle(); assertTrue(has(a, "Group · Node 1"))
+            val b = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888).also { it.eraseColor(0xff806040.toInt()) }; for (k in 1..4) p.stillFile("k$k").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            p.change { d -> d.copy(stills = (1..4).map { app.frame.Still("k$it", "C1070 $it", serial(Grade(exposure = 2f)), Output(Look.LOG)) }) }; idle()
+            press(a, "Gallery"); idle(); a.comparing(Compare(b)); idle(); shot(a, "gallery"); assertTrue(has(a, "Stop comparing"))
+            press(a, "Copy"); a.seekTo(4_000_000); idle(); press(a, "Paste"); idle(); assertEquals(s().grade, p.segments[1].grade)
+            press(a, "Add after"); idle(); assertEquals(2, p.segments[1].nodes.size); press(a, "Stop comparing"); idle()
+            val all = all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }; all.scrollTo(0, 100000); shot(a, "gallery-end")
+        }
+    }
+
     @Test fun readsVersion01Projects() {
         val dir = File(org.robolectric.RuntimeEnvironment.getApplication().filesDir, "project").apply { mkdirs() }
         val g = """{"lift":[0.1,0.2,0.3],"exposure":0.5,"gamut":"S_GAMUT3","expandLevels":true,"look":"LUT","lut":"x","curves":[[0,0,1,1],[0,0,1,1],[0,0.1,1,1],[0,0,1,1]]}"""
@@ -142,7 +212,7 @@ class ScreenTest {
         File(dir, "q.mp4").writeText("proxy")
         val k = open(dir)
         assertEquals(Log.SLOG3, k.media[0].log); assertEquals(Levels.EXPAND, k.media[0].levels); assertTrue(k.media[0].proxy)
-        assertEquals(3_000_000L, k.segments[0].outUs); assertEquals(.3f, k.segments[0].grade.lift.master); assertEquals(.1f, k.segments[0].grade.curves[2].points[0].second); assertTrue(k.segments[0].grade.lutSLog3)
+        assertEquals(3_000_000L, k.segments[0].outUs); assertEquals(.3f, k.segments[0].grade.lift.master); assertEquals(.1f, k.segments[0].grade.curves[2].points[0].second); assertEquals(Output(Look.LUT, "x", lutSLog3 = true), k.segments[0].out)
     }
 
     /** The Samsung clip that looked tiny in 0.2: shot upright, second on a timeline that starts with a wide clip. */

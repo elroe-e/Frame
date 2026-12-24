@@ -47,6 +47,7 @@ public class GLES30 {
     public static void glDrawArrays(int m, int f, int c) { org.lwjgl.opengles.GLES30.glDrawArrays(m, f, c); }
     public static void glActiveTexture(int t) { org.lwjgl.opengles.GLES30.glActiveTexture(t); }
     public static void glPixelStorei(int p, int v) { org.lwjgl.opengles.GLES30.glPixelStorei(p, v); }
+    public static void glReadPixels(int x, int y, int w, int h, int f, int t, Buffer b) { org.lwjgl.opengles.GLES30.glReadPixels(x, y, w, h, f, t, MemoryUtil.memByteBuffer(MemoryUtil.memAddress((ByteBuffer) b), b.remaining())); }
     public static void glTexSubImage2D(int a, int b, int c, int d, int w, int h, int f, int t, Buffer p) {
         org.lwjgl.opengles.GLES30.nglTexSubImage2D(a, b, c, d, w, h, f, t, address(p));
     }

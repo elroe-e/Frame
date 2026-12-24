@@ -4,11 +4,15 @@ import android.opengl.GLES30 as GL
 import app.frame.color.Cube
 import app.frame.color.Footage
 import app.frame.color.Gamut
-import app.frame.color.Log
 import app.frame.color.Grade
 import app.frame.color.GradeParams
-import app.frame.color.InputParams
+import app.frame.color.Log
 import app.frame.color.Look
+import app.frame.color.Node
+import app.frame.color.Recipe
+import app.frame.color.Tool
+import app.frame.color.forTable
+import app.frame.color.sourceOf
 import app.frame.color.YuvToCode
 import app.frame.media.Planes
 import java.nio.ByteBuffer
@@ -87,15 +91,18 @@ fun FloatArray.direct(): java.nio.FloatBuffer =
     ByteBuffer.allocateDirect(size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().also { it.put(this); it.position(0) }
 
 /**
- * The whole picture path, a chain of passes: a frame becomes the camera's code values in [source], then the input transform,
- * then one pass for each node of the grade, then the look, which draws to the screen, an encoder or an off-screen target.
- * Each pass keeps its picture and runs again only when something before it changed. Lives on one GL thread.
+ * The whole picture path, a graph of passes: a frame becomes the camera's code values in [source], then the input transform,
+ * then a pass or more for each node of the grade, then the output, which draws to the screen, an encoder or an off-screen target.
+ * A pass runs only when something before it changed and its picture is needed. Lives on one GL thread.
  * The pictures between passes are 32-bit: rounding to half float after every node adds up to several 10-bit codes.
  */
 class Renderer(with: Renderer? = null) {
     /** The compiled programs, which renderers of one graphics context can share. */
     private class Programs {
-        val input by lazy { Program(Shaders.INPUT) }
+        val space by lazy { Program(Shaders.SPACE) }
+        val same by lazy { Program(Shaders.SAME) }
+        val parallel by lazy { Program(Shaders.PARALLEL) }
+        val layer by lazy { Program(Shaders.LAYER) }
         val node by lazy { Program(Shaders.NODE) }
         val output = Program(Shaders.OUTPUT)
         val copy by lazy { Program(Shaders.COPY) }
@@ -104,7 +111,6 @@ class Renderer(with: Renderer? = null) {
     private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
         private set
-    private val input get() = shared.input
     private val node get() = shared.node
     private val output get() = shared.output
     private val copy get() = shared.copy
@@ -115,20 +121,36 @@ class Renderer(with: Renderer? = null) {
     private var lutCube: Cube? = null
     private var planes = IntArray(0)
     private var planesKey = ""
-    /** A pass, the picture it made last, and what that was made from. */
-    private class Step { var picture: Target? = null; var from: List<Any?>? = null; var curves = 0; var grade: Grade? = null; var params: GradeParams? = null }
-    /** Two chains, so that a small picture for the scopes does not throw away the big one's passes. */
-    private val chains = List(2) { ArrayList<Step>() }
+    /** A pass that is remembered from frame to frame: what it was made from last time, and its picture while that is kept. */
+    private class Step {
+        var from: List<Any?>? = null
+        /** Changes whenever the picture would. */
+        var stamp = 0
+        var picture: Target? = null
+        var made = -1
+        var curves = 0
+        var params: GradeParams? = null
+        var loaded: Grade? = null
+    }
+
+    /** Two sets of passes, so that a small picture for the scopes does not throw away the big one's. */
+    private class Passes { val steps = HashMap<String, Step>(); val spare = ArrayList<Target>() }
+    private val chains = List(2) { Passes() }
+    private var stamps = 0
+    /**
+     * How many pictures between passes to hold on to besides those in use. Large graphs could fill the graphics memory: one
+     * picture of a 4K frame takes 133 MB. What the next change needs is kept whatever this says.
+     */
+    var keep = 3
+
     /** Counts the frames loaded, so that passes can tell a new one. */
     private var frame = 0
     /** Passes drawn so far, for the tests. */
     var drawn = 0
         private set
-    private val transfer = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
-    private var log: Log? = null
+    private val tables = HashMap<Log, Int>()
 
     init {
-        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_R32F, Log.TABLE, 2)
         GL.glBindVertexArray(IntArray(1).also { GL.glGenVertexArrays(1, it, 0) }[0])
         GL.glDisable(GL.GL_DITHER)
     }
@@ -222,9 +244,10 @@ class Renderer(with: Renderer? = null) {
     }
 
     private fun transfer(l: Log, unit: Int) {
-        texture(unit, GL.GL_TEXTURE_2D, transfer)
-        if (log == l) return
-        log = l
+        tables[l]?.let { texture(unit, GL.GL_TEXTURE_2D, it); return }
+        GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+        tables[l] = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
+        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_R32F, Log.TABLE, 2)
         GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
         GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, Log.TABLE, 2, GL.GL_RED, GL.GL_FLOAT, (l.decodeTable + l.encodeTable).direct())
     }
@@ -240,44 +263,166 @@ class Renderer(with: Renderer? = null) {
         GL.glTexImage3D(GL.GL_TEXTURE_3D, 0, GL.GL_RGB32F, n, n, n, 0, GL.GL_RGB, GL.GL_FLOAT, (cube?.rgb ?: FloatArray(24)).direct())
     }
 
-    /** A picture part way along the chain. [rotation] and [crop] are still to be applied when it is drawn. */
-    private class Stage(val texture: Int, val rotation: Int, val crop: List<Float>, val from: List<Any?>)
+    /**
+     * A picture part way through the graph. [rotation] and [crop] are still to be applied when the loaded frame itself is
+     * drawn, which is the stage without a [step].
+     */
+    private class Stage(val step: Step?, val stamp: Int, val inputs: List<Stage>, val fresh: Boolean, val rotation: Int = 0, val crop: List<Float> = WHOLE, val draw: (Step) -> Unit = {}) { var uses = 0 }
 
-    /** The picture after pass [i], drawn again only if [what] it is made from or the picture [before] it changed. */
-    private fun step(steps: ArrayList<Step>, i: Int, before: Stage, what: List<Any?>, w: Int, h: Int, draw: (Step, FloatArray) -> Unit): Stage {
-        while (steps.size <= i) steps += Step()
-        val s = steps[i]
-        val from = listOf(before.from, what, w, h)
-        if (s.from != from) {
-            val t = s.picture?.takeIf { it.width == w && it.height == h } ?: run { s.picture?.release(); Target(w, h, GL.GL_RGBA32F).also { s.picture = it } }
-            t.bind()
-            draw(s, uv(false, before.rotation, before.crop))
-            drawn++
-            s.from = from
-        }
-        return Stage(s.picture!!.texture, 0, WHOLE, from)
-    }
+    private val Stage.texture get() = step?.picture?.texture ?: source!!.texture
 
-    /** Runs the input transform and the first [count] nodes at [w] x [h], leaving out passes that would change nothing. */
-    private fun run(nodes: List<Grade>, count: Int, footage: Footage, w: Int, h: Int, rotation: Int, matte: Int, crop: List<Float> = WHOLE, chain: Int = 0): Stage {
-        val steps = chains[chain]
-        val s = source!!
-        var at = Stage(s.texture, rotation, crop, listOf(frame, rotation, crop))
-        smooth(s, crop != WHOLE || if (rotation % 180 == 0) s.width != w || s.height != h else s.width != h || s.height != w)
-        val p = InputParams(footage)
-        if (!p.nothing) at = at.let { b -> step(steps, 0, b, listOf(footage), w, h) { _, uv ->
-            GL.glUseProgram(input.id)
-            transfer(footage.log, 3); texture(0, GL.GL_TEXTURE_2D, b.texture)
-            input.set("uTex", 0); input.set("uTransfer", 3)
-            input.mat("uLin", p.matrix.gl()); input.set("uCode", p.codeScale, p.codeAdd)
-            draw(input, uv)
-        } }
-        for (i in 0 until count) {
-            val g = nodes[i].let { it.copy(look = Look.LOG, lut = "", lutMix = 1f, lutSLog3 = false) } // the look is not part of a node's picture
-            val shown = if (i == nodes.size - 1) matte else -1
-            if (!g.neutral) at = at.let { b -> step(steps, i + 1, b, listOf(g, shown, crop), w, h) { st, uv -> node(st, b, g, w / crop[2] / (h / crop[3]), crop, shown, uv, 0) } }
+    /** Works out what the graph needs at one size, before anything is drawn. */
+    private inner class Plan(val recipe: Recipe, val w: Int, val h: Int, val rotation: Int, val crop: List<Float>, chain: Int) {
+        val passes = chains[chain]
+        /** What this plan uses of the remembered passes. */
+        private val used = HashMap<String, Stage?>()
+        private val stages = HashMap<String, Stage>()
+
+        private fun pass(name: String, inputs: List<Stage>, what: List<Any?>, draw: (Step) -> Unit): Stage {
+            used[name]?.let { return it }
+            val s = passes.steps.getOrPut(name, ::Step)
+            val from = listOf(inputs.map { it.stamp }, what, w, h)
+            val same = s.from == from
+            if (!same) { s.from = from; s.stamp = ++stamps }
+            return Stage(s, s.stamp, inputs, same, draw = draw).also { used[name] = it }
         }
-        return at
+
+        private fun uv(s: Stage) = uv(false, s.rotation, s.crop)
+
+        private val begin: Stage = run {
+            val s = passes.steps.getOrPut("source", ::Step)
+            used["source"] = null
+            val from = listOf(frame, rotation, crop)
+            val same = s.from == from
+            if (!same) { s.from = from; s.stamp = ++stamps }
+            val first = Stage(null, s.stamp, emptyList(), same, rotation, crop)
+            val f = recipe.seen
+            convert("input", first, f.log, recipe.start, if (f.expanded) 1023f / 876f else 1f, if (f.expanded) -64f / 876f else 0f)
+        }
+
+        /** From one color space to another. */
+        private fun convert(name: String, b: Stage, from: Log, to: Log, scale: Float = 1f, add: Float = 0f): Stage {
+            val home = Log.SLOG3_CINE
+            if (from == to && scale == 1f) return b
+            return pass(name, listOf(b), listOf(from, to, scale)) {
+                val p = shared.space
+                GL.glUseProgram(p.id)
+                transfer(from, 3); transfer(to, 1); texture(0, GL.GL_TEXTURE_2D, b.texture)
+                p.set("uTex", 0); p.set("uTransfer", 3); p.set("uInto", 1); p.set("uCode", scale, add)
+                val out = if (from == to || to == home) 0 else if (to == Log.REC709_DISPLAY) 2 else 1
+                p.set("uFrom", if (from == to) (if (to == home) 1 else 0) else if (from != home) 1 else if (out == 1) 2 else 0); p.set("uTo", out)
+                p.mat("uLin", from.gamut.to(if (out == 1) to.gamut else home.gamut).gl())
+                draw(p, uv(b))
+            }
+        }
+
+        /** A stage that has the target's size, for passes that read several pictures. */
+        private fun flat(s: Stage) = if (s.step != null) s else pass("flat", listOf(s), emptyList()) {
+            GL.glUseProgram(shared.same.id); texture(0, GL.GL_TEXTURE_2D, s.texture); shared.same.set("uTex", 0); draw(shared.same, uv(s))
+        }
+
+        private val before get() = { id: String -> stages[id] ?: begin }
+
+        fun grade(n: Node, b: Stage, matte: Int = -1, stage: Int = 0, name: String = n.id): Stage {
+            val key = n.outside?.let { o -> recipe.nodes.first { it.id == o }.let { k -> if (k.grade.layers.isEmpty() && k.outside == null) null else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on } ?: k.id) } }
+            // Without any mask there is nothing outside it either.
+            if (n.outside != null && key == null) return b
+            val space = recipe.spaces.getValue(n.id)
+            return pass(name, listOfNotNull(b, key), listOf(n.grade, n.limit, n.strength, space, matte, stage, crop)) { st -> node(st, b.texture, key?.texture ?: 0, n, space, w / crop[2] / (h / crop[3]), crop, matte, uv(b), stage) }
+        }
+
+        private fun mix(n: Node): Stage {
+            val source = splits.getValue(n.id)
+            val on = n.inputs.filterIndexed { i, id -> i == 0 || n.on && id != source && recipe.nodes.first { it.id == id }.let { it.on && !(it.tool == Tool.GRADE && it.grade.neutral) } }
+            var at = before(on[0])
+            for ((i, id) in on.withIndex()) {
+                if (i == 0) continue
+                val under = flat(at); val top = flat(before(id))
+                if (n.tool == Tool.PARALLEL) {
+                    val base = flat(before(source))
+                    if (top === base) continue
+                    at = if (under === base) top else pass("${n.id}/$i", listOf(under, top, base), listOf(n.tool)) {
+                        val p = shared.parallel
+                        GL.glUseProgram(p.id)
+                        texture(0, GL.GL_TEXTURE_2D, top.texture); texture(1, GL.GL_TEXTURE_2D, under.texture); texture(2, GL.GL_TEXTURE_2D, base.texture)
+                        p.set("uTex", 0); p.set("uUnder", 1); p.set("uBase", 2)
+                        draw(p)
+                    }
+                } else {
+                    val masked = recipe.nodes.first { it.id == id }.masked
+                    at = pass("${n.id}/$i", listOf(under, top), listOf(n.tool, masked, n.blend)) {
+                        val p = shared.layer
+                        GL.glUseProgram(p.id)
+                        texture(0, GL.GL_TEXTURE_2D, top.texture); texture(1, GL.GL_TEXTURE_2D, under.texture)
+                        p.set("uTex", 0); p.set("uUnder", 1); p.set("uMasked", if (masked) 1 else 0); p.set("uMode", n.blend.ordinal)
+                        draw(p)
+                    }
+                }
+            }
+            return at
+        }
+
+        private val splits by lazy { recipe.nodes.sourceOf() }
+
+        /** The picture that reaches the node [until], or the one that leaves the graph. */
+        fun run(until: String? = null): Stage {
+            for (n in recipe.nodes) {
+                val b = before(n.inputs[0])
+                if (n.id == until) return b
+                stages[n.id] = when {
+                    n.mixer -> mix(n)
+                    !n.on || n.strength == 0f -> b
+                    n.tool == Tool.SPACE -> convert(n.id, b, n.from, n.to)
+                    n.grade.neutral -> b
+                    else -> grade(n, b)
+                }
+            }
+            return recipe.nodes.lastOrNull()?.let { stages[it.id] } ?: begin
+        }
+
+        /** The result in the space that the output starts from. */
+        fun finished(): Stage = run().let { if (recipe.out.look == Look.LOG) it else convert("out", it, recipe.end, Log.SLOG3_CINE) }
+
+        /** Where the mask [layer] of a node works. */
+        fun matte(id: String, layer: Int): Stage? = recipe.nodes.firstOrNull { it.id == id }?.let { grade(it, before(it.inputs[0]), layer, 3, "matte") }
+
+        /** Draws what [ends] need, and lets go of pictures that nothing needs any more. */
+        fun draw(ends: List<Stage>) {
+            // The loaded frame is read at another size or 1:1. That is the same for every pass here.
+            val s = source!!
+            smooth(s, crop != WHOLE || if (rotation % 180 == 0) s.width != w || s.height != h else s.width != h || s.height != w)
+            passes.spare.removeAll { t -> (t.width != w || t.height != h).also { if (it) t.release() } }
+            val order = ArrayList<Stage>(); val seen = HashSet<Stage>(); val kept = HashSet<Step>()
+            fun visit(x: Stage) {
+                val step = x.step ?: return
+                x.uses++
+                if (!seen.add(x)) return
+                if (step.made == x.stamp && step.picture != null) return
+                x.inputs.forEach(::visit)
+                // What did not change but feeds something that did is what the next move of the same control starts from.
+                if (!x.fresh) x.inputs.forEach { i -> if (i.fresh && i.step != null) kept += i.step }
+                order += x
+            }
+            ends.forEach(::visit)
+            passes.steps.entries.removeAll { (n, step) -> (n !in used).also { gone -> if (gone) { give(step); if (step.curves != 0) GL.glDeleteTextures(1, intArrayOf(step.curves), 0) } } }
+            // Out of date pictures go first, then those that no pass left to draw will read.
+            for (step in passes.steps.values) if (step.picture != null && step.made != step.stamp) give(step)
+            for (x in order) {
+                val step = x.step!!
+                val t = passes.spare.removeLastOrNull() ?: Target(w, h, GL.GL_RGBA32F)
+                t.bind()
+                step.picture = t
+                x.draw(step)
+                drawn++
+                step.made = x.stamp
+                x.inputs.forEach { it.uses-- }
+                val busy = seen.filter { it.uses > 0 }.mapTo(HashSet()) { it.step }
+                passes.steps.values.filter { it.picture != null && it !in busy && it !in kept && it !== step }.sortedBy { it.made }.dropLast(keep).forEach(::give)
+            }
+        }
+
+        /** Frees a pass's picture for the next one. Their number stays small, because every pass takes a free one first. */
+        private fun give(s: Step) { val t = s.picture ?: return; s.picture = null; if (t.width == w && t.height == h) passes.spare += t else t.release() }
     }
 
     /** Blends between pixels only when the size changes. At 1:1 even a tiny weight would let neighbours leak in. */
@@ -286,25 +431,30 @@ class Renderer(with: Renderer? = null) {
         for (k in intArrayOf(GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER)) GL.glTexParameteri(GL.GL_TEXTURE_2D, k, if (on) GL.GL_LINEAR else GL.GL_NEAREST)
     }
 
-    private fun node(st: Step, from: Stage, g: Grade, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, stage: Int) {
+    private fun node(st: Step, from: Int, key: Int, n: Node, space: Log, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, stage: Int) {
+        val g = n.grade
         if (st.curves == 0) {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             st.curves = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
             GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA32F, GradeParams.CURVE_SIZE, 2)
         }
         texture(1, GL.GL_TEXTURE_2D, st.curves)
-        if (st.grade != g) {
-            st.grade = g
-            st.params = GradeParams(g).also {
-                GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
-                GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, GradeParams.CURVE_SIZE, 2, GL.GL_RGBA, GL.GL_FLOAT, (it.curves + it.hue).direct())
-            }
+        val old = st.loaded
+        if (old != g || st.params!!.space != space) st.params = GradeParams(g, space).also {
+            if (old != null && old.curves == g.curves && old.hueCurves == g.hueCurves) return@also
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, GradeParams.CURVE_SIZE, 2, GL.GL_RGBA, GL.GL_FLOAT, (it.curves + it.hue).direct())
         }
+        st.loaded = g
         val p = st.params!!
-        texture(0, GL.GL_TEXTURE_2D, from.texture)
+        texture(0, GL.GL_TEXTURE_2D, from)
+        val own = space != Log.SLOG3_CINE
+        if (key != 0) texture(2, GL.GL_TEXTURE_2D, key)
+        if (own) transfer(space, 3)
         GL.glUseProgram(node.id)
         with(node) {
-            set("uTex", 0); set("uCurves", 1)
+            set("uTex", 0); set("uCurves", 1); set("uKey", 2); set("uTransfer", 3)
+            set("uOwn", if (own) 1 else 0); set("uBlack", p.black); set("uStrength", n.strength); set("uLimit", if (n.limit) 1 else 0); set("uOutside", if (key != 0) 1 else 0)
             mat("uLin", p.lin.gl()); set("uBalance", if (p.linOn) 1 else 0)
             set("uLift", *p.lift); set("uGamma", *p.gamma); set("uGain", *p.gain); set("uOffset", *p.offset)
             set("uContrast", p.contrast); set("uPivot", p.pivot); set("uSaturation", p.saturation)
@@ -329,39 +479,41 @@ class Renderer(with: Renderer? = null) {
         return f(w, h).also { GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, to); GL.glViewport(x, y, w, h) }
     }
 
-    /** The graded picture last drawn, waiting for its look. */
+    /** The graded picture last drawn, waiting for its output, and the mask to show with it. */
     private var graded: Stage? = null
+    private var masked: Stage? = null
 
-    /** Draw the loaded frame through the grade into the bound target. The passes run at that target's size. */
+    /** Draw the loaded frame through a recipe into the bound target. The passes run at that target's size. */
     fun grade(
-        nodes: List<Grade>, footage: Footage, cube: Cube?, dither: Float, toSurface: Boolean = true, rotation: Int = 0,
-        /** Layer of the last node whose mask to show by dimming everything outside it, or -1. */
-        matte: Int = -1,
+        recipe: Recipe, dither: Float, toSurface: Boolean = true, rotation: Int = 0,
+        /** A node and which of its masks to show, by dimming everything outside it. */
+        matte: Pair<String, Int>? = null,
         /** The part of the picture to show, as left, top, width and height between 0 and 1. */
         crop: List<Float> = WHOLE,
         /** 1 for a second picture of the same frame, such as the scopes' while zoomed in. */
         chain: Int = 0,
     ) {
         if (source == null) return
-        graded = keepingTarget { w, h -> run(nodes, nodes.size, footage.seenAs(nodes.last().look), w, h, rotation, matte, crop, chain) }
-        again(nodes, footage, cube, dither, toSurface, matte >= 0)
+        keepingTarget { w, h -> with(Plan(recipe, w, h, rotation, crop, chain)) {
+            graded = finished(); masked = matte?.let { (n, l) -> matte(n, l) }
+            draw(listOfNotNull(graded, masked))
+        } }
+        again(recipe, dither, toSurface)
     }
 
-    fun grade(g: Grade, footage: Footage, cube: Cube?, dither: Float, toSurface: Boolean = true, rotation: Int = 0, matte: Int = -1) =
-        grade(listOf(g), footage, cube, dither, toSurface, rotation, matte)
-
-    /** Draw the picture that [grade] just made into another target, such as the scopes'. Only the look runs again. */
-    fun again(nodes: List<Grade>, footage: Footage, cube: Cube?, dither: Float, toSurface: Boolean, matte: Boolean = false) {
+    /** Draw the picture that [grade] just made into another target, such as the scopes'. Only the output runs again. */
+    fun again(recipe: Recipe, dither: Float, toSurface: Boolean) {
         val s = graded ?: return
-        val g = nodes.last()
-        val look = if (g.look == Look.LUT && cube == null) Look.REC709 else g.look
-        transfer(footage.log, 3); lut(cube, 2); texture(0, GL.GL_TEXTURE_2D, s.texture)
+        val out = recipe.out; val cube = recipe.cube; val log = recipe.seen.log
+        val look = if (out.look == Look.LUT && cube == null) Look.REC709 else out.look
+        transfer(log, 3); lut(cube, 2); texture(0, GL.GL_TEXTURE_2D, s.texture)
+        masked?.let { texture(1, GL.GL_TEXTURE_2D, it.texture) }
         GL.glUseProgram(output.id)
         with(output) {
-            set("uTex", 0); set("uLut", 2); set("uTransfer", 3)
+            set("uTex", 0); set("uMatteTex", 1); set("uLut", 2); set("uTransfer", 3)
             set("uLutMin", *(cube?.min ?: FloatArray(3))); set("uLutMax", *(cube?.max ?: floatArrayOf(1f, 1f, 1f)))
-            mat("uToLut", Gamut.S_GAMUT3_CINE.to(footage.log.gamut).gl()); set("uLutOwn", if (g.lutSLog3) 0 else 1)
-            set("uLutMix", g.lutMix); set("uDither", dither); set("uLook", look.ordinal); set("uMatte", if (matte) 1 else 0)
+            mat("uToLut", Gamut.S_GAMUT3_CINE.to(log.gamut).gl()); set("uLutOwn", if (out.lutSLog3) 0 else 1)
+            set("uLutMix", out.lutMix); set("uDither", dither); set("uLook", look.ordinal); set("uMatte", if (masked != null) 1 else 0)
         }
         draw(output, uv(toSurface, s.rotation, s.crop))
         drawn++
@@ -369,12 +521,51 @@ class Renderer(with: Renderer? = null) {
 
     private val picker = Step()
 
-    /** Draw hue, saturation and brightness as the masks of node [k] see them, for picking a colour. [plain] gives the S-Log3 codes that reach the node instead. */
-    fun pick(nodes: List<Grade>, k: Int, footage: Footage, rotation: Int, plain: Boolean = false) {
+    /** Draw hue, saturation and brightness as the masks of the node [id] see them, for picking a colour. [plain] gives the codes that reach the node instead. */
+    fun pick(recipe: Recipe, id: String, rotation: Int, plain: Boolean = false) {
         if (source == null) return
+        val n = recipe.nodes.first { it.id == id }
         val (w, h) = keepingTarget { w, h -> w to h }
-        val before = keepingTarget { _, _ -> run(nodes, k, footage.seenAs(nodes.last().look), w, h, rotation, -1, WHOLE, 1) }
-        node(picker, before, nodes[k], w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), if (plain) 2 else 1)
+        val before = keepingTarget { _, _ -> with(Plan(recipe, w, h, rotation, WHOLE, 1)) { run(id).also { draw(listOf(it)) } } }
+        node(picker, before.texture, 0, n, recipe.spaces.getValue(id), w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), if (plain) 2 else 1)
+    }
+
+    /** Draw the camera's own codes, turned the way the picture is seen. */
+    fun raw(rotation: Int) {
+        val s = source ?: return
+        smooth(s, true)
+        GL.glUseProgram(shared.same.id); shared.same.set("uTex", 0)
+        draw(shared.same, uv(false, rotation))
+    }
+
+    /**
+     * What a recipe does to every color, as a table of [n] steps a side for other apps. It takes the codes of the
+     * recipe's own recording type and gives the finished picture. Areas are left out: see [forTable].
+     */
+    fun table(recipe: Recipe, n: Int): Cube {
+        sourceOf(n * n, n)
+        val f = FloatArray(n * n * n * 4) { val i = it / 4; when (it % 4) { 0 -> i % (n * n) % n; 1 -> i / (n * n); 2 -> i % (n * n) / n; else -> n - 1 }.toFloat() / (n - 1) }
+        texture(0, GL.GL_TEXTURE_2D, source!!.texture)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, n * n, n, GL.GL_RGBA, GL.GL_FLOAT, f.direct())
+        val t = Target(n * n, n, GL.GL_RGBA32F)
+        t.bind()
+        grade(recipe.forTable(), 0f, toSurface = false)
+        val out = ByteBuffer.allocateDirect(f.size * 4).order(ByteOrder.nativeOrder())
+        GL.glReadPixels(0, 0, n * n, n, GL.GL_RGBA, GL.GL_FLOAT, out)
+        t.release()
+        out.asFloatBuffer().get(f)
+        // Green runs down the picture and blue across its tiles.
+        return Cube(n, FloatArray(3), FloatArray(3) { 1f }, FloatArray(n * n * n * 3) { val i = it / 3; f[((i / n % n) * n * n + i / (n * n) * n + i % n) * 4 + it % 3] })
+    }
+
+    /** Lets the graphics memory go. */
+    fun release() {
+        source?.release(); source = null; graded = null; masked = null
+        for (c in chains) { c.steps.values.forEach { it.picture?.release(); if (it.curves != 0) GL.glDeleteTextures(1, intArrayOf(it.curves), 0) }; c.spare.forEach { it.release() }; c.steps.clear(); c.spare.clear() }
+        if (picker.curves != 0) GL.glDeleteTextures(1, intArrayOf(picker.curves), 0)
+        GL.glDeleteTextures(planes.size + tables.size + 1, planes + tables.values + lut, 0)
+        planes = IntArray(0); planesKey = ""; tables.clear(); lut = 0
     }
 
     /** Draw the loaded frame untouched (S-Log3 code values), used for proxies. */

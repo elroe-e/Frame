@@ -4,6 +4,10 @@ import java.io.InputStream
 
 /** A 3D LUT in Adobe/Resolve .cube form. Red changes fastest, which is also the order OpenGL wants. */
 class Cube(val size: Int, val min: FloatArray, val max: FloatArray, val rgb: FloatArray) {
+    /** The file as other apps read it. */
+    fun write(title: String): String = StringBuilder("TITLE \"${title.replace('"', ' ')}\"\nLUT_3D_SIZE $size\nDOMAIN_MIN ${min.joinToString(" ")}\nDOMAIN_MAX ${max.joinToString(" ")}\n").apply {
+        for (i in rgb.indices step 3) append("%.6f %.6f %.6f\n".format(java.util.Locale.ROOT, rgb[i], rgb[i + 1], rgb[i + 2])) }.toString()
+
     companion object {
         fun parse(input: InputStream): Cube {
             var size = 0

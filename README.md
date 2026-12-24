@@ -7,14 +7,14 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 ## How a picture travels
 
 1. FFmpeg decodes the camera file (10-bit 4:2:2 included) and `Renderer.load` turns it into the camera's code values.
-2. `Renderer.grade` runs a chain of passes: the input transform brings any recording type to S-Log3 / S-Gamut3.Cine, each node of the grade draws the next picture, and the last pass applies the Rec.709 look or a LUT. A pass runs again only when something before it changed. The pictures in between are 32-bit float, because half float drifted by more than one 10-bit code.
+2. `Renderer.grade` draws a `Recipe`, which `Timeline.recipe` puts together for one moment: the nodes of the clip, its group and the timeline, the working space and the output. The input transform brings any recording type to the working space (usually S-Log3 / S-Gamut3.Cine), each node draws the next picture, mixers bring branches together, and the last pass applies the Rec.709 output or a LUT. A pass runs again only when something before it changed, and pictures that nothing needs any more make room for the next. The pictures in between are 32-bit float, because half float drifted by more than one 10-bit code.
 3. `Log.kt` holds every recording type's published curve. The same passes feed the screen, the scopes and the exporter, so an export matches the preview.
 
 4:2:2 clips play from a 1080p 10-bit proxy that keeps the S-Log3 codes. Proxies are made on request, or automatically if switched on; without one, FFmpeg decodes the camera file on the processor and late frames are left out. Exports always read the original.
 
 ## The project
 
-`Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
+`color/Graph.kt` has the nodes and every way to change a graph, and `color/Anim.kt` the keyframes, for nodes now and for other settings later. `Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
 
 `MediaPage.kt` shows the pool. `Card.kt` reads folders and copies cards with checksums, and `SoundSync.kt` lines up two recordings by how their loudness rises and falls, which is exact to about 1/100 second. The camera files stay where they are.
 

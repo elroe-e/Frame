@@ -5,6 +5,12 @@ import app.frame.color.Grade
 import app.frame.color.Levels
 import app.frame.color.Look
 import app.frame.color.Log
+import app.frame.color.Cube
+import app.frame.color.Management
+import app.frame.color.Node
+import app.frame.color.Output
+import app.frame.color.Recipe
+import app.frame.color.chain
 import app.frame.media.VideoInfo
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,6 +38,8 @@ data class Media(
     val markIn: Long = -1, val markOut: Long = -1,
     /** Goes to the end of the timeline as soon as its length is known. */
     val place: Boolean = false,
+    /** Grades that every piece of this clip can share. */
+    val grades: List<Version> = emptyList(),
 ) {
     /** The phone cannot play the camera file smoothly, and there is no proxy. */
     val bare get() = !ready && !soundOnly && info != null && error == null
@@ -41,14 +49,20 @@ data class Media(
     val footage get() = Footage(log, levels, info?.fullRange == false)
 }
 
-/** One step of a clip's grade. */
-data class Node(val id: String, val grade: Grade = Grade())
+/** A grade kept under a name: its nodes and its output, or null for the timeline's. */
+data class Version(val id: String, val name: String, val nodes: List<Node>, val out: Output? = null)
+
+/** Clips that are graded together: [pre] runs before each clip's own nodes and [post] after them. */
+data class Group(val id: String, val name: String, val pre: List<Node> = emptyList(), val post: List<Node> = emptyList())
+
+/** A picture kept for comparing, with the grade that made it. The picture itself is a file named after the [id]. */
+data class Still(val id: String, val name: String, val nodes: List<Node>, val out: Output)
 
 enum class Blend(val label: String) { NORMAL("Normal"), MULTIPLY("Multiply"), SCREEN("Screen"), OVERLAY("Overlay"), SOFT("Soft light"), ADD("Add"), DARKEN("Darken"), LIGHTEN("Lighten"), DIFFERENCE("Difference") }
 
 /**
  * A piece of a file on a track, from [startUs] of the timeline. [inUs] and [outUs] are times in the file. All times are whole
- * microseconds that stand for exact frames: see [Rate]. A picture's [nodes] run one after another. Pieces with the same
+ * microseconds that stand for exact frames: see [Rate]. A picture's [nodes] are the graph of its grade. Pieces with the same
  * [link], such as a clip's picture and its sound, are chosen, moved and cut together.
  */
 data class Segment(
@@ -57,14 +71,21 @@ data class Segment(
     val opacity: Float = 1f, val blend: Blend = Blend.NORMAL,
     /** Covers the whole frame and loses what sticks out, instead of showing all of the clip with bars. */
     val fill: Boolean = false,
+    /** What happens after the nodes, or null for what the timeline does. */
+    val out: Output? = null,
+    /** This piece's own grades, and which one [nodes] and [out] belong to. The one in use is only brought up to date here when another is chosen. */
+    val versions: List<Version> = emptyList(), val version: String? = null,
+    /** True when [version] is one of the clip's shared [Media.grades]. */
+    val shared: Boolean = false,
+    /** The timeline's [Group] this piece is in. */
+    val group: String? = null,
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
     val lengthUs get() = maxOf(0L, outUs - inUs)
     val endUs get() = startUs + lengthUs
-    /** The grade the controls work on, until there is a node editor to choose another. */
-    val grade get() = nodes[0].grade
-    fun with(g: Grade) = copy(nodes = listOf(nodes[0].copy(grade = g)) + nodes.drop(1))
+    /** The moment of the file that is on screen at a time of the timeline. Keys count from the start of the file. */
+    fun mediaTime(us: Long) = us - startUs + inUs
 }
 
 fun newId() = UUID.randomUUID().toString()
@@ -114,6 +135,9 @@ data class Marker(val id: String, val us: Long, val color: Int = 0, val note: St
 data class Timeline(
     val id: String, val name: String, val lanes: List<Lane>, val width: Int = 0, val height: Int = 0, val rate: Rate = Rate(25),
     val markers: List<Marker> = emptyList(),
+    val color: Management = Management(), val groups: List<Group> = emptyList(),
+    /** A grade over every picture of the timeline. Its keys count from the timeline's start. */
+    val nodes: List<Node> = emptyList(),
 ) {
     val video get() = lanes.filter { it.kind == Kind.VIDEO }
     val audio get() = lanes.filter { it.kind == Kind.AUDIO }
@@ -127,6 +151,16 @@ data class Timeline(
     fun map(f: (Segment) -> Segment) = copy(lanes = lanes.map { l -> l.copy(items = l.items.map(f)) })
     fun change(id: String?, f: (Segment) -> Segment) = map { if (it.id == id) f(it) else it }
 
+    /** Everything that makes the picture of a piece at one moment of the timeline. */
+    fun recipe(s: Segment, m: Media, us: Long, cube: (String) -> Cube?): Recipe {
+        val g = groups.firstOrNull { it.id == s.group }
+        val t = s.mediaTime(us)
+        val out = s.out ?: color.output
+        val nodes = if (g == null && nodes.isEmpty()) s.nodes.map { it.at(t) }
+            else chain("pre" to (g?.pre ?: emptyList()), "" to s.nodes.map { it.at(t) }, "post" to (g?.post ?: emptyList()), "all" to nodes.map { it.at(us) })
+        return Recipe(nodes, m.footage, out, if (out.look == Look.LUT) cube(out.lut) else null, color.working)
+    }
+
     companion object {
         fun empty(id: String, name: String) = Timeline(id, name, listOf(Lane("v1", target = true), Lane("a1", Kind.AUDIO, target = true)))
     }
@@ -134,7 +168,7 @@ data class Timeline(
 
 /** Everything a project file holds. It never changes: every edit makes a new one that shares whatever stayed the same. */
 data class Document(val media: List<Media> = emptyList(), val timelines: List<Timeline> = listOf(Timeline.empty("1", "Timeline 1")), val open: String = timelines[0].id,
-    val bins: List<Bin> = emptyList()) {
+    val bins: List<Bin> = emptyList(), val stills: List<Still> = emptyList()) {
     val timeline get() = timelines.first { it.id == open }
     /** The bottom picture lane of the open timeline. */
     val segments get() = timeline.video.first().items
@@ -163,6 +197,40 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
         return withTimeline(t.copy(lanes = listOf(t.lanes[0].copy(items = v), t.lanes[1].copy(items = a))))
     }
     fun withMedia(id: String, f: (Media) -> Media) = copy(media = media.map { if (it.id == id) f(it) else it })
+
+    /** Keeps the grade of a piece in the version it belongs to. Every piece that uses a shared version changes with it. */
+    fun synced(id: String): Document {
+        val s = timeline[id]?.takeIf { it.version != null } ?: return this
+        fun List<Version>.with() = map { if (it.id == s.version) it.copy(nodes = s.nodes, out = s.out) else it }
+        if (!s.shared) return withTimeline(timeline.change(id) { it.copy(versions = it.versions.with()) })
+        return withMedia(s.media) { it.copy(grades = it.grades.with()) }.copy(timelines = timelines.map { t -> t.map { if (it.shared && it.media == s.media && it.version == s.version) it.copy(nodes = s.nodes, out = s.out) else it } })
+    }
+
+    /** Starts a new version from the grade as it is, for this piece alone or for all pieces of the clip that choose it. */
+    fun newVersion(id: String, name: String, share: Boolean, version: String): Document {
+        var d = synced(id)
+        // The first grade of a piece only becomes a version once there is a second one.
+        val s = (d.timeline[id] ?: return this).let { if (it.version != null) it else it.copy(versions = listOf(Version("1", "Version 1", it.nodes, it.out)), version = "1") }
+        val v = Version(version, name, s.nodes, s.out)
+        if (share) d = d.withMedia(s.media) { it.copy(grades = it.grades + v) }
+        return d.withTimeline(d.timeline.change(id) { s.copy(version = version, shared = share, versions = if (share) s.versions else s.versions + v) })
+    }
+
+    fun useVersion(id: String, version: String, share: Boolean): Document {
+        val d = synced(id)
+        val s = d.timeline[id] ?: return this
+        val v = (if (share) d[s.media]!!.grades else s.versions).firstOrNull { it.id == version } ?: return this
+        return d.withTimeline(d.timeline.change(id) { it.copy(nodes = v.nodes, out = v.out, version = v.id, shared = share) })
+    }
+
+    /** Forgets a version that is not in use here. Other pieces that used a shared one keep its grade as their own. */
+    fun dropVersion(id: String, version: String, share: Boolean): Document {
+        val s = timeline[id] ?: return this
+        if (s.version == version && s.shared == share) return this
+        if (!share) return withTimeline(timeline.change(id) { it.copy(versions = it.versions.filter { v -> v.id != version }) })
+        return withMedia(s.media) { it.copy(grades = it.grades.filter { v -> v.id != version }) }.copy(timelines = timelines.map { t -> t.map {
+            if (it.shared && it.media == s.media && it.version == version) it.copy(shared = false, version = null, versions = emptyList()) else it } })
+    }
     fun without(id: String) = copy(media = media.filter { it.id != id })
     fun used() = timelines.flatMap { t -> t.items.map { it.media } }.toSet()
 
@@ -189,23 +257,31 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                 .put("proxy", c.proxy).put("ready", c.ready).put("error", c.error).put("log", c.log.name).put("levels", c.levels.name)
                 .put("soundOnly", c.soundOnly).put("notes", c.notes?.let { JSONObject(it) }).put("bin", c.bin).put("rating", c.rating).put("take", c.take.name)
                 .put("sound", c.sound?.let { JSONObject().put("media", it.media).put("offset", it.offsetUs) }).put("proxySide", c.proxySide)
-                .put("markIn", c.markIn).put("markOut", c.markOut).put("place", c.place)
+                .put("markIn", c.markIn).put("markOut", c.markOut).put("place", c.place).put("grades", json(c.grades))
         }))
+        .put("stills", JSONArray(stills.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out.toJson()) }))
         .put("bins", JSONArray(bins.map { b -> JSONObject().put("id", b.id).put("name", b.name).put("filter", b.filter?.let {
             JSONObject().put("text", it.text).put("rating", it.rating).put("take", it.take?.name).put("log", it.log?.name).put("unused", it.unused) }) }))
         .put("timelines", JSONArray(timelines.map { t -> JSONObject().put("id", t.id).put("name", t.name)
             .put("width", t.width).put("height", t.height).put("rate", t.rate.num).put("per", t.rate.den)
+            .put("working", t.color.working?.name).put("output", t.color.output.toJson()).put("nodes", graph(t.nodes))
+            .put("groups", JSONArray(t.groups.map { JSONObject().put("id", it.id).put("name", it.name).put("pre", graph(it.pre)).put("post", graph(it.post)) }))
             .put("markers", JSONArray(t.markers.map { JSONObject().put("id", it.id).put("at", it.us).put("color", it.color).put("note", it.note) }))
             .put("tracks", JSONArray(t.lanes.map { l ->
                 JSONObject().put("id", l.id).put("kind", l.kind.name).put("on", l.on).put("locked", l.locked).put("solo", l.solo).put("target", l.target).put("items", JSONArray(l.items.map {
                     JSONObject().put("id", it.id).put("media", it.media).put("start", it.startUs).put("in", it.inUs).put("out", it.outUs).put("volume", it.volume.toDouble())
                         .put("link", it.link).put("on", it.on).put("opacity", it.opacity.toDouble()).put("blend", it.blend.name).put("fill", it.fill)
-                        .put("nodes", JSONArray(it.nodes.map { n -> JSONObject().put("id", n.id).put("grade", n.grade.toJson()) }))
+                        .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group)
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 5
+        const val VERSION = 6
+
+        private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
+        private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
+        private fun graph(j: JSONArray?) = j?.map(Node::fromJson) ?: emptyList()
+        private fun versions(j: JSONArray?) = j?.map { Version(it.getString("id"), it.getString("name"), graph(it.getJSONArray("nodes")), it.optJSONObject("out")?.let(Output::fromJson)) } ?: emptyList()
 
         private fun <T> JSONArray.map(f: (JSONObject) -> T) = List(length()) { f(getJSONObject(it)) }
 
@@ -214,34 +290,44 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                 o.optBoolean("proxy"), o.optBoolean("ready"), o.optString("error").ifEmpty { null }, log, levels,
                 o.optBoolean("soundOnly"), o.optJSONObject("notes")?.let { n -> n.keys().asSequence().associateWith { n.getString(it) } }, o.optString("bin").ifEmpty { null }, o.optInt("rating"),
                 Take.valueOf(o.optString("take", "NONE")), o.optJSONObject("sound")?.let { SoundLink(it.getString("media"), it.getLong("offset")) }, o.optInt("proxySide", 1080),
-                o.optLong("markIn", -1), o.optLong("markOut", -1), o.optBoolean("place"))
+                o.optLong("markIn", -1), o.optLong("markOut", -1), o.optBoolean("place"), versions(o.optJSONArray("grades")))
 
         private fun bin(o: JSONObject) = Bin(o.getString("id"), o.getString("name"), o.optJSONObject("filter")?.let {
             Filter(it.optString("text"), it.optInt("rating"), it.optString("take").ifEmpty { null }?.let(Take::valueOf), it.optString("log").ifEmpty { null }?.let(Log::valueOf), it.optBoolean("unused")) })
 
         /** Reads any version Frame has ever written. App versions 0.1 and 0.2 did not number their files; format 2
          *  (0.3) had no media pool, and format 3 (0.4) one lane of pieces without places of their own. */
-        fun fromJson(j: JSONObject): Document = read(j).let { d -> if (j.optInt("version") >= 5) d else d.copy(timelines = d.timelines.map { t -> t.map { it.oldLook() } }) }
-
-        /** Until format 4 (0.5.1), REC709 meant today's FILMIC. Grades made with it keep it, and clips nobody graded get the new one. */
-        private fun Segment.oldLook() = if (nodes.all { it.grade.neutral }) this else copy(nodes = nodes.map { n -> if (n.grade.look == Look.REC709) n.copy(grade = n.grade.copy(look = Look.FILMIC)) else n })
-
-        private fun read(j: JSONObject): Document = when {
+        fun fromJson(j: JSONObject): Document = when {
             j.optInt("version") > VERSION -> throw IllegalArgumentException("This project was saved by a newer version of Frame.")
             j.has("clips") -> version01(j.getJSONArray("clips"))
             j.has("segments") -> Document(j.getJSONArray("media").map { media(it) }).waiting(j.getJSONArray("segments").map {
-                Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"), Grade.fromJson(it.getJSONObject("grade")), it.optDouble("volume", 1.0).toFloat()) })
-            else -> Document(j.getJSONArray("media").map { media(it) }, j.getJSONArray("timelines").map { t ->
-                Timeline(t.getString("id"), t.getString("name"), t.getJSONArray("tracks").map { l ->
-                    Lane(l.getString("id"), Kind.valueOf(l.getString("kind")), l.getJSONArray("items").map {
-                        Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"),
-                            it.getJSONArray("nodes").map { n -> Node(n.getString("id"), Grade.fromJson(n.getJSONObject("grade"))) }, it.getDouble("volume").toFloat(),
-                            it.optLong("start"), it.optString("link").ifEmpty { null }, it.optBoolean("on", true), it.optDouble("opacity", 1.0).toFloat(), Blend.valueOf(it.optString("blend", "NORMAL")), it.optBoolean("fill"))
-                    }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
-                }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
-                    t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList())
-            }, j.getString("open"), j.optJSONArray("bins")?.map(::bin) ?: emptyList()).let { d -> if (j.getInt("version") >= 4) d else d.waiting(d.segments) }
+                Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"), Grade.fromJson(it.getJSONObject("grade")), it.optDouble("volume", 1.0).toFloat())
+                    .copy(out = output(it.getJSONObject("grade"), 2)) })
+            else -> Document(j.getJSONArray("media").map { media(it) }, j.getJSONArray("timelines").map { t -> timeline(t, j.getInt("version")) }, j.getString("open"), j.optJSONArray("bins")?.map(::bin) ?: emptyList(),
+                j.optJSONArray("stills")?.map { Still(it.getString("id"), it.getString("name"), graph(it.getJSONArray("nodes")), Output.fromJson(it.getJSONObject("out"))) } ?: emptyList())
+                .let { d -> if (j.getInt("version") >= 4) d else d.waiting(d.segments) }
         }
+
+        private fun timeline(t: JSONObject, version: Int) = Timeline(t.getString("id"), t.getString("name"), t.getJSONArray("tracks").map { l ->
+            Lane(l.getString("id"), Kind.valueOf(l.getString("kind")), l.getJSONArray("items").map {
+                val nodes = it.getJSONArray("nodes")
+                Segment(it.getString("id"), it.getString("media"), it.getLong("in"), it.getLong("out"),
+                    if (version >= 6) graph(nodes) else nodes.map { n -> n }.let { l -> l.mapIndexed { i, n -> Node(n.getString("id"), Grade.fromJson(n.getJSONObject("grade")), listOf(if (i == 0) Node.START else l[i - 1].getString("id"))) } }, it.getDouble("volume").toFloat(),
+                    it.optLong("start"), it.optString("link").ifEmpty { null }, it.optBoolean("on", true), it.optDouble("opacity", 1.0).toFloat(), Blend.valueOf(it.optString("blend", "NORMAL")), it.optBoolean("fill"),
+                    if (version >= 6) it.optJSONObject("output")?.let(Output::fromJson) else output(nodes.getJSONObject(nodes.length() - 1).getJSONObject("grade"), version),
+                    versions(it.optJSONArray("versions")), it.optString("version").ifEmpty { null }, it.optBoolean("shared"), it.optString("group").ifEmpty { null })
+            }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
+        }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
+            t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),
+            if (version >= 6) Management(t.optString("working").ifEmpty { null }?.let(Log::valueOf), Output.fromJson(t.getJSONObject("output"))) else Management(),
+            t.optJSONArray("groups")?.map { Group(it.getString("id"), it.getString("name"), graph(it.getJSONArray("pre")), graph(it.getJSONArray("post"))) } ?: emptyList(), graph(t.optJSONArray("nodes")))
+
+        /**
+         * Until format 5 the output was a part of the grade. Null when it was the usual one, which the timeline has too.
+         * Until format 4 (0.5.1), REC709 meant today's FILMIC: grades made with it keep it, and clips nobody graded get the new one.
+         */
+        private fun output(grade: JSONObject, version: Int) = Output.fromJson(grade)
+            .let { if (version < 5 && it.look == Look.REC709 && !Grade.fromJson(grade).neutral) it.copy(look = Look.FILMIC) else it }.takeIf { it != Output() }
 
         /** Older timelines: pieces end to end, and perhaps some whose file had not been read yet. */
         private fun Document.waiting(l: List<Segment>): Document {
@@ -254,7 +340,8 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             val media = clips.map { val g = it.getJSONObject("grade")
                 media(it, if (g.optString("gamut") == "S_GAMUT3") Log.SLOG3 else Log.SLOG3_CINE, if (g.optBoolean("expandLevels")) Levels.EXPAND else Levels.AUTO) }
             return Document(media).waiting(clips.map { it }.zip(media) { o, m ->
-                Segment(m.id, m.id, 0, m.info?.durationUs ?: -1, Grade.fromJson(o.getJSONObject("grade")).copy(lutSLog3 = true)) })
+                val g = o.getJSONObject("grade")
+                Segment(m.id, m.id, 0, m.info?.durationUs ?: -1, Grade.fromJson(g)).copy(out = output(g, 1)?.let { if (it.look == Look.LUT) it.copy(lutSLog3 = true) else it }) })
         }
     }
 }

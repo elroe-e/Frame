@@ -2,6 +2,7 @@ package app.frame.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
@@ -9,9 +10,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.view.Surface
 import app.frame.Blend
-import app.frame.color.Cube
-import app.frame.color.Footage
-import app.frame.color.Grade
+import app.frame.color.Recipe
 import app.frame.color.YuvToCode
 import app.frame.gl.Renderer as Engine
 import app.frame.gl.Box
@@ -25,11 +24,19 @@ import java.nio.ByteBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
-/** How to draw one piece of the timeline. */
+/**
+ * How to draw one piece of the timeline. [recipe] gives its colors at a time of the timeline, and [timeOf] says which time a
+ * moment of its file stands for.
+ */
 class PieceView(
     val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
-    val footage: Footage, val nodes: List<Grade>, val cube: Cube?, val fill: Boolean, val opacity: Float, val blend: Blend,
+    val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long, val recipe: (Long) -> Recipe,
 )
+
+enum class Wipe(val label: String) { SIDE("Wipe sideways"), DOWN("Wipe down"), SPLIT("Side by side") }
+
+/** A still to look at together with the live picture: in front of the line at [at], or beside it. */
+data class Compare(val still: Bitmap, val how: Wipe = Wipe.SIDE, val at: Float = .5f)
 
 /** How far the picture is enlarged, and which point of it (0..1) sits in the middle. */
 data class Zoom(val scale: Float = 1f, val x: Float = .5f, val y: Float = .5f) {
@@ -64,7 +71,9 @@ class Preview(
 ) : GLSurfaceView(c), GLSurfaceView.Renderer {
     private class Slot { var tex = 0; var st: SurfaceTexture? = null; @Volatile var fresh = false; @Volatile var piece: String? = null
         /** The color engine of this slot, and whether it holds a frame, read in full or at 1080p. */
-        var r: Engine? = null; var has = false; var loaded = false; var fine = false }
+        var r: Engine? = null; var has = false; var loaded = false; var fine = false
+        /** The moment of the file that this frame shows. */
+        var mediaUs = 0L }
 
     /** Keeps the compiled programs for the slots. */
     private var r: Engine? = null
@@ -83,8 +92,15 @@ class Preview(
     @Volatile private var pieces: Map<String, PieceView> = emptyMap()
     @Volatile var zoom = Zoom()
         set(v) { field = v; requestRender() }
-    /** The piece whose mask to show, and which mask. */
-    @Volatile private var matte: Pair<String, Int>? = null
+    @Volatile var compare: Compare? = null
+        set(v) { field = v; requestRender() }
+    private var stillTexture = 0
+    private var stillOf: Bitmap? = null
+    /** The piece whose mask to show, the node it belongs to, and which mask. */
+    @Volatile private var matte: Triple<String, String, Int>? = null
+    /** The playhead while it stands still, or -1. A frame of the camera may start a little before it, and settings with keys should show what they are at the playhead. */
+    @Volatile var stillAt = -1L
+        set(v) { if (field != v) { field = v; requestRender() } }
 
     init {
         setEGLContextClientVersion(3)
@@ -95,7 +111,7 @@ class Preview(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>, matte: Pair<String, Int>?) {
+    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>, matte: Triple<String, String, Int>?) {
         pieces = p; this.canvas = canvas; this.matte = matte
         requestRender()
     }
@@ -117,7 +133,7 @@ class Preview(
         s.has = false
         // Half of 4K is plenty for the screen; a paused close-up reads the frame in full.
         (s.r ?: Engine(r).also { s.r = it }).load(f, yuv, maxOf(1, minOf(f.width, f.height) / 1080))
-        s.loaded = true; s.fine = true; s.piece = piece
+        s.loaded = true; s.fine = true; s.piece = piece; s.mediaUs = f.timeUs
         if (slot in shown) requestRender()
     }
 
@@ -135,13 +151,18 @@ class Preview(
     /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. Waits like [frame]. */
     fun still(piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() } }
 
-    /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks see them. [plain] gives the S-Log3 codes before the grade instead. */
-    fun pick(piece: String, x: Float, y: Float, plain: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
+    private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs))
+
+    /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
+    fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent
-        val r = slotOf(piece)?.r ?: return@queueEvent
+        val s = slotOf(piece) ?: return@queueEvent
+        val recipe = p.now(s)
+        val raw = node == app.frame.color.Node.START
+        if (!raw && recipe.nodes.none { it.id == node }) return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        r.pick(p.nodes, 0, p.footage, p.rotation, plain)
+        if (raw) s.r!!.raw(p.rotation) else s.r!!.pick(recipe, node, p.rotation, plain)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
@@ -157,7 +178,7 @@ class Preview(
             r = Engine()
             mixer = Compositor()
             small = Target(SW, SH, GLES30.GL_RGBA8)
-            picker = null
+            picker = null; stillTexture = 0; stillOf = null
         } catch (e: IllegalStateException) {
             r = null
             onError("This phone's graphics chip could not start the color engine: ${e.message}")
@@ -182,6 +203,7 @@ class Preview(
             s.fresh = false
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             s.st!!.updateTexImage()
+            s.mediaUs = s.st!!.timestamp / 1000
             s.has = true
         }
         if (s.has && (fresh || !s.loaded || (close && !s.fine))) {
@@ -195,31 +217,91 @@ class Preview(
         return s.loaded
     }
 
+    /** Hands over the picture in view as it is finished, without masks, or null when there is none. */
+    fun grab(done: (Bitmap?) -> Unit) = queueEvent {
+        val l = if (r == null) emptyList() else pictures(false, null)
+        if (l.isEmpty()) { post { done(null) }; return@queueEvent }
+        val (cw, ch) = canvas
+        val k = minOf(1f, 1280f / maxOf(cw, ch))
+        val w = (cw * k).toInt(); val h = (ch * k).toInt()
+        val t = Target(w, h, GLES30.GL_RGBA8)
+        t.bind()
+        mixer!!.draw(l, cw to ch, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, toSurface = false, chain = 1)
+        val b = ByteBuffer.allocateDirect(w * h * 4)
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
+        t.release()
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { it.copyPixelsFromBuffer(b) }
+        requestRender()
+        post { done(out) }
+    }
+
+    /** Works out a recipe as a table for other apps. */
+    fun table(recipe: Recipe, size: Int, done: (app.frame.color.Cube?) -> Unit) = queueEvent {
+        val cube = r?.let { e -> Engine(e).run { table(recipe, size).also { release() } } }
+        post { done(cube) }
+    }
+
+    private fun pictures(close: Boolean, matte: Triple<String, String, Int>?) = shown.mapNotNull { i ->
+        val s = slots[i]
+        val p = pieces[s.piece] ?: return@mapNotNull null
+        if (!take(s, p, close)) return@mapNotNull null
+        val turned = p.rotation % 180 != 0
+        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null)
+    }
+
+    /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */
+    private fun halves(w: Int, h: Int, c: Pair<Int, Int>): List<android.graphics.Rect> {
+        val across = minOf(w / 2f / c.first, h.toFloat() / c.second) >= minOf(w.toFloat() / c.first, h / 2f / c.second)
+        return if (across) listOf(android.graphics.Rect(0, 0, w / 2, h), android.graphics.Rect(w / 2, 0, w, h)) else listOf(android.graphics.Rect(0, 0, w, h / 2), android.graphics.Rect(0, h / 2, w, h))
+    }
+
+    private fun texture(b: Bitmap): Int {
+        if (stillOf === b) return stillTexture
+        if (stillTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(stillTexture), 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        stillTexture = newTexture(GLES30.GL_TEXTURE_2D, GLES30.GL_LINEAR); stillOf = b
+        val p = ByteBuffer.allocateDirect(b.width * b.height * 4); b.copyPixelsToBuffer(p); p.position(0)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, b.width, b.height)
+        GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, b.width, b.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, p)
+        return stillTexture
+    }
+
+    /** Aims at the part of [cell] that the enlarged picture covers. Gives the picture's place in there, or null if it is empty. */
+    private fun aim(z: Zoom, canvas: Pair<Int, Int>, cell: android.graphics.Rect): Box? {
+        val q = z.place(cell.width(), cell.height(), canvas).apply { offset(cell.left.toFloat(), cell.top.toFloat()) }
+        // Only the part in view is drawn, so looking closely costs no more than looking at the whole.
+        val left = maxOf(cell.left, q.left.toInt()); val top = maxOf(cell.top, q.top.toInt())
+        val right = minOf(cell.right, q.right.toInt()); val bottom = minOf(cell.bottom, q.bottom.toInt())
+        if (right <= left || bottom <= top) return null
+        GLES30.glViewport(left, viewH - bottom, right - left, bottom - top)
+        return if (z.scale == 1f) Box(0f, 0f, (right - left).toFloat(), (bottom - top).toFloat()) else Box(q.left - left, q.top - top, q.width(), q.height())
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         if (r == null) return
         val z = zoom
         val canvas = canvas
         val matte = matte
-        val l = shown.mapNotNull { i ->
-            val s = slots[i]
-            val p = pieces[s.piece] ?: return@mapNotNull null
-            if (!take(s, p, z.scale > 1.2f)) return@mapNotNull null
-            val turned = p.rotation % 180 != 0
-            Picture(s.r!!, p.nodes, p.footage, p.cube, p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second else -1)
-        }
+        val l = pictures(z.scale > 1.2f, matte)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         if (l.isEmpty()) return
-        val q = z.place(viewW, viewH, canvas)
-        // Only the part in view is drawn, so looking closely costs no more than looking at the whole.
-        val left = maxOf(0, q.left.toInt()); val top = maxOf(0, q.top.toInt())
-        val right = minOf(viewW, q.right.toInt()); val bottom = minOf(viewH, q.bottom.toInt())
-        if (right <= left || bottom <= top) return
-        GLES30.glViewport(left, viewH - bottom, right - left, bottom - top)
+        val c = compare
         val whole = z.scale == 1f
-        mixer!!.draw(l, canvas, if (whole) Box(0f, 0f, (right - left).toFloat(), (bottom - top).toFloat()) else Box(q.left - left, q.top - top, q.width(), q.height()), 1f / 1023, toSurface = true)
+        val cells = if (c?.how == Wipe.SPLIT) halves(viewW, viewH, canvas) else listOf(android.graphics.Rect(0, 0, viewW, viewH))
+        val at = aim(z, canvas, cells.last()) ?: return
+        mixer!!.draw(l, canvas, at, 1f / 1023, toSurface = true)
+        if (c != null) {
+            val t = texture(c.still)
+            // A still of another shape sits in the frame the way a clip would.
+            fun place(b: Box) = Compositor.place(c.still.width to c.still.height, canvas, false).let { Box(b.x + it.x * b.w, b.y + it.y * b.h, it.w * b.w, it.h * b.h) }
+            if (c.how == Wipe.SPLIT) aim(z, canvas, cells[0])?.let { b -> mixer!!.still(t, place(b), Box(0f, 0f, viewW.toFloat(), viewH.toFloat())) }
+            else mixer!!.still(t, place(at), if (c.how == Wipe.SIDE) Box(at.x, at.y, at.w * c.at, at.h) else Box(at.x, at.y, at.w, at.h * c.at))
+        }
         small!!.bind()
         // The scopes always measure the whole picture.
         if (whole) mixer!!.again(l, toSurface = false)

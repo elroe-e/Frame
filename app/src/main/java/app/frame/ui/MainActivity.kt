@@ -37,7 +37,6 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import app.frame.Media
-import app.frame.Node
 import app.frame.Project
 import app.frame.Blend
 import app.frame.Document
@@ -83,7 +82,12 @@ import app.frame.color.Layer
 import app.frame.color.Levels
 import app.frame.color.Log
 import app.frame.color.Look
+import app.frame.color.Management
+import app.frame.color.Node
+import app.frame.color.Output
+import app.frame.color.Recipe
 import app.frame.color.Shape
+import app.frame.color.Tool
 import app.frame.color.SLog3
 import app.frame.gl.Compositor
 import app.frame.media.Export
@@ -110,23 +114,25 @@ private enum class Page(val label: String, val icon: Int, val later: String = ""
 enum class Placing(val label: String, val done: String) { INSERT("Insert", "Inserted"), OVER("Overwrite", "Placed"), REPLACE("Replace", "Replaced"), TOP("On top", "Placed on top"), APPEND("Append", "Added") }
 
 class MainActivity : Activity() {
-    private lateinit var project: Project
+    internal lateinit var project: Project
+        private set
     /** The timeline as shown, which runs ahead of the saved one while a finger is dragging. */
-    private var line = Timeline.empty("", "")
+    internal var line = Timeline.empty("", "")
+        private set
     /** Pieces chosen on the Edit page. */
     private var chosen: Set<String> = emptySet()
     /** How the tools on the Edit page behave. */
     private var snapping = true
     private var linking = true
     private var rippling = true
-    private var posUs = 0L
+    internal var posUs = 0L
+        private set
     /** The pool clip being looked at on the Media page, in place of the timeline. */
     private var peek: String? = null
     /** Where the timeline was before that. */
     private var linePos = 0L
-    private var copied: Grade? = null
     private var page = Page.COLOR
-    private var tab = 0
+    private var tab = WHEELS
     private var channel = 0
     private var layerAt = 0
     private var showMask = false
@@ -147,9 +153,10 @@ class MainActivity : Activity() {
     private fun current(): Timeline {
         val m = project[peek] ?: return project.document.timeline
         val i = m.info ?: return Timeline.empty("peek", m.name)
-        val nodes = project.document.timeline.video.flatMap { it.items }.firstOrNull { it.media == m.id }?.nodes ?: listOf(Node("1"))
-        val s = Segment("peek ${m.id}", m.id, 0, i.durationUs, nodes)
-        return Timeline("peek", m.name, listOf(Lane("v1", items = listOf(s).filter { !m.soundOnly }), Lane("a1", Kind.AUDIO, listOf(s.copy(id = "peek a")).filter { m.hasSound })), m.shape.first, m.shape.second, Rate.of(i.fps))
+        val main = project.document.timeline
+        val used = main.video.flatMap { it.items }.firstOrNull { it.media == m.id }
+        val s = Segment("peek ${m.id}", m.id, 0, i.durationUs).copy(nodes = used?.nodes ?: listOf(Node("1")), out = used?.out, group = used?.group)
+        return Timeline("peek", m.name, listOf(Lane("v1", items = listOf(s).filter { !m.soundOnly }), Lane("a1", Kind.AUDIO, listOf(s.copy(id = "peek a")).filter { m.hasSound })), m.shape.first, m.shape.second, Rate.of(i.fps), color = main.color, groups = main.groups, nodes = main.nodes)
     }
 
     private fun openClip(id: String?) {
@@ -167,12 +174,17 @@ class MainActivity : Activity() {
     }
 
     /** The piece that the color controls work on: a chosen one if the playhead is on it, or else the topmost picture. */
-    private val seg: Segment? get() {
+    internal val seg: Segment? get() {
         val l = project.document.visible(posUs, line)
         return l.lastOrNull { it.id in chosen } ?: l.lastOrNull()
     }
-    private val media get() = project.of(seg)
-    private val grade get() = seg?.grade ?: Grade()
+    internal val media get() = project.of(seg)
+    private val grading by lazy { Grading(this) }
+    /** The settings of the chosen node at the playhead. */
+    private val grade get() = grading.grade
+    private val out get() = seg?.out ?: line.color.output
+    /** What makes the picture under the playhead, whatever the switches say. */
+    internal fun recipe(): Recipe? = seg?.let { s -> media?.let { line.recipe(s, it, posUs, project::cube) } }
 
     private lateinit var root: LinearLayout
     private lateinit var picture: LinearLayout
@@ -187,7 +199,8 @@ class MainActivity : Activity() {
     private lateinit var inspector: LinearLayout
     private lateinit var opacity: Slider
     private lateinit var views: List<TextView>
-    private lateinit var preview: Preview
+    internal lateinit var preview: Preview
+        private set
     private lateinit var viewer: Viewer
     private lateinit var zoomed: TextView
     private lateinit var shape: ShapeView
@@ -217,6 +230,7 @@ class MainActivity : Activity() {
     private lateinit var panel: FrameLayout
     private lateinit var wheels: List<WheelView>
     private lateinit var sliders: List<Pair<Slider, (Grade) -> Float>>
+    private lateinit var lutMix: Slider
     private lateinit var curve: CurveView
     private lateinit var curveTabs: List<TextView>
     private lateinit var lookPage: LinearLayout
@@ -355,9 +369,9 @@ class MainActivity : Activity() {
         }
 
         scopes = listOf(ScopeView(this, "Parade", "Waveform", "Histogram"), ScopeView(this, "Vectorscope"))
-        tabs = listOf("Wheels", "Adjust", "Curves", "Masks", "Look").mapIndexed { i, s ->
-            words(s, 13f).apply {
-                gravity = Gravity.CENTER
+        tabs = listOf("Nodes", "Wheels", "Adjust", "Curves", "Masks", "Look", "Gallery").mapIndexed { i, s ->
+            words(s, 12.5f).apply {
+                gravity = Gravity.CENTER; maxLines = 1
                 background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, shape(-1, 0))
                 setOnClickListener { openTab(i) }
             }
@@ -379,8 +393,8 @@ class MainActivity : Activity() {
             slider("Saturation", 0f, 2f, 1f, { "%.2f".format(it) }, { it.saturation }) { copy(saturation = it) },
             slider("Shadows", -1f, 1f, 0f, whole, { it.shadows }) { copy(shadows = it) },
             slider("Highlights", -1f, 1f, 0f, whole, { it.highlights }) { copy(highlights = it) },
-            slider("LUT strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }, { it.lutMix }) { copy(lutMix = it) },
         )
+        lutMix = Slider(this, "LUT strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> output(out.copy(lutMix = v), end) }
         curve = CurveView(this) { c, end ->
             change(if (channel < 4) grade.copy(curves = grade.curves.mapIndexed { i, o -> if (i == channel) c else o })
             else grade.copy(hueCurves = grade.hueCurves.mapIndexed { i, o -> if (i == channel - 4) c else o }), end)
@@ -427,6 +441,7 @@ class MainActivity : Activity() {
             }
             addView(scopeRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(118)))
             addView(row(*tabs.toTypedArray()).apply { tabs.forEach { it.layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f) } }, MATCH_PARENT, dp(44))
+            addView(grading.bar, MATCH_PARENT, dp(40))
             addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         deliverPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(13), dp(8), dp(13), dp(16)) }
@@ -455,8 +470,9 @@ class MainActivity : Activity() {
             }
         }.toTypedArray())
         tabPages = listOf(
+            ScrollView(this).apply { addView(grading.nodesPage) },
             WheelGrid(this).apply { wheels.forEach { addView(it) } },
-            ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(whiteButton, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(16), dp(8), dp(16), dp(4)) }); sliders.dropLast(1).forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) } }) },
+            ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(whiteButton, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(16), dp(8), dp(16), dp(4)) }); sliders.forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) } }) },
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 for (part in listOf(curveTabs.take(4), curveTabs.drop(4))) addView(row(*part.toTypedArray()).apply {
@@ -467,6 +483,7 @@ class MainActivity : Activity() {
             },
             ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(maskBar); addView(maskPage) }) },
             ScrollView(this).apply { addView(lookPage) },
+            ScrollView(this).apply { addView(grading.galleryPage) },
         )
         tabPages.forEach { panel.addView(it, MATCH_PARENT, MATCH_PARENT) }
 
@@ -482,12 +499,13 @@ class MainActivity : Activity() {
             addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)); addView(pageBar, MATCH_PARENT, dp(50))
         }
         setContentView(root)
-        openTab(0)
+        openTab(WHEELS)
         openPage(page)
     }
 
     /** Finds the temperature and tint from something in the picture that should be white or grey. */
-    private val whiteButton by lazy { button("Pick white") { forWhite = !(shape.picking && forWhite); shape.picking = forWhite; shape.asks = "Tap something white or grey"; show() } }
+    private val whiteButton by lazy { button("Pick white") { pickWhite(!(shape.picking && forWhite)) } }
+    internal fun pickWhite(on: Boolean) { grading.settle(); reading = false; forWhite = on; shape.picking = on; shape.asks = "Tap something white or grey"; show() }
     private var forWhite = false
     private lateinit var tabPages: List<View>
 
@@ -549,7 +567,7 @@ class MainActivity : Activity() {
         tool("Marker") { addMarker() }
         tool("+ Video track") { edit { addLane(Kind.VIDEO) } }
         tool("+ Audio track") { edit { addLane(Kind.AUDIO) } }
-        if (one != null) tool("Grade all like this") { gradeAll(one.grade) }
+        if (one != null) tool("Grade all like this") { gradeAll(one) }
         inspector.removeAllViews()
         if (a.isNotEmpty()) inspector.addView(volume, MATCH_PARENT, WRAP_CONTENT)
         if (v.isNotEmpty()) {
@@ -616,7 +634,7 @@ class MainActivity : Activity() {
         player?.seek(if (done || edge < 0) posUs else edge)
     }
 
-    private fun toast(s: String) = android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show()
+    internal fun toast(s: String) = android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show()
 
     /** One edit from a button. */
     private fun edit(f: Timeline.() -> Timeline) {
@@ -784,7 +802,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openTab(i: Int) {
+    internal fun openTab(i: Int) {
         tab = i
         tabs.forEachIndexed { k, t ->
             t.setTextColor(if (k == i) Ui.ACCENT else Ui.DIM)
@@ -792,13 +810,14 @@ class MainActivity : Activity() {
             t.isSelected = k == i
         }
         tabPages.forEachIndexed { k, p -> p.visibility = if (k == i) View.VISIBLE else View.GONE }
-        shape.picking = false
+        grading.bar.visibility = if (i < LOOK) View.VISIBLE else View.GONE
+        shape.picking = false; reading = false
         show()
     }
 
-    private fun section(s: String, to: LinearLayout = lookPage) = to.addView(words(s, 12f, Ui.DIM).apply { setPadding(0, dp(10), 0, dp(6)) })
+    internal fun section(s: String, to: LinearLayout = lookPage) = to.addView(words(s, 12f, Ui.DIM).apply { setPadding(0, dp(10), 0, dp(6)) })
 
-    private fun options(items: List<Triple<String, Boolean, () -> Unit>>, to: LinearLayout = lookPage, across: Int = 2) = items.chunked(across).forEach { pair ->
+    internal fun options(items: List<Triple<String, Boolean, () -> Unit>>, to: LinearLayout = lookPage, across: Int = 2) = items.chunked(across).forEach { pair ->
         to.addView(LinearLayout(this).apply {
             (pair + List(across - pair.size) { null }).forEach { o ->
                 val v = if (o == null) View(context) else button(o.first) { o.third() }.apply { mark(this, o.second); maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(6), 0, dp(6), 0); textSize = 13f }
@@ -811,35 +830,84 @@ class MainActivity : Activity() {
 
     private fun fillLook() {
         val luts = project.luts()
-        val m = media
-        val key = listOf(grade.look, grade.lut, grade.lutSLog3, m?.id, m?.log, m?.levels, luts)
+        val m = media; val s = seg; val o = out
+        if (lutMix.value != o.lutMix) lutMix.value = o.lutMix
+        val key = listOf(o.copy(lutMix = 1f), s?.id, s?.out == null, line.color, m?.id, m?.log, m?.levels, luts, reading && shape.picking, readout, tagsOf[m?.id])
         if (key == lookShown) return
         lookShown = key
         lookPage.removeAllViews()
+        fun wide(t: String, f: () -> Unit) = lookPage.addView(button(t) { f() }, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
+        fun note(t: String) = lookPage.addView(words(t, 12f, Ui.DIM).apply { setPadding(dp(3), dp(6), 0, 0) })
         if (m != null) {
             section("Recorded as")
-            lookPage.addView(button("${m.log.label}  ▾") { chooseLog(m) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(3), 0, dp(3), 0) })
-            lookPage.addView(words("Frame makes a first guess from the file. Change it if the picture looks far too flat or too harsh.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(6), 0, 0) })
+            wide("${m.log.label}  ▾") { chooseLog(m) }
+            note("Frame makes a first guess from the file. Change it if the picture looks far too flat or too harsh.")
         }
-        section("Output")
+        fun name(o: Output) = when (o.look) { Look.REC709 -> "Rec.709"; Look.FILMIC -> "Rec.709, before 0.5.2"; Look.LOG -> "No conversion"; Look.LUT -> o.lut }
+        section("Output of this clip")
         options(listOf(
-            Triple("Rec.709", grade.look == Look.REC709) { change(grade.copy(look = Look.REC709), true) },
-            Triple("Rec.709, before 0.5.2", grade.look == Look.FILMIC) { change(grade.copy(look = Look.FILMIC), true) },
-            Triple("S-Log3 (no conversion)", grade.look == Look.LOG) { change(grade.copy(look = Look.LOG), true) },
-        ) + luts.map { n -> Triple(n, grade.look == Look.LUT && grade.lut == n) { change(grade.copy(look = Look.LUT, lut = n), true) } }
+            Triple("As the timeline", s?.out == null) { output(null, true) },
+            Triple("Rec.709", s?.out?.look == Look.REC709) { output(Output(), true) },
+            Triple("Rec.709, before 0.5.2", s?.out?.look == Look.FILMIC) { output(Output(Look.FILMIC), true) },
+            Triple("No conversion", s?.out?.look == Look.LOG) { output(Output(Look.LOG), true) },
+        ) + luts.map { n -> Triple(n, s?.out?.look == Look.LUT && s.out.lut == n) { output(o.copy(look = Look.LUT, lut = n), true) } }
             + Triple("Import LUT…", false) { pick(PICK_LUT, "*/*", false) })
-        if (grade.look == Look.LUT) {
+        if (o.look == Look.LUT) {
             section("This LUT was made for")
             options(listOf(
-                Triple(m?.log?.label ?: "The clip's log", !grade.lutSLog3) { change(grade.copy(lutSLog3 = false), true) },
-                Triple("S-Log3 / S-Gamut3.Cine", grade.lutSLog3) { change(grade.copy(lutSLog3 = true), true) },
+                Triple(m?.log?.label ?: "The clip's log", !o.lutSLog3) { output(o.copy(lutSLog3 = false), true) },
+                Triple("S-Log3 / S-Gamut3.Cine", o.lutSLog3) { output(o.copy(lutSLog3 = true), true) },
             ))
-            lookPage.addView(sliders.last().first.also { (it.parent as? ViewGroup)?.removeView(it) }, MATCH_PARENT, WRAP_CONTENT)
+            lookPage.addView(lutMix.also { (it.parent as? ViewGroup)?.removeView(it) }, MATCH_PARENT, WRAP_CONTENT)
         }
+        section("The whole timeline")
+        wide("Nodes work in ${line.color.working?.label ?: "each clip's own colors"}  ▾") {
+            val all = listOf<Log?>(null) + (Log.choices - Log.REC709)
+            AlertDialog.Builder(this).setTitle("Nodes work in").setSingleChoiceItems(all.map { it?.label ?: "Each clip's own colors, no conversion" }.toTypedArray(), all.indexOf(line.color.working)) { d, i ->
+                // Without management the nodes do every conversion themselves.
+                val w = all[i]; apply(line.copy(color = Management(w, if (w == null) Output(Look.LOG) else if (line.color.working == null) Output() else line.color.output)), true); d.dismiss()
+            }.setNegativeButton("Cancel", null).show()
+        }
+        wide("Usual output: ${name(line.color.output)}  ▾") {
+            val all = listOf(Output(), Output(Look.FILMIC), Output(Look.LOG)) + luts.map { Output(Look.LUT, it) }
+            AlertDialog.Builder(this).setTitle("Usual output").setSingleChoiceItems(all.map(::name).toTypedArray(), all.indexOfFirst { it.look == line.color.output.look && it.lut == line.color.output.lut }) { d, i -> apply(line.copy(color = line.color.copy(output = all[i])), true); d.dismiss() }.setNegativeButton("Cancel", null).show()
+        }
+        note("Every clip is converted to the space the nodes work in. Changing it changes what existing grades look like.")
         if (m != null) {
             section("Levels")
             options(Levels.entries.map { l -> Triple(l.label, m.levels == l) { describe(m) { it.copy(levels = l) } } })
+            section("What the camera recorded")
+            options(listOf(Triple(if (reading && shape.picking) "Tap the picture…" else "Read a color", reading && shape.picking) {
+                reading = !(reading && shape.picking); shape.picking = reading; forWhite = false; shape.asks = "Tap the picture to read the camera's own values"; if (reading) readTags(m); show() }), across = 1)
+            readout?.let { lookPage.addView(words(it, 14f).apply { setPadding(dp(3), dp(6), 0, 0) }) }
+            note("In the file: " + (tagsOf[m.id] ?: "tap Read a color to see its color tags"))
         }
+    }
+
+    private fun output(o: Output?, done: Boolean) { seg?.let { s -> apply(line.change(s.id) { it.copy(out = o) }, done, s.id) } }
+
+    /** Shows the camera's own code values under a finger, before anything is done to them. */
+    private var reading = false
+    private var readout: String? = null
+    private val tagsOf = HashMap<String, String>()
+    private fun readTags(m: Media) {
+        if (m.id in tagsOf) return
+        reader.execute {
+            val t = runCatching { contentResolver.openFileDescriptor(Uri.parse(m.uri), "r")!!.use { fd -> FfmpegSource("", fd.fd).use { it.tags } } }.getOrElse { "could not be read" }
+            runOnUiThread { tagsOf[m.id] = t; if (!isDestroyed) show() }
+        }
+    }
+
+    /** [codes] are the camera's, from 0 to 1. */
+    internal fun read(codes: FloatArray) {
+        val (r, g, b) = codes.map { Math.round(it * 1023) }
+        val l = media?.log ?: Log.SLOG3_CINE
+        val stops = kotlin.math.log2((l.decode(codes[1].toDouble()) / .18).coerceAtLeast(1e-4))
+        val cast = if (maxOf(kotlin.math.abs(r - g), kotlin.math.abs(b - g)) <= 4) "neutral" else listOfNotNull(
+            if (kotlin.math.abs(r - g) > 4) "red ${if (r > g) "+" else "−"}${kotlin.math.abs(r - g)}" else null, if (kotlin.math.abs(b - g) > 4) "blue ${if (b > g) "+" else "−"}${kotlin.math.abs(b - g)}" else null).joinToString(", ") + " against green"
+        shape.asks = "R $r  G $g  B $b   $cast"
+        readout = "R $r  G $g  B $b, of 1023\n${cast.replaceFirstChar { it.uppercase() }}. ${"%+.1f".format(stops)} stops from mid grey."
+        show()
     }
 
     private fun chooseLog(m: Media) = AlertDialog.Builder(this).setTitle("Recorded as")
@@ -861,7 +929,7 @@ class MainActivity : Activity() {
             if (maskWheel.value != l.push) maskWheel.value = l.push
         }
         mark(whiteButton, shape.picking && forWhite)
-        shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full) l else null
+        shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
         placeShape()
         val key = listOf(g.layers.size, layerAt, l?.key, l?.shape, l?.invert, showMask, shape.picking)
         if (key == maskShown) return
@@ -877,7 +945,7 @@ class MainActivity : Activity() {
         options(Shape.entries.map { s -> Triple(s.label, l.shape == s) { layer(true) { it.copy(shape = s) } } }, maskBar)
         section("Color", maskBar)
         options(listOf(
-            Triple(if (shape.picking && !forWhite) "Tap the picture…" else "Pick a color", shape.picking && !forWhite) { shape.picking = !shape.picking || forWhite; forWhite = false; shape.asks = "Tap a color in the picture"; show() },
+            Triple(if (shape.picking && !forWhite) "Tap the picture…" else "Pick a color", shape.picking && !forWhite) { reading = false; shape.picking = !shape.picking || forWhite; forWhite = false; shape.asks = "Tap a color in the picture"; show() },
             Triple("Limit to that color", l.key) { layer(true) { it.copy(key = !it.key) } },
             Triple("Show mask", showMask) { showMask = !showMask; show() },
             Triple("Invert", l.invert) { layer(true) { it.copy(invert = !it.invert) } },
@@ -893,6 +961,12 @@ class MainActivity : Activity() {
     }
 
     private fun zoomBy(by: Float, x: Float, y: Float, dx: Float, dy: Float) {
+        val c = preview.compare
+        if (by == 1f && c != null && c.how != Wipe.SPLIT) { // one finger moves the line
+            val f = preview.zoom.place(viewer.width, viewer.height, viewSize())
+            preview.compare = c.copy(at = (c.at + if (c.how == Wipe.SIDE) dx / f.width() else dy / f.height()).coerceIn(0f, 1f))
+            return
+        }
         if (line.items.isNotEmpty()) zoomTo(preview.zoom.change(by, x, y, dx, dy, viewer.width, viewer.height, viewSize()))
     }
 
@@ -938,15 +1012,22 @@ class MainActivity : Activity() {
     }
     private var detailShown: Pair<String, Long>? = null
 
-    private fun picked(x: Float, y: Float) = if (forWhite) preview.pick(seg?.id ?: "", x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", x, y) { (h, s, v) ->
+    /** Lays a still over the picture, or takes it away. */
+    internal fun comparing(c: Compare?) { preview.compare = c; show() }
+
+    private fun picked(x: Float, y: Float) = if (reading) preview.pick(seg?.id ?: "", Node.START, x, y, plain = true) { read(it) } else if (forWhite) preview.pick(seg?.id ?: "", nodePath(), x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", nodePath(), x, y) { (h, s, v) ->
         shape.picking = false
         layer(true) { it.copy(key = true, hue = h, hueWidth = .05f, satLo = (s * .5f).coerceIn(0f, 1f), satHi = (s * 1.8f + .05f).coerceIn(0f, 1f), lumLo = (v - .2f).coerceIn(0f, 1f), lumHi = (v + .2f).coerceIn(0f, 1f)) }
     }
 
-    /** [codes] is what the clip has at the place that should be neutral. */
+    /** The chosen node in the picture's recipe. */
+    private fun nodePath() = grading.path
+
+    /** [codes] is what reaches the node at the place that should be neutral. */
     internal fun white(codes: FloatArray) {
         shape.picking = false; forWhite = false
-        val b = if (codes.any { it > .93f }) null else neutralize(DoubleArray(3) { SLog3.decode(codes[it].toDouble()) })
+        val space = recipe()?.spaces?.get(nodePath()) ?: Log.SLOG3_CINE
+        val b = if (codes.any { it > .93f }) null else neutralize(DoubleArray(3) { space.decode(codes[it].toDouble()) }, space.gamut)
         if (b == null) { toast("That spot is too ${if (codes.any { it > .93f }) "bright" else "dark"} to measure. Tap another one."); show(); return }
         change(grade.copy(temp = b.first.toFloat(), tint = b.second.toFloat()), true)
     }
@@ -958,19 +1039,22 @@ class MainActivity : Activity() {
 
     // ---- Grade ----
 
-    private fun change(g: Grade, done: Boolean) { seg?.let { s -> apply(line.change(s.id) { it.with(g) }, done) } }
+    private fun change(g: Grade, done: Boolean) = grading.change(g, done)
 
-    /** Every edit goes through here: shown at once, and saved with an undo step when it is [done]. */
-    private fun apply(t: Timeline, done: Boolean) {
+    /** Every edit goes through here: shown at once, and saved with an undo step when it is [done]. [graded] is a piece whose grade changed. */
+    internal fun apply(t: Timeline, done: Boolean, graded: String? = null) {
         line = t
         if (done) {
-            if (peek == null) project.change { it.withTimeline(t) }
+            if (peek == null) project.change { d -> d.withTimeline(t).let { if (graded != null) it.synced(graded) else it } }
             line = current()
         }
         posUs = posUs.coerceIn(0, total())
         syncPlayer()
         show()
     }
+
+    /** An edit of more than the timeline. */
+    internal fun document(f: (Document) -> Document) = step { change(f) }
 
     private fun step(f: Project.() -> Boolean) {
         if (!project.f()) return
@@ -990,27 +1074,23 @@ class MainActivity : Activity() {
     }
 
     /** Puts the current grade on the picture and on every control. */
-    private fun show() {
+    internal fun show() {
         val pieces = HashMap<String, PieceView>()
         for (s in line.video.flatMap { it.items }) {
             val m = project.of(s) ?: continue
             val i = m.info ?: continue
-            val nodes = s.nodes.map { n -> (if (comparing || !gradeOn) n.grade.neutral() else n.grade).let { if (transformOn) it else it.copy(look = Look.LOG) } }
-            val look = nodes.last()
-            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, m.footage, nodes,
-                if (look.look == Look.LUT) project.cube(look.lut) else null, s.fill, s.opacity, s.blend)
+            // Fixed here, because the drawing thread reads them later.
+            val t = line; val plain = comparing || !gradeOn; val log = !transformOn
+            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
+                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }) { at ->
+                t.recipe(s, m, at, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (log) Output(Look.LOG) else r.out) }
+            }
         }
         arrange()
         showSwitches()
         shownSize = viewSize()
-        preview.setPieces(pieces, shownSize, if (page == Page.COLOR && tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing && gradeOn) seg!!.id to layerAt else null)
-        listOf(grade.lift, grade.gamma, grade.gain, grade.offset).forEachIndexed { i, w -> if (wheels[i].value != w) wheels[i].value = w }
-        sliders.forEach { (s, get) -> if (s.value != get(grade)) s.value = get(grade) }
-        curve.tint = if (channel < 4) Ui.CHANNELS[channel] else Ui.TEXT
-        curve.around = channel >= 4
-        val c = if (channel < 4) grade.curves[channel] else grade.hueCurves[channel - 4]
-        if (curve.value != c) curve.value = c
-        curveTabs.forEachIndexed { i, t -> mark(t, i == channel) }
+        preview.setPieces(pieces, shownSize, if (page == Page.COLOR && tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing && gradeOn && grading.node.on) Triple(seg!!.id, nodePath(), layerAt) else null)
+        fillControls()
         fillLook()
         fillMasks()
         chosen = chosen.filterTo(LinkedHashSet()) { line[it] != null }
@@ -1021,6 +1101,21 @@ class MainActivity : Activity() {
         for (t in listOf(track, tracks)) { t.shown = if (peek == null) line else project.document.timeline; t.timeUs = if (peek == null) posUs else linePos }
         tracks.chosen = chosen
         showTime()
+    }
+
+    /** Sets the controls to the chosen node. Its settings can change with the playhead. */
+    private fun fillControls() {
+        val grade = grade
+        preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(posUs.coerceIn(0, maxOf(0, line.endUs - 1)))
+        listOf(grade.lift, grade.gamma, grade.gain, grade.offset).forEachIndexed { i, w -> if (wheels[i].value != w) wheels[i].value = w }
+        sliders.forEach { (s, get) -> if (s.value != get(grade)) s.value = get(grade) }
+        curve.tint = if (channel < 4) Ui.CHANNELS[channel] else Ui.TEXT
+        curve.around = channel >= 4
+        val c = if (channel < 4) grade.curves[channel] else grade.hueCurves[channel - 4]
+        if (curve.value != c) curve.value = c
+        curveTabs.forEachIndexed { i, t -> mark(t, i == channel) }
+        if (page == Page.COLOR) grading.fill()
+        track.marks = if (page == Page.COLOR) grading.marks else emptyList()
     }
 
     private fun showTime() {
@@ -1072,7 +1167,7 @@ class MainActivity : Activity() {
         wantDetail()
     }
 
-    private fun seekTo(us: Long) {
+    internal fun seekTo(us: Long) {
         if (player?.playing == true) setPlaying(false)
         player?.seek(us)
         moveTo(us)
@@ -1084,13 +1179,14 @@ class MainActivity : Activity() {
     private fun moveTo(us: Long) {
         val before = seg?.id
         posUs = us
-        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime() }
+        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) }
     }
 
     private fun setPlaying(on: Boolean) {
         val p = player
         if (on) p?.play() else p?.pause()
         val now = p?.playing == true
+        preview.stillAt = if (now) -1 else line.rate.floor(posUs.coerceIn(0, maxOf(0, line.endUs - 1)))
         detailShown = null
         wantDetail()
         playButton.setImageResource(if (now) R.drawable.ic_pause else R.drawable.ic_play)
@@ -1120,9 +1216,11 @@ class MainActivity : Activity() {
         player?.seek(posUs)
     }
 
-    private fun gradeAll(g: Grade) {
+    private fun gradeAll(from: Segment) {
         AlertDialog.Builder(this).setMessage("Give every clip on the timeline this clip's grade?")
-            .setPositiveButton("Apply to all") { _, _ -> edit { copy(lanes = lanes.map { l -> if (l.kind == Kind.VIDEO) l.copy(items = l.items.map { it.with(g) }) else l }) } }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton("Apply to all") { _, _ -> edit { copy(lanes = lanes.map { l -> if (l.kind != Kind.VIDEO) l else l.copy(items = l.items.map {
+                // A shared version belongs to other pieces too. This grade is each piece's own.
+                it.copy(nodes = from.nodes, out = from.out).let { s -> if (s.shared) s.copy(shared = false, version = null, versions = emptyList()) else s } }) }) } }.setNegativeButton("Cancel", null).show()
     }
 
     private fun refreshJobs() {
@@ -1155,9 +1253,10 @@ class MainActivity : Activity() {
     private fun menu(at: View) = PopupMenu(this, at).apply {
         val has = seg != null && peek == null
         fun item(s: String, on: Boolean, f: () -> Unit) = menu.add(s).apply { isEnabled = on }.setOnMenuItemClickListener { f(); true }
-        item("Copy grade", has) { copied = grade }
-        item("Paste grade", has && copied != null) { copied?.let { change(it, true) } }
-        item("Reset grade", has) { change(grade.neutral(), true) }
+        item("Copy grade", has) { grading.copy() }
+        item("Paste grade", has && grading.copied != null) { grading.paste() }
+        item("Add copied grade after this one", has && grading.copied != null) { grading.append() }
+        item("Reset grade", has) { grading.reset() }
         item("Check this phone", Jobs.current == null) { checkPhone() }
         show()
     }
@@ -1233,7 +1332,7 @@ class MainActivity : Activity() {
         if (code == PICK_LUT) {
             val u = uris.firstOrNull() ?: return
             runCatching { project.addLut(this, u, nameOf(u)) }
-                .onSuccess { lookShown = null; if (seg != null) change(grade.copy(look = Look.LUT, lut = it, lutSLog3 = false), true) else show() }
+                .onSuccess { lookShown = null; if (seg != null) output(Output(Look.LUT, it), true) else show() }
                 .onFailure { say("That LUT could not be read. ${it.message ?: ""}") }
             return
         }
@@ -1268,5 +1367,5 @@ class MainActivity : Activity() {
 
     private val CLIPS = arrayOf("video/*", "audio/*")
 
-    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val MASKS = 3 }
+    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val MASKS = 4; const val LOOK = 5 }
 }

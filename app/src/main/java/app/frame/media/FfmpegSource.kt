@@ -182,6 +182,13 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
         ).mapNotNull { (k, v) -> v?.let { k to it } }.toMap()
     }
 
+    /** What the file says about its colors, in the words of the standards. Cameras often leave some of it out. */
+    val tags: String get() {
+        val c = d.codec
+        fun name(p: BytePointer?) = p?.string?.takeIf { it != "unknown" && it != "reserved" } ?: "not given"
+        return "range ${if (info.fullRange) "full" else if (c.color_range() == AVCOL_RANGE_MPEG) "video" else "not given"}, matrix ${name(av_color_space_name(c.colorspace()))}, primaries ${name(av_color_primaries_name(c.color_primaries()))}, transfer ${name(av_color_transfer_name(c.color_trc()))}"
+    }
+
     /** A first guess at how the clip was recorded, from what the camera wrote into the file. */
     fun guessLog(xml: String): Log {
         fun tag(k: String) = av_dict_get(d.fmt.metadata(), k, null, 0)?.value()?.string

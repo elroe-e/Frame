@@ -102,7 +102,10 @@ fun Timeline.replace(m: Media, at: Long): Timeline {
     if ((m.info?.durationUs ?: 0) - part.first < old.lengthUs - 1) throw Refused("${m.name} is too short here. The piece needs ${"%.1f".format(old.lengthUs / 1e6)} seconds from the in point.")
     return map { s ->
         val sound = s.id != old.id && s.link != null && s.link == old.link
-        if (s.id == old.id || (sound && m.hasSound && laneOf(s.id)?.locked == false)) s.copy(media = m.id, inUs = part.first + s.startUs - old.startUs, outUs = part.first + s.startUs - old.startUs + s.lengthUs) else s
+        if (s.id == old.id || (sound && m.hasSound && laneOf(s.id)?.locked == false)) (part.first + s.startUs - old.startUs).let { from ->
+            // Keys stay at their place in the piece. Grades shared between pieces belong to the old clip.
+            s.copy(media = m.id, inUs = from, outUs = from + s.lengthUs, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
+                .let { if (it.shared) it.copy(shared = false, version = null, versions = emptyList()) else it } } else s
     }.let { t -> // sound that reached beyond the picture keeps only what the new file has, in whole frames
         val zero = part.first - old.startUs; val length = m.info?.durationUs ?: 0
         t.copy(lanes = t.lanes.map { l -> l.copy(items = l.items.mapNotNull { s ->

@@ -47,6 +47,9 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         set(v) { field = v; invalidate() }
     var timeUs = 0L
         set(v) { field = v; contentDescription = "Timeline at ${timecode(v, shown.rate.fps)}"; invalidate() }
+    /** Keyframes to show in the slim form. */
+    var marks: List<Long> = emptyList()
+        set(v) { if (field == v) return; field = v; invalidate() }
     private var tops: List<Triple<Segment, Long, Long>> = emptyList()
     /** Time in the picture for one second, in pixels. */
     var perSecond = 60 * d
@@ -122,6 +125,8 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
     override fun onDraw(c: Canvas) {
         if (slim) {
             for ((s, a, b) in tops) piece(c, s, a, b, 6 * d, height - 6 * d, Kind.VIDEO, true, timeUs >= a && (timeUs < b || (b == shown.endUs && timeUs >= b)))
+            fill.color = Ui.ACCENT
+            for (t in marks) { val x = x(t); val y = height - 12 * d; round.reset(); round.moveTo(x, y - 5 * d); round.lineTo(x + 5 * d, y); round.lineTo(x, y + 5 * d); round.lineTo(x - 5 * d, y); round.close(); c.drawPath(round, fill) }
         } else {
             val rows = rows()
             for (r in rows) {
