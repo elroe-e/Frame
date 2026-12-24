@@ -1,5 +1,6 @@
 package app.frame.gl
 
+import app.frame.color.Display
 import app.frame.color.Gamut
 import app.frame.color.Tone
 
@@ -230,6 +231,7 @@ vec3 curve(vec3 c) {
 void main() {
     vec4 t = texture(uTex, uv());
     vec3 c = t.rgb;
+    if (uStage == 2) { o = t; return; }
     if (uBalance) c = toLog(uLin * toLinear(c));
     vec3 n = (c - BLACK) / (1.0 - BLACK) * uGain;
     n += uLift * (1.0 - clamp(n, 0.0, 1.0));
@@ -282,7 +284,7 @@ vec3 lut(vec3 c) {
     return (1.0 - a) * texelFetch(uLut, i, 0).rgb + (a - m) * texelFetch(uLut, i + hi, 0).rgb
         + (m - b) * texelFetch(uLut, i + 1 - lo, 0).rgb + b * texelFetch(uLut, i + 1, 0).rgb;
 }
-vec3 rec709(vec3 c) {
+vec3 filmic(vec3 c) {
     vec3 l = TO_709 * toLinear(min(c, 1.1)); // the camera clips below 1.0
     // Pull colours outside Rec.709 back in softly instead of clipping them.
     float peak = max(max(l.r, l.g), max(l.b, 1e-6));
@@ -292,20 +294,32 @@ vec3 rec709(vec3 c) {
     l = ${glsl(Tone.SCALE)} * pow(max(l, 0.0) / (max(l, 0.0) + ${glsl(Tone.S)}), vec3(${glsl(Tone.POWER)}));
     return pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.4));
 }
+vec3 display(vec3 c) {
+    vec3 l = TO_709 * toLinear(min(c, 1.1)); // the camera clips below 1.0
+    // Colours inside Rec.709 stay as they are. The few outside meet the edge softly.
+    float peak = max(max(l.r, l.g), max(l.b, 1e-6));
+    vec3 d = (peak - l) / peak;
+    vec3 over = max(d - 0.95, 0.0);
+    l = peak - peak * (min(d, 0.95) + over / (1.0 + over / 0.05));
+    l = clamp(l, 0.0, ${glsl(Display.PEAK)});
+    l = ${glsl(Display.A)} * l / (l + ${glsl(Display.B)});
+    return mix(1.099296826809 * pow(l, vec3(0.45)) - 0.099296826809, 4.5 * l, lessThan(l, vec3(0.018053968511)));
+}
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 
 void main() {
     vec4 t = texture(uTex, uv());
     vec3 c = t.rgb;
     vec3 s = c;
-    if (uLook == 0) s = rec709(c);
+    if (uLook == 0) s = filmic(c);
+    if (uLook == 3) s = display(c);
     if (uLook == 2) {
         vec3 l = c;
         if (uLutOwn) {
             l = toLog(uToLut * toLinear(c));
             l = vec3(transfer(l.r, -0.1, 1.3, 1), transfer(l.g, -0.1, 1.3, 1), transfer(l.b, -0.1, 1.3, 1));
         }
-        s = mix(rec709(c), lut(l), uLutMix);
+        s = mix(filmic(c), lut(l), uLutMix);
     }
     if (uMatte) s = mix(vec3(dot(clamp(s, 0.0, 1.0), LUMA) * 0.35), s, t.a);
     o = vec4(clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0);

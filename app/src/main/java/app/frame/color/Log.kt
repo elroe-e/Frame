@@ -61,7 +61,9 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
         { x -> (x / 3.75).let { if (it <= 1 / 12.0) sqrt(3 * it.coerceAtLeast(0.0)) else .17883277 * ln(12 * it - .28466892) + .55991073 } }),
     REC709("Rec.709 (normal video)", Gamut.REC709, true,
         { y -> Tone.inverse(y.coerceAtLeast(0.0).pow(2.4)) },
-        { x -> (Tone.SCALE * (x.coerceAtLeast(0.0) / (x.coerceAtLeast(0.0) + Tone.S)).pow(Tone.POWER)).coerceIn(0.0, 1.0).pow(1 / 2.4) });
+        { x -> (Tone.SCALE * (x.coerceAtLeast(0.0) / (x.coerceAtLeast(0.0) + Tone.S)).pow(Tone.POWER)).coerceIn(0.0, 1.0).pow(1 / 2.4) }),
+    /** The same recordings as [REC709], for pictures that go through [Display]. Never stored or offered. */
+    REC709_DISPLAY("", Gamut.REC709, true, Display::decode, Display::encode);
 
     /** [decode] over signals -0.1..1.1. */
     val decodeTable by lazy { FloatArray(TABLE) { decode(-.1 + 1.2 * it / (TABLE - 1)).toFloat() } }
@@ -69,7 +71,11 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
     /** Our working S-Log3 code, -0.1..1.2, to this log's signal. Used to feed LUTs made for it. */
     val encodeTable by lazy { FloatArray(TABLE) { encode(SLog3.decode(-.1 + 1.3 * it / (TABLE - 1))).toFloat() } }
 
-    companion object { const val TABLE = 4096 }
+    companion object {
+        const val TABLE = 4096
+        /** What a clip can be marked as. */
+        val choices = entries - REC709_DISPLAY
+    }
 }
 
 private const val C4A = (262144.0 - 16) / 117.45
@@ -82,4 +88,6 @@ enum class Levels(val label: String) { AUTO("Automatic"), AS_IS("Leave as record
 /** How to read one media file. [videoRange] is the file's own flag. */
 data class Footage(val log: Log = Log.SLOG3_CINE, val levels: Levels = Levels.AUTO, val videoRange: Boolean = false) {
     val expanded get() = when (levels) { Levels.AUTO -> videoRange && log.expand; Levels.AS_IS -> false; Levels.EXPAND -> true }
+    /** Ordinary video comes out as it went in, whichever way the picture leaves. */
+    fun seenAs(look: Look) = if (log == Log.REC709 && look == Look.REC709) copy(log = Log.REC709_DISPLAY) else this
 }

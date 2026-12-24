@@ -75,6 +75,9 @@ import app.frame.trim
 import app.frame.visible
 import app.frame.color.Footage
 import app.frame.color.Grade
+import app.frame.color.TEMP_RANGE
+import app.frame.color.TINT_RANGE
+import app.frame.color.neutralize
 import app.frame.color.FLAT
 import app.frame.color.Layer
 import app.frame.color.Levels
@@ -369,8 +372,8 @@ class MainActivity : Activity() {
         val whole = { v: Float -> "%+.0f".format(v * 100) }
         sliders = listOf(
             slider("Exposure", -4f, 4f, 0f, { "%+.2f stops".format(it) }, { it.exposure }) { copy(exposure = it) },
-            slider("Temperature", -60f, 60f, 0f, { "%+.0f".format(it) }, { it.temp }) { copy(temp = it) },
-            slider("Tint", -.03f, .03f, 0f, { "%+.0f".format(it * 2000) }, { it.tint }) { copy(tint = it) },
+            slider("Temperature", TEMP_RANGE.start.toFloat(), TEMP_RANGE.endInclusive.toFloat(), 0f, { "%+.0f".format(it) }, { it.temp }) { copy(temp = it) },
+            slider("Tint", TINT_RANGE.start.toFloat(), TINT_RANGE.endInclusive.toFloat(), 0f, { "%+.0f".format(it * 2000) }, { it.tint }) { copy(tint = it) },
             slider("Contrast", .5f, 2f, 1f, { "%.2f".format(it) }, { it.contrast }) { copy(contrast = it) },
             slider("Pivot", .2f, .7f, SLog3.GREY, { "%.3f".format(it) }, { it.pivot }) { copy(pivot = it) },
             slider("Saturation", 0f, 2f, 1f, { "%.2f".format(it) }, { it.saturation }) { copy(saturation = it) },
@@ -453,7 +456,7 @@ class MainActivity : Activity() {
         }.toTypedArray())
         tabPages = listOf(
             WheelGrid(this).apply { wheels.forEach { addView(it) } },
-            ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; sliders.dropLast(1).forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) } }) },
+            ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(whiteButton, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(16), dp(8), dp(16), dp(4)) }); sliders.dropLast(1).forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) } }) },
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 for (part in listOf(curveTabs.take(4), curveTabs.drop(4))) addView(row(*part.toTypedArray()).apply {
@@ -483,6 +486,9 @@ class MainActivity : Activity() {
         openPage(page)
     }
 
+    /** Finds the temperature and tint from something in the picture that should be white or grey. */
+    private val whiteButton by lazy { button("Pick white") { forWhite = !(shape.picking && forWhite); shape.picking = forWhite; shape.asks = "Tap something white or grey"; show() } }
+    private var forWhite = false
     private lateinit var tabPages: List<View>
 
     private fun openPage(p: Page) {
@@ -818,6 +824,7 @@ class MainActivity : Activity() {
         section("Output")
         options(listOf(
             Triple("Rec.709", grade.look == Look.REC709) { change(grade.copy(look = Look.REC709), true) },
+            Triple("Rec.709, before 0.5.2", grade.look == Look.FILMIC) { change(grade.copy(look = Look.FILMIC), true) },
             Triple("S-Log3 (no conversion)", grade.look == Look.LOG) { change(grade.copy(look = Look.LOG), true) },
         ) + luts.map { n -> Triple(n, grade.look == Look.LUT && grade.lut == n) { change(grade.copy(look = Look.LUT, lut = n), true) } }
             + Triple("Import LUT…", false) { pick(PICK_LUT, "*/*", false) })
@@ -836,7 +843,7 @@ class MainActivity : Activity() {
     }
 
     private fun chooseLog(m: Media) = AlertDialog.Builder(this).setTitle("Recorded as")
-        .setSingleChoiceItems(Log.entries.map { it.label }.toTypedArray(), m.log.ordinal) { d, i -> describe(m) { it.copy(log = Log.entries[i]) }; d.dismiss() }
+        .setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), m.log.ordinal) { d, i -> describe(m) { it.copy(log = Log.choices[i]) }; d.dismiss() }
         .setNegativeButton("Cancel", null).show()
 
     /** A change to how a file is read, which holds for every piece of it. */
@@ -853,6 +860,7 @@ class MainActivity : Activity() {
             maskSliders.forEach { (s, get, on) -> s.visibility = if (on(l)) View.VISIBLE else View.GONE; if (s.value != get(l)) s.value = get(l) }
             if (maskWheel.value != l.push) maskWheel.value = l.push
         }
+        mark(whiteButton, shape.picking && forWhite)
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full) l else null
         placeShape()
         val key = listOf(g.layers.size, layerAt, l?.key, l?.shape, l?.invert, showMask, shape.picking)
@@ -869,7 +877,7 @@ class MainActivity : Activity() {
         options(Shape.entries.map { s -> Triple(s.label, l.shape == s) { layer(true) { it.copy(shape = s) } } }, maskBar)
         section("Color", maskBar)
         options(listOf(
-            Triple(if (shape.picking) "Tap the picture…" else "Pick a color", shape.picking) { shape.picking = !shape.picking; show() },
+            Triple(if (shape.picking && !forWhite) "Tap the picture…" else "Pick a color", shape.picking && !forWhite) { shape.picking = !shape.picking || forWhite; forWhite = false; shape.asks = "Tap a color in the picture"; show() },
             Triple("Limit to that color", l.key) { layer(true) { it.copy(key = !it.key) } },
             Triple("Show mask", showMask) { showMask = !showMask; show() },
             Triple("Invert", l.invert) { layer(true) { it.copy(invert = !it.invert) } },
@@ -930,9 +938,17 @@ class MainActivity : Activity() {
     }
     private var detailShown: Pair<String, Long>? = null
 
-    private fun picked(x: Float, y: Float) = preview.pick(seg?.id ?: "", x, y) { (h, s, v) ->
+    private fun picked(x: Float, y: Float) = if (forWhite) preview.pick(seg?.id ?: "", x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", x, y) { (h, s, v) ->
         shape.picking = false
         layer(true) { it.copy(key = true, hue = h, hueWidth = .05f, satLo = (s * .5f).coerceIn(0f, 1f), satHi = (s * 1.8f + .05f).coerceIn(0f, 1f), lumLo = (v - .2f).coerceIn(0f, 1f), lumHi = (v + .2f).coerceIn(0f, 1f)) }
+    }
+
+    /** [codes] is what the clip has at the place that should be neutral. */
+    internal fun white(codes: FloatArray) {
+        shape.picking = false; forWhite = false
+        val b = if (codes.any { it > .93f }) null else neutralize(DoubleArray(3) { SLog3.decode(codes[it].toDouble()) })
+        if (b == null) { toast("That spot is too ${if (codes.any { it > .93f }) "bright" else "dark"} to measure. Tap another one."); show(); return }
+        change(grade.copy(temp = b.first.toFloat(), tint = b.second.toFloat()), true)
     }
 
     private fun layer(done: Boolean, f: (Layer) -> Layer) {

@@ -420,6 +420,8 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
         set(v) { field = v; invalidate() }
     var picking = false
         set(v) { field = v; invalidate() }
+    /** What to tap while [picking]. */
+    var asks = ""
     private var grab = 0
     private var from = Layer()
     private var downX = 0f; private var downY = 0f
@@ -433,7 +435,7 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
 
     override fun onDraw(c: Canvas) {
         if (picking) {
-            label(c, "Tap a color in the picture", width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
+            label(c, asks, width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
             return
         }
         val l = layer ?: return

@@ -453,8 +453,8 @@ class MediaPage(
         val one = sel.singleOrNull()
         if (one != null) menu.item("Details") { details(one) }
         if (clips.isNotEmpty()) menu.item("Recorded as…") {
-            AlertDialog.Builder(a).setTitle("Recorded as").setSingleChoiceItems(Log.entries.map { it.label }.toTypedArray(), clips.map { it.log }.distinct().singleOrNull()?.ordinal ?: -1) { d, i ->
-                edit { if (it.soundOnly) it else it.copy(log = Log.entries[i]) }; d.dismiss()
+            AlertDialog.Builder(a).setTitle("Recorded as").setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), clips.map { it.log }.distinct().singleOrNull()?.ordinal ?: -1) { d, i ->
+                edit { if (it.soundOnly) it else it.copy(log = Log.choices[i]) }; d.dismiss()
             }.setNegativeButton("Cancel", null).show()
         }
         val places = project.document.bins.filter { it.filter == null }
@@ -506,6 +506,7 @@ class MediaPage(
             if (m.soundOnly || i == null) null else "Recorded as" to m.log.label,
         ) + (m.notes ?: emptyMap()).toList() + listOfNotNull(
             "Bin" to (project.document.bins.firstOrNull { it.id == m.bin }?.name ?: "None"),
+            m.info?.takeIf { !m.soundOnly }?.let { "Levels in the file" to if (it.fullRange) "full range" else "video range" },
             if (m.soundOnly) null else "Plays from" to if (m.proxy) "a proxy, " + (if (m.proxySide == 0) "full size" else "${m.proxySide}p") else if (m.ready) "the original file" else "the original file, decoded by Frame. A proxy makes it smooth",
             m.sound?.let { s -> "Sound" to "${project[s.media]?.name}, shifted ${"%+.2f".format(s.offsetUs / 1e6)} s" },
             if (m.id in missing) "File" to "missing" else null,

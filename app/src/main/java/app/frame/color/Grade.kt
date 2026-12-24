@@ -62,7 +62,8 @@ fun Curve.sampleAround(n: Int): FloatArray {
 
 val FLAT = Curve(List(6) { (it / 6f + 1 / 24f) to .5f })
 
-enum class Look { REC709, LOG, LUT }
+/** What happens after the last node. [FILMIC] is the Rec.709 output of versions before 0.5.2. The order is the shader's. */
+enum class Look { FILMIC, LOG, LUT, REC709 }
 enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient") }
 
 /**

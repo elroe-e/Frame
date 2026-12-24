@@ -3,6 +3,7 @@ package app.frame
 import app.frame.color.Footage
 import app.frame.color.Grade
 import app.frame.color.Levels
+import app.frame.color.Look
 import app.frame.color.Log
 import app.frame.media.VideoInfo
 import org.json.JSONArray
@@ -204,7 +205,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             })) }))
 
     companion object {
-        const val VERSION = 4
+        const val VERSION = 5
 
         private fun <T> JSONArray.map(f: (JSONObject) -> T) = List(length()) { f(getJSONObject(it)) }
 
@@ -220,7 +221,12 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
 
         /** Reads any version Frame has ever written. App versions 0.1 and 0.2 did not number their files; format 2
          *  (0.3) had no media pool, and format 3 (0.4) one lane of pieces without places of their own. */
-        fun fromJson(j: JSONObject): Document = when {
+        fun fromJson(j: JSONObject): Document = read(j).let { d -> if (j.optInt("version") >= 5) d else d.copy(timelines = d.timelines.map { t -> t.map { it.oldLook() } }) }
+
+        /** Until format 4 (0.5.1), REC709 meant today's FILMIC. Grades made with it keep it, and clips nobody graded get the new one. */
+        private fun Segment.oldLook() = if (nodes.all { it.grade.neutral }) this else copy(nodes = nodes.map { n -> if (n.grade.look == Look.REC709) n.copy(grade = n.grade.copy(look = Look.FILMIC)) else n })
+
+        private fun read(j: JSONObject): Document = when {
             j.optInt("version") > VERSION -> throw IllegalArgumentException("This project was saved by a newer version of Frame.")
             j.has("clips") -> version01(j.getJSONArray("clips"))
             j.has("segments") -> Document(j.getJSONArray("media").map { media(it) }).waiting(j.getJSONArray("segments").map {

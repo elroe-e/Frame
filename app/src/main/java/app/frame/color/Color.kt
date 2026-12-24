@@ -94,7 +94,55 @@ fun whiteBalance(temp: Double, tint: Double): Mat3 {
     return CAT02.inverse() * Mat3.diag(DoubleArray(3) { to[it] / from[it] }) * CAT02
 }
 
-/** Built-in Rec.709 look: a filmic curve that maps mid grey to 0.11 and linear 16 (6.5 stops over grey) to 1.0. */
+/**
+ * Scene light to a Rec.709 picture for a gamma 2.4 screen. The range of S-Log3 is rolled off so that its peak becomes white,
+ * and the standard Rec.709 camera curve turns the rest into signal. That curve is what gives full blacks: near black it falls
+ * in proportion to the light. This is how a color space transform with tone mapping works in other grading programs.
+ */
+object Display {
+    /** S-Log3 at its highest code, where white is 1. */
+    val PEAK = SLog3.decode(1.0)
+    /** The brightness that the roll-off leaves almost alone, for a screen of 100 nits. */
+    private const val ADAPTED = .09
+    val B = PEAK * (1 - ADAPTED) / (PEAK - 1)
+    val A = (PEAK + B) / PEAK
+
+    fun encode(scene: Double): Double {
+        val t = scene.coerceIn(0.0, PEAK).let { A * it / (it + B) }
+        return if (t < .018053968511) 4.5 * t else 1.099296826809 * t.pow(.45) - .099296826809
+    }
+
+    /** Scene light that [encode] turns into this signal, so ordinary video passes through unchanged. */
+    fun decode(signal: Double): Double {
+        val y = signal.coerceIn(0.0, 1.0)
+        val t = if (y < 4.5 * .018053968511) y / 4.5 else ((y + .099296826809) / 1.099296826809).pow(1 / .45)
+        return B * t / (A - t)
+    }
+}
+
+/**
+ * The temperature and tint that turn a color of the scene (linear S-Gamut3.Cine) into neutral grey, as far as the controls
+ * reach. Null for a color too dark to tell.
+ */
+fun neutralize(rgb: DoubleArray): Pair<Double, Double>? {
+    if (rgb.min() < .001) return null
+    val g = Gamut.S_GAMUT3_CINE.toXyz
+    // How far red and blue are from green after a correction.
+    fun off(t: Double, i: Double) = (g.inverse() * whiteBalance(t, i) * g * rgb).let { doubleArrayOf(kotlin.math.ln(it[0].coerceAtLeast(1e-6) / it[1].coerceAtLeast(1e-6)), kotlin.math.ln(it[2].coerceAtLeast(1e-6) / it[1].coerceAtLeast(1e-6))) }
+    var t = 0.0; var i = 0.0
+    repeat(30) {
+        val o = off(t, i); val a = off(t + .5, i); val b = off(t, i + .0005)
+        val m = doubleArrayOf((a[0] - o[0]) / .5, (b[0] - o[0]) / .0005, (a[1] - o[1]) / .5, (b[1] - o[1]) / .0005)
+        val det = m[0] * m[3] - m[1] * m[2]
+        if (kotlin.math.abs(det) < 1e-12) return null
+        t = (t - (m[3] * o[0] - m[1] * o[1]) / det).coerceIn(TEMP_RANGE); i = (i - (m[0] * o[1] - m[2] * o[0]) / det).coerceIn(TINT_RANGE)
+    }
+    return t to i
+}
+val TEMP_RANGE = -120.0..60.0
+val TINT_RANGE = -.03..0.03
+
+/** The Rec.709 look of versions before 0.5.2, kept for grades made with it: a filmic curve that maps mid grey to 0.11 and linear 16 (6.5 stops over grey) to 1.0. */
 object Tone {
     const val POWER = 1.2
     val S: Double

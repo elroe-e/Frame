@@ -349,4 +349,15 @@ class ScreenTest {
         Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50)); assertEquals(listOf("a"), up.map { it.second })
         p.release()
     }
+
+    @Test fun whiteIsPicked() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); find(a, "Color page").performClick(); tab(a, "Adjust"); idle()
+            fun now() = p.segments[0].grade
+            tab(a, "Pick white"); idle(); shot(a, "pick-white"); assertTrue(all(a.window.decorView).filterIsInstance<ShapeView>().first().picking)
+            a.white(floatArrayOf(.55f, .52f, .45f)); idle(); assertTrue("a warm spot is cooled, ${now().temp}", now().temp < -5); assertFalse(all(a.window.decorView).filterIsInstance<ShapeView>().first().picking); shot(a, "white-picked")
+            val g = now(); a.white(floatArrayOf(.95f, .95f, .9f)); idle(); assertEquals("a clipped spot says nothing", g, now()); find(a, "Undo").performClick(); idle(); assertEquals(0f, now().temp)
+            tab(a, "Look"); idle(); shot(a, "looks")
+        }
+    }
 }

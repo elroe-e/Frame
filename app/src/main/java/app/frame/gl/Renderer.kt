@@ -275,7 +275,7 @@ class Renderer(with: Renderer? = null) {
         for (i in 0 until count) {
             val g = nodes[i].let { it.copy(look = Look.LOG, lut = "", lutMix = 1f, lutSLog3 = false) } // the look is not part of a node's picture
             val shown = if (i == nodes.size - 1) matte else -1
-            if (!g.neutral) at = at.let { b -> step(steps, i + 1, b, listOf(g, shown, crop), w, h) { st, uv -> node(st, b, g, w / crop[2] / (h / crop[3]), crop, shown, uv, false) } }
+            if (!g.neutral) at = at.let { b -> step(steps, i + 1, b, listOf(g, shown, crop), w, h) { st, uv -> node(st, b, g, w / crop[2] / (h / crop[3]), crop, shown, uv, 0) } }
         }
         return at
     }
@@ -286,7 +286,7 @@ class Renderer(with: Renderer? = null) {
         for (k in intArrayOf(GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER)) GL.glTexParameteri(GL.GL_TEXTURE_2D, k, if (on) GL.GL_LINEAR else GL.GL_NEAREST)
     }
 
-    private fun node(st: Step, from: Stage, g: Grade, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, pick: Boolean) {
+    private fun node(st: Step, from: Stage, g: Grade, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, stage: Int) {
         if (st.curves == 0) {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             st.curves = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
@@ -309,7 +309,7 @@ class Renderer(with: Renderer? = null) {
             set("uLift", *p.lift); set("uGamma", *p.gamma); set("uGain", *p.gain); set("uOffset", *p.offset)
             set("uContrast", p.contrast); set("uPivot", p.pivot); set("uSaturation", p.saturation)
             set("uShadows", p.shadows); set("uHighlights", p.highlights)
-            set("uHue", if (p.hueOn) 1 else 0); set("uLayers", p.layers); set("uMatte", matte); set("uStage", if (pick) 1 else 0)
+            set("uHue", if (p.hueOn) 1 else 0); set("uLayers", p.layers); set("uMatte", matte); set("uStage", stage)
             set("uAspect", aspect); GL.glUniform4f(this["uCrop"], crop[0], crop[1], crop[2], crop[3])
             for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
                 GL.glUniform4fv(this[n], app.frame.color.Layer.MAX, v, 0)
@@ -343,7 +343,7 @@ class Renderer(with: Renderer? = null) {
         chain: Int = 0,
     ) {
         if (source == null) return
-        graded = keepingTarget { w, h -> run(nodes, nodes.size, footage, w, h, rotation, matte, crop, chain) }
+        graded = keepingTarget { w, h -> run(nodes, nodes.size, footage.seenAs(nodes.last().look), w, h, rotation, matte, crop, chain) }
         again(nodes, footage, cube, dither, toSurface, matte >= 0)
     }
 
@@ -369,12 +369,12 @@ class Renderer(with: Renderer? = null) {
 
     private val picker = Step()
 
-    /** Draw hue, saturation and brightness as the masks of node [k] see them, for picking a colour. */
-    fun pick(nodes: List<Grade>, k: Int, footage: Footage, rotation: Int) {
+    /** Draw hue, saturation and brightness as the masks of node [k] see them, for picking a colour. [plain] gives the S-Log3 codes that reach the node instead. */
+    fun pick(nodes: List<Grade>, k: Int, footage: Footage, rotation: Int, plain: Boolean = false) {
         if (source == null) return
         val (w, h) = keepingTarget { w, h -> w to h }
-        val before = keepingTarget { _, _ -> run(nodes, k, footage, w, h, rotation, -1, WHOLE, 1) }
-        node(picker, before, nodes[k], w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), true)
+        val before = keepingTarget { _, _ -> run(nodes, k, footage.seenAs(nodes.last().look), w, h, rotation, -1, WHOLE, 1) }
+        node(picker, before, nodes[k], w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), if (plain) 2 else 1)
     }
 
     /** Draw the loaded frame untouched (S-Log3 code values), used for proxies. */

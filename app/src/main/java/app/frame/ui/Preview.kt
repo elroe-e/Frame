@@ -135,17 +135,18 @@ class Preview(
     /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. Waits like [frame]. */
     fun still(piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() } }
 
-    /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks see them. */
-    fun pick(piece: String, x: Float, y: Float, done: (FloatArray) -> Unit) = queueEvent {
+    /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks see them. [plain] gives the S-Log3 codes before the grade instead. */
+    fun pick(piece: String, x: Float, y: Float, plain: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent
         val r = slotOf(piece)?.r ?: return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        r.pick(p.nodes, 0, p.footage, p.rotation)
+        r.pick(p.nodes, 0, p.footage, p.rotation, plain)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
         val f = FloatArray(n * n * 4).also { b.asFloatBuffer().get(it) }
+        if (plain) { val mean = FloatArray(3) { c -> (0 until n * n).map { f[it * 4 + c] }.average().toFloat() }; post { done(mean) }; return@queueEvent }
         // The middle sample's hue, because hues cannot simply be averaged; the rest is averaged against noise.
         val out = floatArrayOf(f[4 * 4], (0 until n * n).map { f[it * 4 + 1] }.average().toFloat(), (0 until n * n).map { f[it * 4 + 2] }.average().toFloat())
         post { done(out) }

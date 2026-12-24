@@ -78,10 +78,10 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(old.toString()))
         assertEquals(Media("a", "content://1", "C1.MP4", info(9), true, true, null, Log.SAMSUNG, Levels.EXPAND), d.media.single())
         assertEquals(grades.size, d.segments.size)
-        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); assertEquals(grades[i].toString(), s.grade.toJson().toString()) }
+        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(4, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 5)) }
+        val j = d.toJson(); assertEquals(5, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 6)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -90,7 +90,7 @@ class DocumentTest {
         now.put("version", 2).remove("bins")
         now.getJSONArray("media").let { a -> for (i in 0 until a.length()) for (k in listOf("soundOnly", "notes", "bin", "rating", "take", "sound", "proxySide")) a.getJSONObject(i).remove(k) }
         val d = Document.fromJson(JSONObject(now.toString()))
-        assertEquals(start.withSegments(start.segments.map { it.with(Grade(exposure = .5f)) }), d)
+        assertEquals(start.withSegments(start.segments.map { it.with(Grade(exposure = .5f, look = Look.FILMIC)) }), d)
         assertNull("the camera's notes are still to be read", d.media[0].notes); assertTrue(d.bins.isEmpty())
     }
 
@@ -125,9 +125,18 @@ class DocumentTest {
         val j = start.copy(media = media).toJson().put("version", 3).put("timelines", JSONArray(listOf(JSONObject().put("id", "1").put("name", "Timeline 1").put("tracks", JSONArray(listOf(JSONObject().put("id", "1").put("kind", "VIDEO").put("items", JSONArray(listOf(seg("x", "m1", 1_000_000, 3_500_000), seg("y", "m0", 0, 2_000_000), seg("z", "new", 0, -1))))))))))
         val d = Document.fromJson(JSONObject(j.toString())); val t = d.timeline; check(d, "0.4")
         assertEquals(listOf("x", "y"), d.segments.map { it.id }); assertEquals(listOf(0L, 2_520_000L), d.segments.map { it.startUs }) // 2.5 s is between two frames at 25 fps
-        assertEquals(listOf(.25f, .25f), t.audio[0].items.map { it.volume }); assertEquals(d.segments.map { it.link }, t.audio[0].items.map { it.link }); assertTrue(d.segments.all { it.grade == g && it.link != null })
+        assertEquals(listOf(.25f, .25f), t.audio[0].items.map { it.volume }); assertEquals(d.segments.map { it.link }, t.audio[0].items.map { it.link }); assertTrue(d.segments.all { it.grade == g.copy(look = Look.FILMIC) && it.link != null })
         assertEquals(3840 to 2160, t.width to t.height); assertEquals(Rate(25), t.rate); assertTrue(t.lanes.all { it.target })
         // The clip that was still being read takes its place when it is done.
         val done = d.withMedia("new") { it.copy(info = info(3)) }.settled(); assertEquals(listOf("m1", "m0", "new"), done.segments.map { it.media }); assertEquals(done, Document.fromJson(JSONObject(done.toJson().toString())))
+    }
+
+    /** 0.5.2 has a new Rec.709 output. Whatever was graded with the old one keeps it. */
+    @Test fun oldGradesKeepTheirLook() {
+        val looks = listOf(Grade(), Grade(exposure = .5f), Grade(contrast = 1.2f, look = Look.LOG), Grade(look = Look.LUT, lut = "x"))
+        val d = start.withTimeline(start.timeline.append(start.media[0]).let { t -> t.copy(lanes = t.lanes.map { l -> if (l.kind == Kind.AUDIO) l else l.copy(items = l.items.mapIndexed { i, s -> s.with(looks[i]) }) }) })
+        val old = Document.fromJson(JSONObject(d.toJson().put("version", 4).toString()))
+        assertEquals(listOf(Look.REC709, Look.FILMIC, Look.LOG, Look.LUT), old.segments.map { it.grade.look }); assertEquals(.5f, old.segments[1].grade.exposure)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(old, Document.fromJson(JSONObject(old.toJson().toString())))
     }
 }

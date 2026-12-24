@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2
+- New Rec.709 output with full blacks and more contrast in the shadows: S-Log3 is tone mapped to 100 nits and goes out through the Rec.709 camera curve for a gamma 2.4 screen.
+- Strong colors inside Rec.709 keep their full strength. Before, they were softened well before the limit.
+- Clips that were already graded keep the old output, which is still there on the Look tab as "Rec.709, before 0.5.2". Clips without a grade change to the new one. Project format 5.
+- Pick white on the Adjust tab: tap something that should be white or grey, and Frame sets temperature and tint.
+- Temperature reaches further towards blue, for warm indoor light.
+- Clip details say whether the file is flagged as full or video range.
+
 ## 0.5.1
 - Fixed: a clip dragged over another one on a new video track took the other clip's sound away. Its sound now goes to a free audio track, or a new one.
 - Fixed: duplicating a clip could cut into the sound of the next clip if that started before its picture.
