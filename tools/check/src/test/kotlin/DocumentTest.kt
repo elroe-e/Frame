@@ -60,7 +60,35 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals(5_000_000L + i, s.outUs); assertEquals(.5f, s.volume); assertEquals(grades[i].toString(), s.grade.toJson().toString()) }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(2, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 3)) }
+        val j = d.toJson(); assertEquals(3, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 4)) }
+    }
+
+    @Test fun opensVersion03Projects() {
+        // Format 2: numbered, with nodes, and nothing about bins, ratings or notes.
+        val now = start.withSegments(start.segments.map { it.with(Grade(exposure = .5f)) }).toJson()
+        now.put("version", 2).remove("bins")
+        now.getJSONArray("media").let { a -> for (i in 0 until a.length()) for (k in listOf("soundOnly", "notes", "bin", "rating", "take", "sound", "proxySide")) a.getJSONObject(i).remove(k) }
+        val d = Document.fromJson(JSONObject(now.toString()))
+        assertEquals(start.withSegments(start.segments.map { it.with(Grade(exposure = .5f)) }), d)
+        assertNull("the camera's notes are still to be read", d.media[0].notes); assertTrue(d.bins.isEmpty())
+    }
+
+    @Test fun poolSurvivesSaving() {
+        val full = start.copy(bins = listOf(Bin("b", "Day 1"), Bin("s", "Best", Filter("zv", 4, Take.GOOD, Log.SAMSUNG, true))),
+            media = start.media.mapIndexed { i, m -> if (i == 0) m.copy(bin = "b", rating = 5, take = Take.GOOD, notes = mapOf("Camera" to "Sony ZV-E1"), sound = SoundLink("m2", -1234567), proxySide = 0) else if (i == 2) m.copy(soundOnly = true, notes = emptyMap()) else m })
+        assertEquals(full, Document.fromJson(JSONObject(full.toJson().toString()))); assertEquals(full, full.settled())
+        // Whatever pointed to a bin or recording that is gone lets go of it.
+        val less = full.copy(bins = full.bins.drop(1), media = full.media.dropLast(1)).settled()
+        assertNull(less.media[0].bin); assertNull(less.media[0].sound); assertEquals(5, less.media[0].rating)
+    }
+
+    @Test fun filtersClips() {
+        val m = Media("a", "u", "C1070.MP4", rating = 3, take = Take.GOOD, log = Log.SLOG3_CINE, notes = mapOf("Camera" to "Sony ZV-E1", "Lens" to "FE 24-70mm"))
+        fun yes(f: Filter, used: Set<String> = emptySet()) = assertTrue("$f", f.shows(m, used))
+        fun no(f: Filter, used: Set<String> = emptySet()) = assertFalse("$f", f.shows(m, used))
+        yes(Filter()); yes(Filter("c107")); yes(Filter("zv-e1 24-70")); no(Filter("zv-e1 85mm")); yes(Filter(rating = 3)); no(Filter(rating = 4))
+        yes(Filter(take = Take.GOOD)); no(Filter(take = Take.NONE)); yes(Filter(log = Log.SLOG3_CINE)); no(Filter(log = Log.SAMSUNG)); yes(Filter(unused = true)); no(Filter(unused = true), setOf("a"))
+        assertFalse(Filter(log = Log.SLOG3_CINE).shows(m.copy(soundOnly = true), emptySet()))
     }
 }

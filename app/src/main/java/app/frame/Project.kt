@@ -32,11 +32,11 @@ class Project private constructor(private val dir: File) {
 
     init {
         load()?.let { d ->
-            // Nothing can bring back clips that no timeline uses, because undo starts afresh here.
-            val used = d.used()
+            // Nothing can bring back clips that were removed, because undo starts afresh here.
+            val used = d.media.mapTo(HashSet()) { it.id }
             dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used) it.delete() }
             // A proxy that is gone, for example after going back to a backup, is made again.
-            history.now = d.copy(media = d.media.filter { it.id in used }.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
+            history.now = d.copy(media = d.media.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
             doc = history.now
         }
     }
@@ -49,7 +49,7 @@ class Project private constructor(private val dir: File) {
             val bytes = file.readFully()
             val (j, d) = read(bytes)
             // The last file that opened well is the way back if this one is ever damaged. Older formats are kept for good.
-            (if (j.optInt("version") == Document.VERSION) backup else File(dir, "project-before-0.3.json")).writeBytes(bytes)
+            (if (j.optInt("version") == Document.VERSION) backup else File(dir, "project-format-${j.optInt("version")}.json")).writeBytes(bytes)
             d
         } catch (e: Exception) {
             f.renameTo(File(dir, "project-unreadable-${System.currentTimeMillis()}.json"))
@@ -100,9 +100,11 @@ class Project private constructor(private val dir: File) {
             val i = m?.info
             if (m == null || i == null || !m.ready || s.lengthUs == 0L) return@mapNotNull null
             val original = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
-            Playable(s.id, t, s.inUs, s.outUs, i.fps, s.volume, m.id,
+            val link = m.sound?.let { l -> get(l.media)?.let { it to l } }
+            val recorder = link?.let { (r, _) -> { app.contentResolver.openFileDescriptor(Uri.parse(r.uri), "r") ?: throw java.io.IOException("The sound recording cannot be opened.") } }
+            Playable(s.id, t, s.inUs, s.outUs, i.fps, s.volume, "${m.id} ${if (m.proxy) m.proxySide else -1}",
                 if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original,
-                if (i.hasAudio) ({ sound(original) }) else null).also { t = it.endUs }
+                if (recorder != null) ({ sound(recorder) }) else if (i.hasAudio) ({ sound(original) }) else null, link?.second?.offsetUs ?: 0).also { t = it.endUs }
         }
     }
 
@@ -111,6 +113,8 @@ class Project private constructor(private val dir: File) {
 
     fun proxyFile(id: String) = File(dir, "$id.mp4")
     fun thumbFile(id: String) = File(dir, "$id.jpg")
+    /** Small frames from all through the clip, side by side. */
+    fun stripFile(id: String) = File(dir, "$id.strip.jpg")
 
     private val lutDir = File(dir, "luts").apply { mkdirs() }
     private val cubes = HashMap<String, Cube>()

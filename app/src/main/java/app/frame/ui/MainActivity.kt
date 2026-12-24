@@ -37,6 +37,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import app.frame.Media
+import app.frame.Node
 import app.frame.Project
 import app.frame.R
 import app.frame.Segment
@@ -56,6 +57,7 @@ import app.frame.color.Look
 import app.frame.color.Shape
 import app.frame.color.SLog3
 import app.frame.media.Export
+import app.frame.media.FfmpegSource
 import app.frame.media.Jobs
 import app.frame.media.PROXY_YUV
 import app.frame.media.Playable
@@ -67,7 +69,7 @@ import app.frame.media.phoneCheck
 
 /** The pages, in the order the work usually goes. [later] says what a page that is still empty will hold. */
 private enum class Page(val label: String, val icon: Int, val later: String = "") {
-    MEDIA("Media", R.drawable.ic_media, "Bins, ratings, card backup and sound sync arrive in version 0.4.\n\nFor now, add clips with + above the timeline."),
+    MEDIA("Media", R.drawable.ic_media),
     CUT("Cut", R.drawable.ic_cut, "Fast assembly and multicam arrive in version 0.17.\n\nFor now, cut and trim on the Edit page."),
     EDIT("Edit", R.drawable.ic_edit),
     COLOR("Color", R.drawable.ic_color),
@@ -80,6 +82,10 @@ class MainActivity : Activity() {
     /** The timeline as shown, which runs ahead of the saved one while a finger is dragging. */
     private var segs: List<Segment> = emptyList()
     private var posUs = 0L
+    /** The pool clip being looked at on the Media page, in place of the timeline. */
+    private var peek: String? = null
+    /** Where the timeline was before that. */
+    private var linePos = 0L
     private var copied: Grade? = null
     private var page = Page.COLOR
     private var tab = 0
@@ -98,6 +104,28 @@ class MainActivity : Activity() {
     private var loaded: List<String> = emptyList()
     private val thumbs = HashMap<String, Bitmap>()
 
+    /** What the picture shows: the timeline, or the one clip opened on the Media page. */
+    private fun line(): List<Segment> {
+        val m = project[peek] ?: return project.segments
+        val i = m.info ?: return emptyList()
+        return listOf(Segment("peek ${m.id}", m.id, 0, i.durationUs, project.segments.firstOrNull { it.media == m.id }?.nodes ?: listOf(Node("1"))))
+    }
+
+    private fun openClip(id: String?) {
+        val next = id?.takeIf { page == Page.MEDIA && project[it]?.soundOnly == false }
+        if (next == peek) return
+        setPlaying(false)
+        if (peek == null) linePos = posUs
+        peek = next
+        segs = line()
+        posUs = if (next == null) linePos else 0
+        project[next]?.let { if (!it.ready && it.info != null && Jobs.of(it.id).none { j -> j is Prepare }) Jobs.add(this, Prepare(it.id, it.proxySide)) }
+        syncPlayer()
+        player?.seek(posUs)
+        show()
+        refreshJobs()
+    }
+
     private val seg get() = segs.getOrNull(segs.at(posUs))
     private val media get() = project.of(seg)
     private val grade get() = seg?.grade ?: Grade()
@@ -108,8 +136,11 @@ class MainActivity : Activity() {
     private lateinit var controls: FrameLayout
     private lateinit var pageBar: LinearLayout
     private lateinit var deliverPage: LinearLayout
+    private lateinit var mediaPage: MediaPage
+    private lateinit var addButton: View
     private lateinit var preview: Preview
-    private lateinit var viewer: FrameLayout
+    private lateinit var viewer: Viewer
+    private lateinit var zoomed: TextView
     private lateinit var shape: ShapeView
     private lateinit var clock: TextView
     private lateinit var volume: Slider
@@ -141,13 +172,13 @@ class MainActivity : Activity() {
     private lateinit var curveTabs: List<TextView>
     private lateinit var lookPage: LinearLayout
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    internal fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private val refresh: () -> Unit = { if (!isDestroyed) projectChanged() }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         project = Project.get(this)
-        segs = project.segments
+        segs = line()
         posUs = state?.getLong("pos") ?: 0
         page = Page.entries[state?.getInt("page", page.ordinal) ?: page.ordinal]
         preview = Preview(this, { s -> runOnUiThread { surfacesReady(s) } }, { runOnUiThread { say(it) } }, { b, w, h -> scopes.forEach { it.update(b, w, h) } })
@@ -158,25 +189,26 @@ class MainActivity : Activity() {
         projectChanged()
     }
 
-    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putLong("pos", posUs); o.putInt("page", page.ordinal) }
-    override fun onResume() { super.onResume(); preview.onResume(); refreshJobs() }
+    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putLong("pos", if (peek == null) posUs else linePos); o.putInt("page", page.ordinal) }
+    override fun onResume() { super.onResume(); preview.onResume(); Jobs.start(this); refreshJobs(); if (page == Page.MEDIA) mediaPage.findMissing() }
     override fun onPause() { setPlaying(false); preview.onPause(); super.onPause() }
     override fun onDestroy() {
         project.unlisten(refresh)
         Jobs.onChange = {}
         player?.release()
+        reader.shutdown()
         super.onDestroy()
     }
     override fun onConfigurationChanged(c: Configuration) { super.onConfigurationChanged(c); layoutFor(c) }
 
     // ---- Views ----
 
-    private fun shape(color: Int, radius: Int = 8) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    internal fun shape(color: Int, radius: Int = 8) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun ripple(color: Int) = RippleDrawable(ColorStateList.valueOf(Ui.LINE), shape(color), shape(-1))
 
-    private fun words(s: String, size: Float = 14f, color: Int = Ui.TEXT) = TextView(this).apply { text = s; textSize = size; setTextColor(color) }
+    internal fun words(s: String, size: Float = 14f, color: Int = Ui.TEXT) = TextView(this).apply { text = s; textSize = size; setTextColor(color) }
 
-    private fun button(s: String, strong: Boolean = false, onClick: (View) -> Unit) = words(s).apply {
+    internal fun button(s: String, strong: Boolean = false, onClick: (View) -> Unit) = words(s).apply {
         gravity = Gravity.CENTER
         setPadding(dp(14), 0, dp(14), 0)
         minimumHeight = dp(40)
@@ -185,14 +217,14 @@ class MainActivity : Activity() {
         setOnClickListener(onClick)
     }
 
-    private fun icon(id: Int, name: String, onClick: (View) -> Unit) = ImageButton(this).apply {
+    internal fun icon(id: Int, name: String, onClick: (View) -> Unit) = ImageButton(this).apply {
         setImageResource(id); contentDescription = name; tooltipText = name
         background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, null)
         setOnClickListener(onClick)
         layoutParams = LinearLayout.LayoutParams(dp(42), dp(44))
     }
 
-    private fun mark(t: TextView, on: Boolean) {
+    internal fun mark(t: TextView, on: Boolean) {
         t.background = ripple(if (on) Ui.TEXT else Ui.RAISED)
         t.setTextColor(if (on) Ui.BG else Ui.TEXT)
         t.isSelected = on
@@ -232,13 +264,17 @@ class MainActivity : Activity() {
             }
         }
         fullButton = icon(R.drawable.ic_full, "Full screen") { showFull(!full) }
-        viewer = FrameLayout(this).apply {
+        zoomed = words("", 12f).apply {
+            gravity = Gravity.CENTER; setPadding(dp(11), 0, dp(11), 0); background = shape(0xB02A2A30.toInt(), 17); visibility = View.GONE
+            setOnClickListener { zoomTo(Zoom()) }
+        }
+        viewer = Viewer(this, { if (seg != null) showFull(!full) }, { x, y -> if (preview.zoom.scale > 1f) zoomTo(Zoom()) else zoomBy(3f, x, y, 0f, 0f) }, ::zoomBy).apply {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
             shape = ShapeView(context, { l, end -> layer(end) { l } }, ::picked)
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
-            setOnClickListener { if (seg != null) showFull(!full) }
+            addView(zoomed, FrameLayout.LayoutParams(WRAP_CONTENT, dp(34), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(6), dp(6), 0) })
             addView(row(*switches.toTypedArray()), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
             addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END))
             addView(LinearLayout(this@MainActivity).apply {
@@ -250,7 +286,7 @@ class MainActivity : Activity() {
         clock = words("", 12f, Ui.DIM).apply { typeface = Typeface.MONOSPACE; maxLines = 1; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
         splitButton = icon(R.drawable.ic_split, "Split at the playhead") { splitHere() }
         deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
-        val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() })
+        val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
             .apply { setPadding(dp(4), 0, dp(4), 0) }
         track = Track(this, { s -> thumb(s.media) }, { s -> project[s.media]?.name ?: "" }, { t -> seekTo(t) }, ::trim)
         picture = LinearLayout(this).apply {
@@ -336,12 +372,21 @@ class MainActivity : Activity() {
             addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         deliverPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(13), dp(8), dp(13), dp(16)) }
+        mediaPage = MediaPage(this, project, ::thumb, ::openClip, toTimeline = { ids ->
+            val add = ids.mapNotNull { project[it] }.filter { !it.soundOnly }
+            if (add.isEmpty()) say("Sound recordings go with a clip for now. Choose the clip, then Match with a sound recording. Sound tracks arrive in version 0.5.")
+            else {
+                project.change { d -> d.withSegments(d.segments + add.map { Segment(newId(), it.id) }) }
+                android.widget.Toast.makeText(this, if (add.size == 1) "Added to the end of the timeline" else "Added ${add.size} clips to the end of the timeline", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }, seek = { seekTo((it * total()).toLong()) })
         controls = FrameLayout(this).apply {
             setBackgroundColor(Ui.PANEL)
             Page.entries.forEach { p ->
                 addView(when (p) {
                     Page.EDIT -> ScrollView(context).apply { addView(editPage()) }
                     Page.COLOR -> colorPage
+                    Page.MEDIA -> mediaPage
                     Page.DELIVER -> ScrollView(context).apply { addView(deliverPage) }
                     else -> words(p.later, 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), dp(16), dp(32), dp(16)) }
                 }, MATCH_PARENT, MATCH_PARENT)
@@ -394,6 +439,7 @@ class MainActivity : Activity() {
 
     private fun openPage(p: Page) {
         page = p
+        if (p != Page.MEDIA) openClip(null) else mediaPage.findMissing()
         Page.entries.forEach { q ->
             val on = q == p
             controls.getChildAt(q.ordinal).visibility = if (on) View.VISIBLE else View.GONE
@@ -445,7 +491,7 @@ class MainActivity : Activity() {
     private fun arrange(wide: Boolean = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
         val color = page == Page.COLOR
         val roomy = color && !scopesShown()
-        val key = listOf(wide, color, roomy, full, upright())
+        val key = listOf(wide, page, roomy, full, upright())
         if (key == arranged) return
         arranged = key
         fun View.shown(on: Boolean) { visibility = if (on) View.VISIBLE else View.GONE }
@@ -457,7 +503,9 @@ class MainActivity : Activity() {
         pageBar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(if (wide) 32 else 50))
         for (i in Page.entries.indices) (pageBar.getChildAt(i) as LinearLayout).getChildAt(0).shown(!wide)
         topBar.shown(!full); controls.shown(!full); pageBar.shown(!full)
-        track.shown(!full); track.layoutParams = track.layoutParams.apply { height = dp(if (roomy) 48 else 64) }
+        track.shown(!full && page != Page.MEDIA)
+        for (v in listOf(splitButton, deleteButton, addButton)) v.shown(page != Page.MEDIA)
+         track.layoutParams = track.layoutParams.apply { height = dp(if (roomy) 48 else 64) }
         scopeRow.shown(!roomy)
         fullButton.setImageResource(if (full) R.drawable.ic_unfull else R.drawable.ic_full)
         fullButton.contentDescription = if (full) "Leave full screen" else "Full screen"
@@ -577,8 +625,59 @@ class MainActivity : Activity() {
 
     private fun placeShape() {
         val i = media?.info ?: return
-        shape.picture = fit(viewer.width, viewer.height, if (page == Page.COLOR) canvas(i) else frameSize(), canvas(i))
+        shape.picture = preview.zoom.place(viewer.width, viewer.height, canvas(i))
     }
+
+    private fun zoomBy(by: Float, x: Float, y: Float, dx: Float, dy: Float) {
+        val i = media?.info ?: return
+        zoomTo(preview.zoom.change(by, x, y, dx, dy, viewer.width, viewer.height, canvas(i)))
+    }
+
+    private fun zoomTo(z: Zoom) {
+        if (z == preview.zoom) return
+        preview.zoom = z
+        zoomed.visibility = if (z.scale > 1f) View.VISIBLE else View.GONE
+        zoomed.text = "%.1f×".format(z.scale)
+        zoomed.contentDescription = "Zoomed in ${zoomed.text}. Tap to see the whole picture"
+        placeShape()
+        wantDetail()
+    }
+
+    private val closeUp = Runnable { showDetail() }
+    private val reader = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var detailFor = 0
+
+    /** Proxies hold less detail than the camera file, so a paused close-up is read from the original after a moment. */
+    private fun wantDetail() {
+        detailFor++
+        viewer.removeCallbacks(closeUp)
+        if (preview.zoom.scale > 1.2f && player?.playing != true) viewer.postDelayed(closeUp, 350)
+    }
+
+    private fun showDetail() {
+        val s = seg ?: return
+        val m = media ?: return
+        val i = m.info ?: return
+        if (!m.proxy || !m.ready || detailShown == s.id to posUs) return
+        val ticket = detailFor
+        val at = s.inUs + posUs - segs.starts()[segs.at(posUs)]
+        val here = s.id to posUs
+        reader.execute {
+            runCatching {
+                contentResolver.openFileDescriptor(Uri.parse(m.uri), "r")!!.use { fd -> FfmpegSource("", fd.fd).use { src ->
+                    if (ticket != detailFor) return@execute
+                    src.seek(at.coerceAtMost(s.outUs - (1_000_000 / i.fps).toLong()))
+                    val f = src.next() ?: return@execute
+                    if (ticket != detailFor) return@execute
+                    val used = java.util.concurrent.CountDownLatch(1)
+                    preview.still(s.id, f, cameraYuv(i)) { used.countDown() }
+                    // The frame's memory belongs to the reader, so wait until the screen has copied it.
+                    if (used.await(3, java.util.concurrent.TimeUnit.SECONDS)) runOnUiThread { if (ticket == detailFor) detailShown = here }
+                } }
+            }
+        }
+    }
+    private var detailShown: Pair<String, Long>? = null
 
     private fun picked(x: Float, y: Float) = preview.pick(x, y) { (h, s, v) ->
         shape.picking = false
@@ -598,8 +697,8 @@ class MainActivity : Activity() {
     private fun apply(l: List<Segment>, done: Boolean) {
         segs = l
         if (done) {
-            project.change { it.withSegments(l) }
-            segs = project.segments
+            if (peek == null) project.change { it.withSegments(l) }
+            segs = line()
         }
         posUs = posUs.coerceIn(0, total())
         syncPlayer()
@@ -608,7 +707,7 @@ class MainActivity : Activity() {
 
     private fun step(f: Project.() -> Boolean) {
         if (!project.f()) return
-        segs = project.segments
+        segs = line()
         posUs = posUs.coerceIn(0, total())
         syncPlayer()
         show()
@@ -630,7 +729,7 @@ class MainActivity : Activity() {
         }
         arrange()
         showSwitches()
-        preview.setPieces(pieces, if (page == Page.COLOR) null else frameSize(), if (page == Page.COLOR && tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing && gradeOn) layerAt else -1)
+        preview.setPieces(pieces, if (page == Page.COLOR && tab == MASKS && showMask && grade.layers.isNotEmpty() && !comparing && gradeOn) layerAt else -1)
         listOf(grade.lift, grade.gamma, grade.gain, grade.offset).forEachIndexed { i, w -> if (wheels[i].value != w) wheels[i].value = w }
         sliders.forEach { (s, get) -> if (s.value != get(grade)) s.value = get(grade) }
         curve.tint = if (channel < 4) Ui.CHANNELS[channel] else Ui.TEXT
@@ -651,6 +750,7 @@ class MainActivity : Activity() {
         val fps = project.of(segs.firstOrNull())?.info?.fps ?: 25.0
         clock.text = if (segs.isEmpty()) "" else "${timecode(posUs, fps)} / ${timecode(total(), fps)}"
         title.text = media?.name ?: "Frame"
+        mediaPage.at(if (peek != null && total() > 0 && media?.ready == true) posUs.toFloat() / total() else null)
         val p = Jobs.current as? Prepare
         facts.text = if (p != null && media?.ready == true) "Preparing ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else media?.info?.summary ?: if (media != null) "Reading…" else "Color and edit"
     }
@@ -659,15 +759,17 @@ class MainActivity : Activity() {
 
     /** The project changed underneath: a file was read, a proxy finished, or an edit was saved. */
     private fun projectChanged() {
-        if (trimFrom == null) segs = project.segments
-        for (m in project.media.filter { it.error != null }) {
-            say("${m.name} could not be imported.\n${m.error}")
-            project.amend { it.without(m.id) }
+        if (trimFrom == null) segs = line()
+        project.media.filter { it.error != null }.let { bad ->
+            if (bad.isEmpty()) return@let
+            say((if (bad.size == 1) "One file could not be imported." else "${bad.size} files could not be imported.") + bad.take(8).joinToString("") { "\n\n${it.name}\n${it.error}" })
+            project.amend { d -> d.copy(media = d.media.filter { it.error == null }) }
         }
-        segs = if (trimFrom == null) project.segments else segs
+        if (peek != null && project[peek] == null) openClip(null)
+        segs = if (trimFrom == null) line() else segs
         project.notice?.let { project.notice = null; say(it) }
-        val used = segs.map { it.media }.toSet()
-        project.media.filter { it.id in used && !it.ready && it.error == null && Jobs.of(it.id).isEmpty() }.forEach { Jobs.add(this, Prepare(it.id)) }
+        Jobs.tidy(this, project)
+        mediaPage.refresh()
         syncPlayer()
         show()
         refreshJobs()
@@ -691,16 +793,20 @@ class MainActivity : Activity() {
     private fun syncPlayer() {
         val p = player ?: return
         val l = playables()
-        val key = l.map { "${it.id} ${it.file} ${it.inUs} ${it.outUs} ${it.volume}" }
+        val key = l.map { "${it.id} ${it.file} ${it.inUs} ${it.outUs} ${it.volume} ${it.sound != null} ${it.soundShiftUs}" }
         if (key == loaded) return
         loaded = key
         p.load(l, posUs)
+        detailShown = null
+        wantDetail()
     }
 
     private fun seekTo(us: Long) {
         if (player?.playing == true) setPlaying(false)
         player?.seek(us)
         moveTo(us)
+        detailShown = null
+        wantDetail()
     }
 
     /** The playhead moved, which can change the selected piece. */
@@ -714,6 +820,8 @@ class MainActivity : Activity() {
         val p = player
         if (on) p?.play() else p?.pause()
         val now = p?.playing == true
+        detailShown = null
+        wantDetail()
         playButton.setImageResource(if (now) R.drawable.ic_pause else R.drawable.ic_play)
         playButton.contentDescription = if (now) "Pause" else "Play"
         if (now) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -767,21 +875,24 @@ class MainActivity : Activity() {
     }
 
     private fun refreshJobs() {
-        val waiting = project.media.filter { !it.ready }
         val p = Jobs.current as? Prepare
-        importButton.visibility = if (segs.isEmpty()) View.VISIBLE else View.GONE
+        importButton.visibility = if (segs.isEmpty() && page != Page.MEDIA) View.VISIBLE else View.GONE
         status.text = when {
+            segs.isEmpty() && page == Page.MEDIA -> if (project.media.isEmpty() || peek != null) "" else "Tap a clip to look at it."
             segs.isEmpty() -> "Import log footage from your phone's storage or a card reader."
-            waiting.isEmpty() || media?.ready == true -> ""
+            media?.ready == true -> ""
             p != null -> "Preparing ${project[p.media]?.name ?: "clip"} for smooth playback, ${(p.progress * 100).toInt()}%"
             else -> "Waiting to be prepared"
         }
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
         showTime()
         val e = (Jobs.current as? Export)
+        val c = Jobs.current as? app.frame.media.CopyCard
+        if (c != null && page == Page.MEDIA) { status.text = "Copying the card, ${(c.progress * 100).toInt()}%"; status.visibility = View.VISIBLE }
         exportButton.text = if (e != null) "${(e.progress * 100).toInt()}%" else "Export"
         exportButton.alpha = if (e != null || canExport()) 1f else .4f
         fillDeliver()
+        if (page == Page.MEDIA) mediaPage.refresh()
         Jobs.message?.let { if (!isFinishing && hasWindowFocus()) { Jobs.message = null; say(it) } }
     }
 
@@ -789,10 +900,10 @@ class MainActivity : Activity() {
 
     // ---- Actions ----
 
-    private fun say(s: String) { if (!isFinishing) AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK", null).show() }
+    internal fun say(s: String) { if (!isFinishing) AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK", null).show() }
 
     private fun menu(at: View) = PopupMenu(this, at).apply {
-        val has = seg != null
+        val has = seg != null && peek == null
         fun item(s: String, on: Boolean, f: () -> Unit) = menu.add(s).apply { isEnabled = on }.setOnMenuItemClickListener { f(); true }
         item("Copy grade", has) { copied = grade }
         item("Paste grade", has && copied != null) { copied?.let { change(it, true) } }
@@ -840,10 +951,12 @@ class MainActivity : Activity() {
         for (side in listOf(full, 1080).filter { it <= full }.distinct()) deliverPage.addView(
             button(if (side == full) "Full size, $w×$h" else "${side}p", side == full) { setPlaying(false); Jobs.add(this, Export(side)) },
             LinearLayout.LayoutParams(MATCH_PARENT, dp(46)).apply { topMargin = dp(6) })
+        if (segs.any { s -> project.of(s)?.info?.let { val (a, b) = canvas(it); a * h != b * w } == true })
+            deliverPage.addView(words("The finished video has the shape of the first clip. Clips of another shape get black bars.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
         deliverPage.addView(words("10-bit H.265 with sound, made from the original files and saved to Movies/Frame.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
     }
 
-    private fun canExport() = segs.isNotEmpty() && segs.all { project.of(it)?.ready == true }
+    private fun canExport() = project.segments.isNotEmpty() && project.segments.all { project.of(it)?.ready == true }
 
     private fun pickClips() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED && !asked) {
@@ -854,12 +967,18 @@ class MainActivity : Activity() {
     private var asked = false
     override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) = pick(PICK_CLIPS, "video/*", true)
 
-    private fun pick(code: Int, type: String, many: Boolean) = try {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many), code)
+    private fun pick(code: Int, type: String, many: Boolean, types: Array<String>? = null) = try {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many).apply { if (types != null) putExtra(Intent.EXTRA_MIME_TYPES, types) }, code)
     } catch (e: android.content.ActivityNotFoundException) { say("This phone has no file picker.") }
 
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         if (result != RESULT_OK || data == null) return
+        if (code == PICK_FOLDER) {
+            val u = data.data ?: return
+            runCatching { contentResolver.takePersistableUriPermission(u, data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) }
+            picked.also { picked = null }?.invoke(u)
+            return
+        }
         val uris = data.clipData?.let { c -> List(c.itemCount) { c.getItemAt(it).uri } } ?: listOfNotNull(data.data)
         if (code == PICK_LUT) {
             val u = uris.firstOrNull() ?: return
@@ -871,15 +990,31 @@ class MainActivity : Activity() {
         val added = uris.map { u ->
             // Keep access after a restart. Some providers do not offer it; the clip still works until then.
             runCatching { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            Media(newId(), u.toString(), nameOf(u))
+            Media(newId(), u.toString(), nameOf(u), soundOnly = contentResolver.getType(u)?.startsWith("audio/") == true)
         }
+        if (code == PICK_FILE) { picked.also { picked = null }?.invoke(Uri.parse(added.single().uri)); return }
+        if (code == PICK_POOL) { project.change { d -> d.copy(media = d.media + added.map { it.copy(bin = poolBin) }) }; projectChanged(); return }
         project.change { d -> d.copy(media = d.media + added).withSegments(d.segments + added.map { Segment(newId(), it.id) }) }
         projectChanged()
     }
 
-    private fun nameOf(u: Uri) = runCatching {
+    /** What to do with the file or folder being picked. */
+    private var picked: ((Uri) -> Unit)? = null
+    private var poolBin: String? = null
+
+    internal fun pickMedia(bin: String?) { poolBin = bin; pick(PICK_POOL, "*/*", true, arrayOf("video/*", "audio/*")) }
+    internal fun pickFile(f: (Uri) -> Unit) { picked = f; pick(PICK_FILE, "*/*", false, arrayOf("video/*", "audio/*")) }
+    internal fun pickFolder(write: Boolean = false, f: (Uri) -> Unit) {
+        picked = f
+        if (write) android.widget.Toast.makeText(this, "Now choose where to put the copy", android.widget.Toast.LENGTH_LONG).show()
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), PICK_FOLDER)
+        } catch (e: android.content.ActivityNotFoundException) { say("This phone has no file picker.") }
+    }
+
+    internal fun nameOf(u: Uri) = runCatching {
         contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
     }.getOrNull() ?: u.lastPathSegment ?: "Clip"
 
-    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val MASKS = 3 }
+    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val MASKS = 3 }
 }

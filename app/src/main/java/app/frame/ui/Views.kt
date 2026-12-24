@@ -26,6 +26,7 @@ import kotlin.math.sin
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import app.frame.color.Curve
 import app.frame.color.Wheel
 import app.frame.color.near
@@ -476,6 +477,37 @@ class Track(
     }
 }
 
+/** Holds the picture. Two fingers zoom and move it, one finger moves it while it is enlarged, and a double tap zooms in or out. */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+class Viewer(
+    c: Context, private val onTap: () -> Unit, private val onDoubleTap: (Float, Float) -> Unit,
+    /** Factor, the point it is around, and the movement in pixels. */
+    private val onZoom: (Float, Float, Float, Float, Float) -> Unit,
+) : FrameLayout(c) {
+    private var lastX = 0f; private var lastY = 0f
+    private val pinch = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(g: ScaleGestureDetector): Boolean { lastX = g.focusX; lastY = g.focusY; return true }
+        override fun onScale(g: ScaleGestureDetector): Boolean {
+            onZoom(g.scaleFactor, lastX, lastY, g.focusX - lastX, g.focusY - lastY)
+            lastX = g.focusX; lastY = g.focusY
+            return true
+        }
+    }).apply { isQuickScaleEnabled = false }
+    private val touch = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap(); return true }
+        override fun onDoubleTap(e: MotionEvent): Boolean { onDoubleTap(e.x, e.y); return true }
+        override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (b.pointerCount == 1 && !pinch.isInProgress) onZoom(1f, b.x, b.y, -dx, -dy)
+            return true
+        }
+    })
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean { pinch.onTouchEvent(e); return super.dispatchTouchEvent(e) }
+    override fun onInterceptTouchEvent(e: MotionEvent) = e.pointerCount > 1
+    override fun onTouchEvent(e: MotionEvent) = touch.onTouchEvent(e) || true
+}
+
 /** Draws a mask's shape over the picture. Drag inside to move it, or drag a dot to resize it. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, private val onPick: (Float, Float) -> Unit) : Control(c) {
@@ -538,7 +570,9 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, priv
                 val near = place(l, hs[i].first, hs[i].second).let { hypot(it.first - e.x, it.second - e.y) } < 26 * d
                 grab = if (!near) 1 else if (hs[i].first != 0f) 2 else 3
             }
-            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            // A second finger arrived to zoom: take back what the first one moved.
+            MotionEvent.ACTION_CANCEL -> { layer = from; onChange(from, true) }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                 val h = picture.height()
                 val dx = (e.x - downX) / h; val dy = (e.y - downY) / h
                 val s = sin(from.angle * 2 * PI.toFloat()); val k = cos(from.angle * 2 * PI.toFloat())

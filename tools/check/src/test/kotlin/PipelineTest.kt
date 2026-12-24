@@ -205,6 +205,18 @@ class PipelineTest {
         t.release()
     }
 
+    /** A close-up must be the same picture, masks included, as that part of the whole, for every way the phone was held. */
+    @Test fun closeUpsMatchTheWhole() {
+        load(); val g = listOf(Grade(contrast = 1.2f), Grade(exposure = .3f, layers = listOf(Layer(exposure = 1f, cx = .6f, rx = .2f))))
+        for (rot in listOf(0, 90, 180, 270)) for (top in listOf(false, true)) for (f in listOf(Footage(), Footage(Log.VLOG))) {
+            val whole = draw(64, 64) { r.grade(g, f, null, 0f, top, rot) }
+            // The part 16..48 across and 8..40 down, at the same scale.
+            val part = draw(32, 32) { r.grade(g, f, null, 0f, top, rot, crop = listOf(.25f, .125f, .5f, .5f)) }
+            for (y in 0 until 32) for (x in 0 until 32) { val row = if (top) 63 - (8 + 31 - y) else 8 + y
+                for (k in 0..2) assertEquals("$rot $top $x,$y", whole[(row * 64 + 16 + x) * 4 + k], part[(y * 32 + x) * 4 + k], 1.5e-3f) }
+        }
+    }
+
     @Test fun rec709LookIsSensible() {
         fun grey(stops: Double) = reference(Grade(), DoubleArray(3) { SLog3.encode(.18 * 2.0.pow(stops)) })[0]
         println((-6..7).joinToString { "$it:%.3f".format(grey(it.toDouble())) })

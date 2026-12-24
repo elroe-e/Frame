@@ -136,6 +136,33 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
     }
     private var from = Long.MIN_VALUE
 
+    /** The nearest frame at or before [us] that stands alone, which is quick to reach in any clip. */
+    fun keyframe(us: Long): Planes? {
+        d.codec.skip_frame(AVDISCARD_NONKEY)
+        d.seek(us)
+        from = Long.MIN_VALUE
+        return next()
+    }
+
+    /** Camera, lens, date and timecode, as far as the file says. [xml] is Sony's own description. */
+    fun notes(xml: String): Map<String, String> {
+        val tags = HashMap<String, String>()
+        for (m in listOf(d.fmt.metadata()) + List(d.fmt.nb_streams()) { d.fmt.streams(it).metadata() }) {
+            var e = av_dict_get(m, "", null, AV_DICT_IGNORE_SUFFIX)
+            while (e != null && !e.isNull) { tags.putIfAbsent(e.key().string.lowercase(), e.value().string); e = av_dict_get(m, "", e, AV_DICT_IGNORE_SUFFIX) }
+        }
+        fun xml(tag: String, attribute: String) = Regex("<$tag\\b[^>]*\\b$attribute=\"([^\"]+)").find(xml)?.groupValues?.get(1)
+        fun tag(vararg k: String) = k.firstNotNullOfOrNull { tags[it]?.trim()?.ifEmpty { null } }
+        val make = xml("Device", "manufacturer") ?: tag("com.apple.quicktime.make", "com.android.manufacturer", "make")
+        val model = xml("Device", "modelName") ?: tag("com.apple.quicktime.model", "com.android.model", "model")
+        return listOf(
+            "Camera" to listOfNotNull(make, model).joinToString(" ").ifEmpty { null },
+            "Lens" to (xml("Lens", "modelName") ?: tag("com.apple.quicktime.camera.lens_model", "lens")),
+            "Shot" to (xml("CreationDate", "value") ?: tag("com.apple.quicktime.creationdate", "creation_time"))?.take(19)?.replace('T', ' '),
+            "Timecode" to tag("timecode"),
+        ).mapNotNull { (k, v) -> v?.let { k to it } }.toMap()
+    }
+
     /** A first guess at how the clip was recorded, from what the camera wrote into the file. */
     fun guessLog(xml: String): Log {
         fun tag(k: String) = av_dict_get(d.fmt.metadata(), k, null, 0)?.value()?.string
@@ -201,6 +228,8 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
 class FfmpegAudio(path: String, fd: Int = -1, private val onClose: () -> Unit = {}) : Closeable {
     private val d = Demux(path, fd, AVMEDIA_TYPE_AUDIO)
     private val swr = SwrContext(null)
+    val durationUs = maxOf(0L, d.fmt.duration())
+    val format: String = "${avcodec_get_name(d.stream.codecpar().codec_id()).string} ${d.codec.sample_rate() / 1000.0} kHz"
     private var out = BytePointer(1L)
     private var ended = false
 

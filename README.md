@@ -16,6 +16,8 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
 
+`MediaPage.kt` shows the pool. `Card.kt` reads folders and copies cards with checksums, and `SoundSync.kt` lines up two recordings by how their loudness rises and falls, which is exact to about 1/100 second. The camera files stay where they are.
+
 `Player` plays the timeline with two decoders taking turns, so cuts are gapless, and the sound is the clock. `Jobs.kt` makes proxies and exports in the background.
 
 ## Checks without a phone or an Android SDK

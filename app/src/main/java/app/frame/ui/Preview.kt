@@ -15,6 +15,7 @@ import app.frame.color.YuvToCode
 import app.frame.gl.Renderer as Engine
 import app.frame.gl.Target
 import app.frame.gl.newTexture
+import app.frame.media.Planes
 import java.nio.ByteBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -25,13 +26,29 @@ class PieceView(
     val footage: Footage, val nodes: List<Grade>, val cube: Cube?,
 )
 
-/** Where a picture sits: centred in the canvas, which is centred in the view. */
-fun fit(viewW: Int, viewH: Int, canvas: Pair<Int, Int>, picture: Pair<Int, Int>): RectF {
-    val k = minOf(viewW.toFloat() / canvas.first, viewH.toFloat() / canvas.second)
-    val w = canvas.first * k; val h = canvas.second * k
-    val z = minOf(w / picture.first, h / picture.second)
-    val pw = picture.first * z; val ph = picture.second * z
-    return RectF((viewW - pw) / 2, (viewH - ph) / 2, (viewW + pw) / 2, (viewH + ph) / 2)
+/** How far the picture is enlarged, and which point of it (0..1) sits in the middle. */
+data class Zoom(val scale: Float = 1f, val x: Float = .5f, val y: Float = .5f) {
+    /** Where a picture of this shape sits in the view: as large as it fits, then enlarged. It never leaves a gap it need not. */
+    fun place(viewW: Int, viewH: Int, shape: Pair<Int, Int>): RectF {
+        val k = minOf(viewW.toFloat() / shape.first, viewH.toFloat() / shape.second) * scale
+        fun start(view: Int, size: Float, at: Float) = if (size <= view) (view - size) / 2 else (view / 2f - at * size).coerceIn(view - size, 0f)
+        val w = shape.first * k; val h = shape.second * k
+        val l = start(viewW, w, x); val t = start(viewH, h, y)
+        return RectF(l, t, l + w, t + h)
+    }
+
+    /** Enlarges by [by] around a point of the view and moves by [dx], [dy] pixels, stopping at the picture's edges. */
+    fun change(by: Float, atX: Float, atY: Float, dx: Float, dy: Float, viewW: Int, viewH: Int, shape: Pair<Int, Int>): Zoom {
+        val r = place(viewW, viewH, shape)
+        val s = (scale * by).coerceIn(1f, MAX)
+        if (s == 1f) return Zoom()
+        val u = (atX - r.left) / r.width(); val v = (atY - r.top) / r.height()
+        val w = r.width() * s / scale; val h = r.height() * s / scale
+        val q = Zoom(s, u + (viewW / 2f - atX - dx) / w, v + (viewH / 2f - atY - dy) / h)
+        return q.place(viewW, viewH, shape).let { p -> q.copy(x = (viewW / 2f - p.left) / w, y = (viewH / 2f - p.top) / h) }
+    }
+
+    companion object { const val MAX = 16f }
 }
 
 /** The live picture. Two decoders feed it in turn; every grade change redraws the current frame. */
@@ -53,7 +70,10 @@ class Preview(
     private var drawn = -1
     @Volatile private var active = -1
     @Volatile private var pieces: Map<String, PieceView> = emptyMap()
-    @Volatile private var canvas: Pair<Int, Int>? = null
+    @Volatile var zoom = Zoom()
+        set(v) { field = v; requestRender() }
+    /** Whether [Slot] frames were loaded in full rather than at 1080p. */
+    private var fine = false
     @Volatile private var matte = -1
 
     init {
@@ -65,15 +85,21 @@ class Preview(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    /** Without a [canvas] every piece fills the view by itself. */
-    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>?, matte: Int) {
-        pieces = p; this.canvas = canvas; this.matte = matte
+    fun setPieces(p: Map<String, PieceView>, matte: Int) {
+        pieces = p; this.matte = matte
         requestRender()
     }
 
     /** Says which piece the next frames on a decoder belong to. Any thread. */
     fun setSlot(slot: Int, piece: String) { slots[slot].piece = piece; if (slot == active) requestRender() }
     fun setActive(slot: Int) { active = slot; requestRender() }
+
+    /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. [done] runs in any case. */
+    fun still(piece: String, f: Planes, yuv: YuvToCode, done: () -> Unit) = queueEvent {
+        val s = slots.getOrNull(active)
+        if (s?.piece == piece && !s.fresh && drawn == active) { r?.load(f, yuv); requestRender() }
+        done()
+    }
 
     /** Hue, saturation and brightness at a point of the picture (0..1 from the top left), as the masks see them. */
     fun pick(x: Float, y: Float, done: (FloatArray) -> Unit) = queueEvent {
@@ -127,10 +153,12 @@ class Preview(
                 slot.st!!.updateTexImage()
                 slot.has = true
             }
-            if (slot.has && (fresh || drawn != i)) {
+            val z = zoom.scale > 1.2f
+            if (slot.has && (fresh || drawn != i || (z && !fine))) {
+                fine = z
                 slot.st!!.getTransformMatrix(matrix)
-                // Larger previews than 1080p only cost battery on a phone screen.
-                val k = minOf(1f, 1080f / minOf(p.width, p.height))
+                // Larger previews than 1080p only cost battery on a phone screen, until someone looks closely.
+                val k = if (z) 1f else minOf(1f, 1080f / minOf(p.width, p.height))
                 r.loadExternal(slot.tex, matrix, (p.width * k).toInt(), (p.height * k).toInt(), p.yuv, p.videoRange)
                 drawn = i
             }
@@ -141,11 +169,19 @@ class Preview(
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         if (p == null || drawn != i) return
         val shape = if (p.rotation % 180 != 0) p.height to p.width else p.width to p.height
-        val q = fit(viewW, viewH, canvas ?: shape, shape)
-        GLES30.glViewport(q.left.toInt(), q.top.toInt(), q.width().toInt(), q.height().toInt())
-        r.grade(p.nodes, p.footage, p.cube, 1f / 1023, toSurface = true, rotation = p.rotation, matte = matte)
+        val z = zoom
+        val q = z.place(viewW, viewH, shape)
+        // Only the part in view is drawn, so looking closely costs no more than looking at the whole.
+        val left = maxOf(0, q.left.toInt()); val top = maxOf(0, q.top.toInt())
+        val right = minOf(viewW, q.right.toInt()); val bottom = minOf(viewH, q.bottom.toInt())
+        if (right <= left || bottom <= top) return
+        val crop = if (z.scale == 1f) Engine.WHOLE else listOf((left - q.left) / q.width(), (top - q.top) / q.height(), (right - left) / q.width(), (bottom - top) / q.height())
+        GLES30.glViewport(left, viewH - bottom, right - left, bottom - top)
+        r.grade(p.nodes, p.footage, p.cube, 1f / 1023, toSurface = true, rotation = p.rotation, matte = matte, crop = crop)
         small!!.bind()
-        r.again(p.nodes, p.footage, p.cube, 0f, toSurface = false)
+        // The scopes always measure the whole picture.
+        if (z.scale == 1f) r.again(p.nodes, p.footage, p.cube, 0f, toSurface = false)
+        else r.grade(p.nodes, p.footage, p.cube, 0f, toSurface = false, rotation = p.rotation, chain = 1)
         pixels.position(0)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, SW, SH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)

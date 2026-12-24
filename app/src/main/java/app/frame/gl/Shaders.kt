@@ -140,6 +140,7 @@ uniform float uContrast, uPivot, uSaturation, uShadows, uHighlights;
 uniform int uLayers, uMatte, uStage;
 uniform bool uBalance, uHue;
 uniform float uAspect;
+uniform vec4 uCrop;
 uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uAdjustA[4], uAdjustB[4];
 
 const float BLACK = 95.0 / 1023.0;
@@ -206,7 +207,7 @@ void main() {
     c = y + (c - y) * uSaturation;
     if (uHue) c = hueCurves(c);
     if (uStage == 1) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
-    vec2 pic = (gl_FragCoord.xy - uView.xy) * uView.zw;
+    vec2 pic = uCrop.xy + (gl_FragCoord.xy - uView.xy) * uView.zw * uCrop.zw;
     float matte = t.a;
     for (int i = 0; i < uLayers; i++) {
         vec3 k = split(c);

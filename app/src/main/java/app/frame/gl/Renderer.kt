@@ -108,7 +108,8 @@ class Renderer {
     private var planesKey = ""
     /** A pass, the picture it made last, and what that was made from. */
     private class Step { var picture: Target? = null; var from: List<Any?>? = null; var curves = 0; var grade: Grade? = null; var params: GradeParams? = null }
-    private val steps = ArrayList<Step>()
+    /** Two chains, so that a small picture for the scopes does not throw away the big one's passes. */
+    private val chains = List(2) { ArrayList<Step>() }
     /** Counts the frames loaded, so that passes can tell a new one. */
     private var frame = 0
     /** Passes drawn so far, for the tests. */
@@ -199,19 +200,16 @@ class Renderer {
         draw(external, uv)
     }
 
-    /** Picture coordinates for drawing: off-screen keeps the top row first, surfaces need it flipped. */
-    private fun uv(toSurface: Boolean, rotation: Int): FloatArray {
-        // Maps output (x, y from top) back to the stored picture for a clockwise display rotation.
-        val (a, b, c, d) = when ((rotation % 360 + 360) % 360) {
-            90 -> listOf(0f, 1f, -1f, 0f)
-            180 -> listOf(-1f, 0f, 0f, -1f)
-            270 -> listOf(0f, -1f, 1f, 0f)
-            else -> listOf(1f, 0f, 0f, 1f)
+    /** Picture coordinates for drawing: off-screen keeps the top row first, surfaces need it flipped. [crop] is the part to show. */
+    private fun uv(toSurface: Boolean, rotation: Int, crop: List<Float> = WHOLE): FloatArray {
+        // Where the output point (x, y from the top) lies in the stored picture, for a clockwise display rotation.
+        fun at(x: Float, y: Float): Pair<Float, Float> {
+            val u = crop[0] + x * crop[2]
+            val v = crop[1] + (if (toSurface) 1 - y else y) * crop[3]
+            return when ((rotation % 360 + 360) % 360) { 90 -> v to 1 - u; 180 -> 1 - u to 1 - v; 270 -> 1 - v to u; else -> u to v }
         }
-        // u = a*x + b*y + e, v = c*x + d*y + f, chosen so that 0..1 maps onto 0..1.
-        val e = -minOf(0f, a) - minOf(0f, b)
-        val f = -minOf(0f, c) - minOf(0f, d)
-        return if (toSurface) floatArrayOf(a, c, 0f, -b, -d, 0f, b + e, d + f, 1f) else floatArrayOf(a, c, 0f, b, d, 0f, e, f, 1f)
+        val o = at(0f, 0f); val x = at(1f, 0f); val y = at(0f, 1f)
+        return floatArrayOf(x.first - o.first, x.second - o.second, 0f, y.first - o.first, y.second - o.second, 0f, o.first, o.second, 1f)
     }
 
     private fun transfer(l: Log, unit: Int) {
@@ -233,31 +231,32 @@ class Renderer {
         GL.glTexImage3D(GL.GL_TEXTURE_3D, 0, GL.GL_RGB32F, n, n, n, 0, GL.GL_RGB, GL.GL_FLOAT, (cube?.rgb ?: FloatArray(24)).direct())
     }
 
-    /** A picture part way along the chain. [rotation] is still to be applied when it is drawn. */
-    private class Stage(val texture: Int, val rotation: Int, val width: Int, val height: Int, val from: List<Any?>)
+    /** A picture part way along the chain. [rotation] and [crop] are still to be applied when it is drawn. */
+    private class Stage(val texture: Int, val rotation: Int, val crop: List<Float>, val from: List<Any?>)
 
     /** The picture after pass [i], drawn again only if [what] it is made from or the picture [before] it changed. */
-    private fun step(i: Int, before: Stage, what: List<Any?>, w: Int, h: Int, draw: (Step, FloatArray) -> Unit): Stage {
+    private fun step(steps: ArrayList<Step>, i: Int, before: Stage, what: List<Any?>, w: Int, h: Int, draw: (Step, FloatArray) -> Unit): Stage {
         while (steps.size <= i) steps += Step()
         val s = steps[i]
         val from = listOf(before.from, what, w, h)
         if (s.from != from) {
             val t = s.picture?.takeIf { it.width == w && it.height == h } ?: run { s.picture?.release(); Target(w, h, GL.GL_RGBA32F).also { s.picture = it } }
             t.bind()
-            draw(s, uv(false, before.rotation))
+            draw(s, uv(false, before.rotation, before.crop))
             drawn++
             s.from = from
         }
-        return Stage(s.picture!!.texture, 0, w, h, from)
+        return Stage(s.picture!!.texture, 0, WHOLE, from)
     }
 
     /** Runs the input transform and the first [count] nodes at [w] x [h], leaving out passes that would change nothing. */
-    private fun run(nodes: List<Grade>, count: Int, footage: Footage, w: Int, h: Int, rotation: Int, matte: Int): Stage {
+    private fun run(nodes: List<Grade>, count: Int, footage: Footage, w: Int, h: Int, rotation: Int, matte: Int, crop: List<Float> = WHOLE, chain: Int = 0): Stage {
+        val steps = chains[chain]
         val s = source!!
-        var at = Stage(s.texture, rotation, s.width, s.height, listOf(frame, rotation))
-        smooth(s, if (rotation % 180 == 0) s.width != w || s.height != h else s.width != h || s.height != w)
+        var at = Stage(s.texture, rotation, crop, listOf(frame, rotation, crop))
+        smooth(s, crop != WHOLE || if (rotation % 180 == 0) s.width != w || s.height != h else s.width != h || s.height != w)
         val p = InputParams(footage)
-        if (!p.nothing) at = at.let { b -> step(0, b, listOf(footage), w, h) { _, uv ->
+        if (!p.nothing) at = at.let { b -> step(steps, 0, b, listOf(footage), w, h) { _, uv ->
             GL.glUseProgram(input.id)
             transfer(footage.log, 3); texture(0, GL.GL_TEXTURE_2D, b.texture)
             input.set("uTex", 0); input.set("uTransfer", 3)
@@ -267,7 +266,7 @@ class Renderer {
         for (i in 0 until count) {
             val g = nodes[i].let { it.copy(look = Look.LOG, lut = "", lutMix = 1f, lutSLog3 = false) } // the look is not part of a node's picture
             val shown = if (i == nodes.size - 1) matte else -1
-            if (!g.neutral) at = at.let { b -> step(i + 1, b, listOf(g, shown), w, h) { st, uv -> node(st, b, g, w.toFloat() / h, shown, uv, false) } }
+            if (!g.neutral) at = at.let { b -> step(steps, i + 1, b, listOf(g, shown, crop), w, h) { st, uv -> node(st, b, g, w / crop[2] / (h / crop[3]), crop, shown, uv, false) } }
         }
         return at
     }
@@ -278,7 +277,7 @@ class Renderer {
         for (k in intArrayOf(GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER)) GL.glTexParameteri(GL.GL_TEXTURE_2D, k, if (on) GL.GL_LINEAR else GL.GL_NEAREST)
     }
 
-    private fun node(st: Step, from: Stage, g: Grade, aspect: Float, matte: Int, uv: FloatArray, pick: Boolean) {
+    private fun node(st: Step, from: Stage, g: Grade, aspect: Float, crop: List<Float>, matte: Int, uv: FloatArray, pick: Boolean) {
         if (st.curves == 0) {
             GL.glActiveTexture(GL.GL_TEXTURE1)
             st.curves = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
@@ -302,7 +301,7 @@ class Renderer {
             set("uContrast", p.contrast); set("uPivot", p.pivot); set("uSaturation", p.saturation)
             set("uShadows", p.shadows); set("uHighlights", p.highlights)
             set("uHue", if (p.hueOn) 1 else 0); set("uLayers", p.layers); set("uMatte", matte); set("uStage", if (pick) 1 else 0)
-            set("uAspect", aspect)
+            set("uAspect", aspect); GL.glUniform4f(this["uCrop"], crop[0], crop[1], crop[2], crop[3])
             for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
                 GL.glUniform4fv(this[n], app.frame.color.Layer.MAX, v, 0)
         }
@@ -323,16 +322,19 @@ class Renderer {
 
     /** The graded picture last drawn, waiting for its look. */
     private var graded: Stage? = null
-    private var size = 1 to 1
 
     /** Draw the loaded frame through the grade into the bound target. The passes run at that target's size. */
     fun grade(
         nodes: List<Grade>, footage: Footage, cube: Cube?, dither: Float, toSurface: Boolean = true, rotation: Int = 0,
         /** Layer of the last node whose mask to show by dimming everything outside it, or -1. */
         matte: Int = -1,
+        /** The part of the picture to show, as left, top, width and height between 0 and 1. */
+        crop: List<Float> = WHOLE,
+        /** 1 for a second picture of the same frame, such as the scopes' while zoomed in. */
+        chain: Int = 0,
     ) {
         if (source == null) return
-        graded = keepingTarget { w, h -> size = w to h; run(nodes, nodes.size, footage, w, h, rotation, matte) }
+        graded = keepingTarget { w, h -> run(nodes, nodes.size, footage, w, h, rotation, matte, crop, chain) }
         again(nodes, footage, cube, dither, toSurface, matte >= 0)
     }
 
@@ -352,7 +354,7 @@ class Renderer {
             mat("uToLut", Gamut.S_GAMUT3_CINE.to(footage.log.gamut).gl()); set("uLutOwn", if (g.lutSLog3) 0 else 1)
             set("uLutMix", g.lutMix); set("uDither", dither); set("uLook", look.ordinal); set("uMatte", if (matte) 1 else 0)
         }
-        draw(output, uv(toSurface, s.rotation))
+        draw(output, uv(toSurface, s.rotation, s.crop))
         drawn++
     }
 
@@ -362,9 +364,8 @@ class Renderer {
     fun pick(nodes: List<Grade>, k: Int, footage: Footage, rotation: Int) {
         if (source == null) return
         val (w, h) = keepingTarget { w, h -> w to h }
-        // Reuses the pictures of the last [grade] where it can, so run at their size.
-        val before = keepingTarget { _, _ -> run(nodes, k, footage, size.first, size.second, rotation, -1) }
-        node(picker, before, nodes[k], w.toFloat() / h, -1, uv(false, before.rotation), true)
+        val before = keepingTarget { _, _ -> run(nodes, k, footage, w, h, rotation, -1, WHOLE, 1) }
+        node(picker, before, nodes[k], w.toFloat() / h, WHOLE, -1, uv(false, before.rotation), true)
     }
 
     /** Draw the loaded frame untouched (S-Log3 code values), used for proxies. */
@@ -376,4 +377,6 @@ class Renderer {
         copy.set("uTex", 0)
         draw(copy, uv(toSurface, 0))
     }
+
+    companion object { val WHOLE = listOf(0f, 0f, 1f, 1f) }
 }

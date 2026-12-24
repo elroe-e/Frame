@@ -34,6 +34,8 @@ class Playable(
     /** Identifies the picture file, so cuts within one file do not reopen it. */
     val file: String,
     val picture: () -> android.os.ParcelFileDescriptor, val sound: (() -> FfmpegAudio)?,
+    /** How far ahead of the picture's own time a separate recording runs. */
+    val soundShiftUs: Long = 0,
 ) {
     val endUs get() = startUs + outUs - inUs
 }
@@ -69,7 +71,8 @@ fun timelineSound(items: List<Playable>, fromUs: Long, emit: (ByteArray) -> Bool
         }
         if (p.sound != null && p.volume > 0f) try {
             p.sound.invoke().use { a ->
-                val target = p.inUs + begin - p.startUs
+                val target = p.inUs + begin - p.startUs + p.soundShiftUs
+                // A recording that starts after the clip leaves silence before it.
                 a.seek(target)
                 var skip = Long.MIN_VALUE
                 while (left > 0) {
