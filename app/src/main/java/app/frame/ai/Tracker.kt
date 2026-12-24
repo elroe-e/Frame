@@ -126,24 +126,47 @@ class Tracker(private val see: Net, private val follow: Net, private val remembe
  */
 fun unpack(task: File, into: File) {
     into.mkdirs()
-    val at = java.util.zip.ZipFile(task).use { z -> z.entries().asSequence().first { it.name.endsWith(".xpak") }.let { e -> check(e.method == java.util.zip.ZipEntry.STORED); File(into, "all").also { f -> z.getInputStream(e).use { i -> f.outputStream().use(i::copyTo) } } } }
-    try {
-        RandomAccessFile(at, "r").use { f ->
-            val head = ByteArray(8).also(f::readFully)
-            if (String(head, 0, 4, Charsets.ISO_8859_1) != "XPAK") throw java.io.IOException("This is not a model file that Frame knows.")
-            val list = ByteArray(ByteBuffer.wrap(head, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int).also(f::readFully)
-            for ((k, v) in fields(list)) if (k == 3) {
-                val part = fields(v as ByteArray).toMap()
-                val place = fields(part.getValue(2) as ByteArray).toMap()
-                f.seek(place.getValue(1) as Long)
-                File(into, String(part.getValue(1) as ByteArray).substringAfterLast('/')).outputStream().use { o ->
-                    var left = place.getValue(2) as Long
-                    val b = ByteArray(1 shl 16)
-                    while (left > 0) { val n = f.read(b, 0, minOf(left, b.size.toLong()).toInt()); if (n < 0) throw java.io.EOFException(); o.write(b, 0, n); left -= n }
-                }
+    RandomAccessFile(task, "r").use { f ->
+        val base = packAt(f)
+        f.seek(base)
+        val head = ByteArray(8).also(f::readFully)
+        if (String(head, 0, 4, Charsets.ISO_8859_1) != "XPAK") throw unknown()
+        val list = ByteArray(ByteBuffer.wrap(head, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int).also(f::readFully)
+        for ((k, v) in fields(list)) if (k == 3) {
+            val part = fields(v as ByteArray).toMap()
+            val place = fields(part.getValue(2) as ByteArray).toMap()
+            f.seek(base + (place.getValue(1) as Long))
+            File(into, String(part.getValue(1) as ByteArray).substringAfterLast('/')).outputStream().use { o ->
+                var left = place.getValue(2) as Long
+                val b = ByteArray(1 shl 16)
+                while (left > 0) { val n = f.read(b, 0, minOf(left, b.size.toLong()).toInt()); if (n < 0) throw java.io.EOFException(); o.write(b, 0, n); left -= n }
             }
         }
-    } finally { at.delete() }
+    }
+}
+
+private fun unknown() = java.io.IOException("This is not a model file that Frame knows.")
+
+/**
+ * Where the XPAK file begins inside the zip. These zips start with some empty bytes, so that the parts lie at round
+ * places, and Android's own zip reader refuses to open such a file. So the zip's table of contents is read here.
+ */
+private fun packAt(f: RandomAccessFile): Long {
+    fun read(at: Long, n: Int) = ByteArray(n).also { if (at < 0) throw unknown(); f.seek(at); f.readFully(it) }.let { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN) }
+    val end = read(maxOf(0, f.length() - 65_557), minOf(f.length(), 65_557).toInt())
+    val e = (end.limit() - 22 downTo 0).firstOrNull { end.getInt(it) == 0x06054b50 } ?: throw unknown()
+    val count = end.getShort(e + 10).toInt(); var at = end.getInt(e + 16).toLong() and 0xffffffffL
+    repeat(count) {
+        val h = read(at, 46)
+        if (h.getInt(0) != 0x02014b50) throw unknown()
+        val name = String(read(at + 46, h.getShort(28).toInt()).array())
+        if (name.endsWith(".xpak") && h.getShort(10).toInt() == 0) {
+            val own = (h.getInt(42).toLong() and 0xffffffffL); val l = read(own, 30)
+            return own + 30 + l.getShort(26) + l.getShort(28)
+        }
+        at += 46 + h.getShort(28) + h.getShort(30) + h.getShort(32)
+    }
+    throw unknown()
 }
 
 /** The fields of a protocol buffer message: a number for each, with a Long or a ByteArray. */
@@ -157,7 +180,7 @@ private fun fields(b: ByteArray): List<Pair<Int, Any>> {
             0 -> number()
             1 -> ByteBuffer.wrap(b, i, 8).order(ByteOrder.LITTLE_ENDIAN).long.also { i += 8 }
             2 -> { val n = number().toInt(); b.copyOfRange(i, i + n).also { i += n } }
-            else -> throw java.io.IOException("This is not a model file that Frame knows.")
+            else -> throw unknown()
         }
     }
     return out

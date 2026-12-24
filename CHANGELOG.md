@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8-test3
+- Fixed: the speed test stopped after downloading 40 MB with "Entry at offset zero has invalid LFH signature". The download was fine, but Android's own zip reader refuses these model files. Frame now reads them itself.
+- If one model does not load, the test goes on with the others.
+
 ## 0.8-test2
 - Fixed: the subject mask speed test did not open ("The clip has no more frames here"). It looked at the place where clips were last added, which is the end of the clip, instead of at the playhead.
 - Close to the end of a clip, the test now starts earlier, so that ten seconds are left to follow.

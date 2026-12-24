@@ -64,6 +64,9 @@ class TrackerTest {
         a.copyInto(pack, 512); b.copyInto(pack, 512 + a.size + 10)
         val dir = java.nio.file.Files.createTempDirectory("x").toFile(); val f = File(dir, "m.task")
         java.util.zip.ZipOutputStream(f.outputStream()).use { z -> z.setMethod(java.util.zip.ZipOutputStream.STORED); z.putNextEntry(java.util.zip.ZipEntry("mask_tracker.xpak").apply { size = pack.size.toLong(); crc = java.util.zip.CRC32().apply { update(pack) }.value }); z.write(pack) }
+        // The real files begin with 23 empty bytes, which Android's own zip reader refuses.
+        val z = f.readBytes(); val by = 23; val m = ByteBuffer.wrap(z).order(ByteOrder.LITTLE_ENDIAN); val e = z.size - 22; val at = m.getInt(e + 16)
+        m.putInt(e + 16, at + by); m.putInt(at + 42, m.getInt(at + 42) + by); f.writeBytes(ByteArray(by) + z)
         val into = File(dir, "out"); unpack(f, into)
         assertArrayEquals(a, File(into, "a.tflite").readBytes()); assertArrayEquals(b, File(into, "b.pb").readBytes())
         assertFalse(File(dir, "b.pb").exists()); assertEquals(setOf("a.tflite", "b.pb"), into.list()!!.toSet())

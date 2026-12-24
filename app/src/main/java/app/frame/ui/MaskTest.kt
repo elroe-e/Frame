@@ -109,12 +109,17 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
         val models = listOfNotNull(npu, Model.ANY).filter { !it.ready(c) }
         val all = models.sumOf { it.bytes }
         var before = 0L
-        for (x in models) { x.fetch(c) { n -> show("Downloading, ${(before + n) / 1_000_000} of ${all / 1_000_000} MB", null, null); !stopped }; before += x.bytes }
+        for (x in models) {
+            // One model that does not arrive leaves the others to test.
+            try { x.fetch(c) { n -> show("Downloading, ${(before + n) / 1_000_000} of ${all / 1_000_000} MB", null, null); !stopped } } catch (e: Exception) { if (stopped) throw e; line("\n${x.name} did not load: ${e.javaClass.simpleName} ${e.message?.take(300)}") }
+            before += x.bytes
+        }
         val runs = (if (npu != null) listOf(Run("AI chip, first run", Chip.NPU, FRAMES), Run("AI chip, second run", Chip.NPU, FRAMES)) else emptyList()) +
             Run("Graphics chip", Chip.GPU, FRAMES) + Run("Processor", Chip.CPU, 30)
         if (npu == null) line("\nThere is no model for this phone's AI chip.")
         for (r in runs) {
             if (stopped) break
+            if (!(if (r.chip == Chip.NPU) npu!! else Model.ANY).ready(c)) continue
             line("\n${r.name}")
             try { one(r, if (r.chip == Chip.NPU) npu!! else Model.ANY, runs) }
             catch (e: Throwable) { if (e is VirtualMachineError) throw e; line("  failed: ${e.javaClass.simpleName} ${e.message?.take(400)}") }
