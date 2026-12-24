@@ -157,7 +157,6 @@ class MainActivity : Activity() {
         peek = next
         line = current()
         posUs = if (next == null) linePos else maxOf(0, project[next]!!.markIn)
-        project[next]?.let { if (!it.ready && !it.soundOnly && it.info != null && Jobs.of(it.id).none { j -> j is Prepare }) Jobs.add(this, Prepare(it.id, it.proxySide)) }
         syncPlayer()
         player?.seek(posUs)
         show()
@@ -225,6 +224,7 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         project = Project.get(this)
+        Jobs.gone = false
         line = current()
         posUs = state?.getLong("pos") ?: 0
         page = Page.entries[state?.getInt("page", page.ordinal) ?: page.ordinal]
@@ -237,8 +237,9 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putLong("pos", if (peek == null) posUs else linePos); o.putInt("page", page.ordinal) }
-    override fun onResume() { super.onResume(); preview.onResume(); Jobs.start(this); refreshJobs(); if (page == Page.MEDIA) mediaPage.findMissing() }
+    override fun onResume() { super.onResume(); preview.onResume(); Jobs.gone = false; Jobs.tidy(this, project); Jobs.start(this); refreshJobs(); if (page == Page.MEDIA) { mediaPage.findMissing(); mediaPage.refresh() } }
     override fun onPause() { setPlaying(false); preview.onPause(); super.onPause() }
+    override fun onStop() { Jobs.look(emptySet()); super.onStop() }
     override fun onDestroy() {
         project.unlisten(refresh)
         Jobs.onChange = {}
@@ -583,7 +584,7 @@ class MainActivity : Activity() {
                 val a = all.minOf { it.startUs }; val b = all.maxOf { it.endUs }
                 listOfNotNull(from.near(a + by, tracks.reachUs, ids, posUs)?.minus(a), from.near(b + by, tracks.reachUs, ids, posUs)?.minus(b)).minByOrNull { kotlin.math.abs(it - byUs) }?.let { by = it }
             }
-            from.move(ids, by, up)
+            from.move(ids, by, up, from.laneOf(id)?.kind)
         }
         override fun lane(l: Lane, x: Float, y: Float) = laneMenu(l, x, y)
         override fun marker(m: Marker) = markerMenu(m)
@@ -911,7 +912,7 @@ class MainActivity : Activity() {
         val s = seg ?: return
         val m = media ?: return
         val i = m.info ?: return
-        if (!m.proxy || !m.ready || detailShown == s.id to posUs) return
+        if ((m.ready && !m.proxy) || detailShown == s.id to posUs) return
         val ticket = detailFor
         val at = s.inUs + posUs - s.startUs
         val here = s.id to posUs
@@ -922,10 +923,7 @@ class MainActivity : Activity() {
                     src.seek(at.coerceAtMost(s.outUs - (1_000_000 / i.fps).toLong()))
                     val f = src.next() ?: return@execute
                     if (ticket != detailFor) return@execute
-                    val used = java.util.concurrent.CountDownLatch(1)
-                    preview.still(s.id, f, cameraYuv(i)) { used.countDown() }
-                    // The frame's memory belongs to the reader, so wait until the screen has copied it.
-                    if (used.await(3, java.util.concurrent.TimeUnit.SECONDS)) runOnUiThread { if (ticket == detailFor) detailShown = here }
+                    if (preview.still(s.id, f, cameraYuv(i))) runOnUiThread { if (ticket == detailFor) detailShown = here }
                 } }
             }
         }
@@ -1013,9 +1011,9 @@ class MainActivity : Activity() {
         val fps = line.rate.fps
         clock.text = if (line.items.isEmpty()) "" else "${timecode(posUs, fps)} / ${timecode(total(), fps)}"
         title.text = if (page == Page.EDIT) "${line.name}  ▾" else project[peek]?.name ?: media?.name ?: "Frame"
-        mediaPage.at(if (peek != null && total() > 0 && project[peek]?.let { it.ready || it.soundOnly } == true) posUs.toFloat() / total() else null)
+        mediaPage.at(if (peek != null && total() > 0 && project[peek]?.info != null) posUs.toFloat() / total() else null)
         val p = Jobs.current as? Prepare
-        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null && media?.ready == true) "Preparing ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else media?.info?.summary ?: if (media != null) "Reading…" else "Color and edit"
+        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
     }
 
     // ---- Clips ----
@@ -1042,7 +1040,7 @@ class MainActivity : Activity() {
 
     private fun surfacesReady(s: List<Surface>) {
         player?.release()
-        player = Player(s, preview::setSlot, preview::setShown, { t -> moveTo(t) }, { setPlaying(false) }, { say(it) })
+        player = Player(s, preview::setSlot, preview::setShown, { i, p, f -> preview.frame(i, p.id, f, p.soft!!) }, { t -> moveTo(t) }, { setPlaying(false) }, { say(it) })
         loaded = emptyList()
         syncPlayer()
     }
@@ -1112,17 +1110,13 @@ class MainActivity : Activity() {
     }
 
     private fun refreshJobs() {
-        val p = Jobs.current as? Prepare
         val none = line.items.isEmpty()
-        val late = project.document.visible(posUs, line).map { project.of(it) }.firstOrNull { it?.ready == false }
         importButton.visibility = if (none && page != Page.MEDIA) View.VISIBLE else View.GONE
         status.text = when {
             none && page == Page.MEDIA -> if (project.media.isEmpty() || peek != null) "" else "Tap a clip to look at it."
             none && project.media.any { it.place } -> "Reading the clips…"
             none -> "Import log footage from your phone's storage or a card reader."
-            late == null -> ""
-            p != null -> "Preparing ${project[p.media]?.name ?: "clip"} for smooth playback, ${(p.progress * 100).toInt()}%"
-            else -> "Waiting to be prepared"
+            else -> ""
         }
         status.visibility = if (status.text.isEmpty()) View.GONE else View.VISIBLE
         showTime()

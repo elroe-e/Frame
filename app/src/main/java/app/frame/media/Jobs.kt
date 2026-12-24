@@ -45,7 +45,7 @@ sealed class Job(val media: String) {
 /** Finds out what a new file is: format, camera, first picture. */
 class Read(media: String) : Job(media)
 /** Makes a proxy whose shorter side is [side], or the clip's own size when it is 0. */
-class Prepare(media: String, val side: Int = 1080) : Job(media)
+class Prepare(media: String, val side: Int = 1080, /** Someone asked for this one. */ val asked: Boolean = false) : Job(media)
 /** Collects small frames from all through a clip, to scrub over its thumbnail. */
 class Strip(media: String) : Job(media)
 /** Finds the recording in the pool that belongs to each clip. */
@@ -81,9 +81,9 @@ object Jobs {
         try { c.startForegroundService(Intent(c, JobService::class.java)) } catch (e: IllegalStateException) { synchronized(waiting) { running = false } }
     }
 
-    /** New files are looked at first, because everything else waits for that, and scrubbing frames come last. */
+    /** New files are looked at first, because everything else waits for that. Proxies take longest, so they come last. */
     internal fun next(): Job? = synchronized(waiting) {
-        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it is Strip && it.media == urgent } ?: waiting.firstOrNull { it !is Strip } ?: waiting.firstOrNull()
+        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it is Strip && it.media == urgent } ?: waiting.firstOrNull { it !is Strip && it !is Prepare } ?: waiting.firstOrNull { it is Strip } ?: waiting.firstOrNull()
         if (j == null) running = false else waiting -= j
         j.also { current = it }
     }
@@ -109,18 +109,53 @@ object Jobs {
     /** Its file was found again. */
     fun retry(id: String) { failed -= id; stripped -= id }
 
-    /** Starts whatever the project's clips still need. Proxies are made on their own only for clips on the timeline. */
+    private fun settings(c: Context) = c.applicationContext.getSharedPreferences("jobs", Context.MODE_PRIVATE)
+    /** Whether proxies are made for every clip that needs one, without being asked. */
+    fun automatic(c: Context) = settings(c).getBoolean("automatic", false)
+    /** Someone pressed Stop. Until they ask for proxies again, nothing starts by itself but reading new files. */
+    private fun quiet(c: Context) = settings(c).getBoolean("quiet", false)
+    fun setAutomatic(c: Context, p: Project, on: Boolean) {
+        settings(c).edit().putBoolean("automatic", on).also { if (on) it.putBoolean("quiet", false) }.apply()
+        if (on) tidy(c, p) else cancel { it is Prepare && !it.asked }
+    }
+
+    /** Makes proxies because someone asked for them. */
+    fun make(c: Context, clips: List<Media>, side: Int) {
+        settings(c).edit().putBoolean("quiet", false).apply()
+        val l = clips.filter { m -> m.info != null && !m.soundOnly && of(m.id).none { it is Prepare && !it.cancelled } }
+        l.forEach { failed -= it.id }
+        add(c, *l.map { Prepare(it.id, side, true) }.toTypedArray())
+    }
+
+    /** Ends all proxy work, now and after Frame is opened again. */
+    fun stop(c: Context) {
+        settings(c).edit().putBoolean("automatic", false).putBoolean("quiet", true).apply()
+        urgent = null
+        cancel { it is Prepare || it is Strip }
+    }
+
+    /** Frame was swiped away, so nothing new starts until it is opened again. */
+    @Volatile var gone = false
+    /** Finishes what someone waits for, an export or a card copy, and drops the rest. */
+    fun leave() { gone = true; cancel { it is Prepare || it is Strip || it is Read || it is Sync } }
+
+    /** The clips whose thumbnails are on the screen. Only those get scrubbing frames. */
+    @Volatile private var seen: Set<String> = emptySet()
+    fun look(ids: Set<String>) { if (ids == seen) return; seen = ids; cancel { it is Strip && it.media !in ids } }
+
+    /** Starts whatever the project's clips still need. */
     @Synchronized fun tidy(c: Context, p: Project) {
+        if (gone) return
         val d = p.document
-        val used = d.used()
+        val automatic = automatic(c); val quiet = quiet(c)
         val busy = all().groupBy { it.media }
         fun has(id: String, f: (Job) -> Boolean) = busy[id]?.any(f) == true
         val l = ArrayList<Job>()
         for (m in d.media) {
             if (m.error != null) continue
             if (m.info == null || (m.notes == null && m.id !in failed)) { if (!has(m.id) { it is Read }) l += Read(m.id); continue }
-            if (!m.ready && m.id in used && m.id !in failed && !has(m.id) { it is Prepare }) l += Prepare(m.id, m.proxySide)
-            if (!m.soundOnly && m.id !in stripped && !has(m.id) { it is Strip }) if (p.stripFile(m.id).exists()) stripped += m.id else l += Strip(m.id)
+            if (automatic && m.bare && m.id !in failed && !has(m.id) { it is Prepare }) l += Prepare(m.id, m.proxySide)
+            if (!m.soundOnly && m.id in seen && (!quiet || m.id == urgent) && m.id !in stripped && !has(m.id) { it is Strip }) if (p.stripFile(m.id).exists()) stripped += m.id else l += Strip(m.id)
         }
         add(c, *l.toTypedArray())
     }
@@ -135,6 +170,11 @@ class JobService : Service() {
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
         notes.createNotificationChannel(NotificationChannel("work", "Proxies and exports", NotificationManager.IMPORTANCE_LOW))
+        if (i?.action == STOP) {
+            Jobs.stop(this)
+            synchronized(this) { lastStart = id; if (worker == null) stopSelf(id) }
+            return START_NOT_STICKY
+        }
         synchronized(this) {
             lastStart = id
             startForeground(1, note("Working…", 0f), if (Build.VERSION.SDK_INT >= 35) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -143,8 +183,12 @@ class JobService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Frame was swiped away from the recent apps. */
+    override fun onTaskRemoved(i: Intent?) = Jobs.leave()
+
     /** Android allows this kind of work for a limited time per day, then calls this. */
     override fun onTimeout(startId: Int, type: Int) {
+        Jobs.gone = true
         Jobs.cancel { true }
         Jobs.message = "Android stopped the background work after its daily limit. Keep Frame open and try again."
         stopSelf()
@@ -153,7 +197,10 @@ class JobService : Service() {
     private fun note(text: String, p: Float): Notification = Notification.Builder(this, "work").setSmallIcon(R.drawable.ic_mark)
         .setContentTitle(text).setProgress(100, (p * 100).toInt(), p == 0f).setOngoing(true).setOnlyAlertOnce(true)
         .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE))
+        .apply { if (Jobs.all().any { it is Prepare || it is Strip }) addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "Stop proxies", PendingIntent.getService(this@JobService, 1, Intent(this@JobService, JobService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)).build()) }
         .build()
+
+    private companion object { const val STOP = "stop" }
 
     private fun work() {
         val project = Project.get(this)
@@ -175,7 +222,9 @@ class JobService : Service() {
                         is CopyCard -> "Copying the card"
                         is AddFolder -> "Looking through the folder"
                         is Sync -> "Matching sound"
-                        else -> "Preparing ${clip?.name}"
+                        is Prepare -> "Making a proxy of ${clip?.name}"
+                        is Strip -> "Small pictures of ${clip?.name}"
+                        else -> "Reading ${clip?.name}"
                     }, p))
                     Jobs.onChange()
                 }

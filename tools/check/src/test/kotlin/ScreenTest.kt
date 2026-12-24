@@ -16,6 +16,7 @@ import app.frame.Take
 import app.frame.ui.*
 import app.frame.Marker
 import app.frame.onTop
+import app.frame.media.Prepare
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -110,7 +111,8 @@ class ScreenTest {
             f.dispatchTouchEvent(MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x(3.2), v1, 0)); Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500))
             for (k in 1..5) f.dispatchTouchEvent(MotionEvent.obtain(0L, 500L + k * 16, MotionEvent.ACTION_MOVE, x(3.2) - s * k / 5, v1 - 30 * d * k / 5, 0))
             shot(a, "edit-moving"); f.dispatchTouchEvent(MotionEvent.obtain(0L, 600L, MotionEvent.ACTION_UP, x(3.2) - s, v1 - 30 * d, 0)); idle()
-            assertEquals(2, p.document.timeline.video.size); assertEquals("b", p.document.timeline.video[1].items.single().media); shot(a, "edit-tracks")
+            assertEquals(2, p.document.timeline.video.size); assertEquals("b", p.document.timeline.video[1].items.single().media)
+            assertEquals("each clip keeps its sound", listOf(listOf("a", "a"), listOf("b")), p.document.timeline.audio.map { l -> l.items.map { it.media } }); shot(a, "edit-tracks")
             tab(a, "Marker"); idle(); assertEquals(1, p.document.timeline.markers.size)
             find(a, "Undo").performClick(); find(a, "Undo").performClick(); idle(); assertEquals(was, p.document)
 
@@ -204,7 +206,7 @@ class ScreenTest {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); disk(); val names = listOf("Sony ZV-E1", "Sony ILCE-7M4")
             find(a, "Media page").performClick(); idle(); shot(a, "media-empty")
-            val clips = List(50) { i -> Media("m$i", if (i == 4) "content://disk/document/%2Fgone" else "content://disk/document/%2Ftmp%2Fclips%2Fr.mov", "C10${10 + i}.MP4", info(3840, 2160, 25.0, 3.0 + i, "H.265", if (i % 2 == 0) "4:2:2" else "4:2:0", true, if (i == 3) 90 else 0), ready = i % 2 == 1, notes = mapOf("Camera" to names[i % 2], "Lens" to "FE 24-70mm F2.8 GM II"), log = if (i % 5 == 0) Log.SAMSUNG else Log.SLOG3_CINE) } +
+            val clips = List(50) { i -> Media("m$i", if (i == 3) "content://disk/document/%2Fgone" else "content://disk/document/%2Ftmp%2Fclips%2Fr.mov", "C10${10 + i}.MP4", info(3840, 2160, 25.0, 3.0 + i, "H.265", if (i % 2 == 0) "4:2:2" else "4:2:0", true, if (i == 3) 90 else 0), ready = i % 2 == 1, notes = mapOf("Camera" to names[i % 2], "Lens" to "FE 24-70mm F2.8 GM II"), log = if (i % 5 == 0) Log.SAMSUNG else Log.SLOG3_CINE) } +
                 Media("w", "content://disk/document/%2Ftmp%2Fclips%2Fr.mov", "ZOOM0001.WAV", VideoInfo(0, 0, 25.0, 60_000_000, "pcm_s24le 48.0 kHz", 0, "", false, false, 0, true), ready = true, soundOnly = true, notes = emptyMap())
             for (i in 0 until 50) { val w = if (i == 3) 180 else 320; val b = Bitmap.createBitmap(w, if (i == 3) 320 else 180, Bitmap.Config.ARGB_8888); b.eraseColor(android.graphics.Color.HSVToColor(floatArrayOf(i * 7f, .4f, .5f))); p.thumbFile("m$i").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
             Bitmap.createBitmap(1920, 670, Bitmap.Config.ARGB_8888).let { b -> val q = Canvas(b); for (k in 0 until 40) { q.save(); val x = k % 8 * 240; val y = k / 8 * 134; q.clipRect(x, y, x + 240, y + 134); q.drawColor(android.graphics.Color.HSVToColor(floatArrayOf(k * 9f, .9f, .9f))); q.restore() }; p.stripFile("m1").outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
@@ -212,7 +214,7 @@ class ScreenTest {
             fun tiles() = all(a.window.decorView).filterIsInstance<ClipTile>().filter { it.isShown }
             val grid = all(a.window.decorView).filterIsInstance<android.widget.GridView>().first()
             assertEquals(51, grid.adapter.count); assertTrue("${tiles().size}", tiles().size in 4..20)
-            find(a, "Media page").performClick(); Thread.sleep(400); idle(); assertEquals(listOf("", "", "", "", "File missing"), tiles().map { it.problem }.take(5)); shot(a, "media")
+            find(a, "Media page").performClick(); Thread.sleep(400); idle(); assertEquals(listOf("", "", "", "File missing"), tiles().map { it.problem }.take(4)); shot(a, "media")
 
             // Tap, rate, tag.
             tiles()[1].performClick(); idle(); find(a, "Rate 4").performClick(); tab(a, "Good"); idle(); assertTrue(find(a, "Position in the clip").isShown)
@@ -306,5 +308,45 @@ class ScreenTest {
                 send(MotionEvent.ACTION_UP, 340f, 150f); assertEquals(-1f, at(t), 0f)
             }
         }
+    }
+
+    /** 55 clips came in from a folder and Frame made proxies for them all, even after it was swiped away. */
+    @Test fun proxiesAreMadeWhenAsked() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); p.change { Document() }; Jobs.cancel { true }; idle(); find(a, "Media page").performClick(); idle()
+            fun making() = Jobs.all().filterIsInstance<Prepare>().filter { !it.cancelled }.map { it.media }
+            p.change { it.copy(media = List(55) { i -> Media("k$i", "content://x/$i", "C$i.MP4", info(3840, 2160, 25.0, 3.0, "H.265", "4:2:2", true), notes = emptyMap()) } + Media("easy", "content://x/e", "E.MP4", info(1920, 1080, 25.0, 3.0, "H.264", "4:2:0", true), ready = true, notes = emptyMap())).withSegments(listOf(Segment("s", "k3"))) }
+            idle(); idle(); assertEquals("nothing without being asked", emptyList<String>(), making())
+            assertTrue("only clips in view get small pictures", Jobs.all().filterIsInstance<app.frame.media.Strip>().size in 1..20)
+            val tile = all(a.window.decorView).filterIsInstance<ClipTile>().first { it.isShown }; assertTrue(tile.bare); shot(a, "proxies-manual")
+            // The clip on the timeline can be played from the camera file.
+            val k3 = p.playables(a, p.document.timeline).first.single(); assertNotNull(k3.soft)
+            // One, then the chosen ones, then all.
+            tile.performClick(); idle(); tab(a, "Make 1"); idle(); assertEquals(listOf("k0"), making()); shot(a, "proxies-making")
+            find(a, "Stop making proxies").performClick(); idle(); assertEquals(emptyList<String>(), making())
+            tile.performClick(); idle(); all(a.window.decorView).filterIsInstance<ClipTile>().filter { it.isShown }[1].performLongClick(); idle(); tab(a, "Make 2"); idle(); assertEquals(listOf("k0", "k1"), making())
+            // Stopped stays stopped: after news about clips, and after opening Frame again.
+            Jobs.stop(a); idle(); p.change { it.withMedia("k5") { m -> m.copy(rating = 1) } }; idle(); assertEquals(emptyList<String>(), making()); assertTrue(Jobs.all().none { it is app.frame.media.Strip && !it.cancelled })
+            c.pause().stop().start().resume(); idle(); assertEquals(emptyList<String>(), making()); assertFalse(Jobs.automatic(a)); assertTrue(Jobs.all().none { !it.cancelled })
+            // Automatic takes every clip that needs one, and swiping Frame away ends it but not an export.
+            find(a, "Automatic proxies off").performClick(); idle(); assertEquals(55, making().size); assertFalse("easy" in making()); shot(a, "proxies-automatic")
+            val e = app.frame.media.Export(1080); Jobs.add(a, e); Robolectric.buildService(app.frame.media.JobService::class.java).get().onTaskRemoved(null); idle()
+            assertEquals(listOf(e), Jobs.all().filter { !it.cancelled }); p.change { it.withMedia("k5") { m -> m.copy(rating = 2) } }; idle(); assertEquals(emptyList<String>(), making())
+            Jobs.cancel { true }; find(a, "Automatic proxies on").performClick(); idle(); Jobs.gone = false
+        }
+    }
+
+    /** Frame n of this clip has luma 100 + n. */
+    @Test fun playsWithoutAProxy() {
+        val seen = java.util.Collections.synchronizedList(ArrayList<Pair<String, Int>>())
+        val f = File(System.getProperty("clips") ?: "/tmp/clips", "counter.mp4")
+        fun piece(id: String, start: Long, a: Long, b: Long) = app.frame.media.Playable(id, start, a, b, 25.0, 1f, "c", { android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY) }, null, soft = app.frame.color.YuvToCode(true, false, 10, false))
+        var up: List<Pair<Int, String>> = emptyList()
+        val p = app.frame.media.Player(List(6) { android.view.Surface(android.graphics.SurfaceTexture(0)) }, { _, _ -> }, { up = it }, { _, q, x -> seen += q.id to x.data[0].order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort(0) / 4 - 100; true }, {}, {}, { fail(it) })
+        fun until(id: String, n: Int) { val t = System.currentTimeMillis(); while (seen.lastOrNull() != id to n && System.currentTimeMillis() - t < 5000) { Thread.sleep(5); Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(15)) }; assertEquals(id to n, seen.lastOrNull()) }
+        p.load(listOf(piece("a", 0, 400_000, 1_000_000), piece("b", 600_000, 1_200_000, 2_000_000)), emptyList(), 1_400_000, 0)
+        until("a", 10); p.seek(200_000); until("a", 15); p.seek(40_000); until("a", 11); p.seek(600_000); until("b", 30); p.seek(1_400_000); until("b", 49); p.seek(0); until("a", 10)
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50)); assertEquals(listOf("a"), up.map { it.second })
+        p.release()
     }
 }

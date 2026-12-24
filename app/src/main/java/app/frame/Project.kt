@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.AtomicFile
 import app.frame.color.Cube
+import app.frame.media.cameraYuv
 import app.frame.media.FfmpegAudio
 import app.frame.media.Playable
 import org.json.JSONObject
@@ -91,16 +92,16 @@ class Project private constructor(private val dir: File) {
     /** Returns once everything is on disk. */
     fun flush() { writer.submit(::save).get() }
 
-    /** The pictures and the sounds of a timeline, for playing and exporting. Pieces whose file is not ready yet are left out. */
+    /** The pictures and the sounds of a timeline, for playing and exporting. Pieces whose file was not read yet are left out. */
     fun playables(c: Context, t: Timeline): Pair<List<Playable>, List<Playable>> {
         val app = c.applicationContext
         val d = doc
-        fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && it.ready && s.lengthUs > 0 }
+        fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && s.lengthUs > 0 }
         fun original(m: Media) = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
         val pictures = t.video.withIndex().filter { it.value.on }.flatMap { (i, l) -> l.items.mapNotNull { s ->
             val m = ready(s) ?: return@mapNotNull null
-            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else -1}",
-                if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original(m), null, 0, i, d.covers(s, t))
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
+                if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original(m), null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info))
         } }
         val sounds = t.heard.flatMap { l -> l.items.mapNotNull { s ->
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null

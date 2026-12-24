@@ -161,11 +161,11 @@ class Renderer(with: Renderer? = null) {
         p.set("uYuvAdd", y.add.toFloat())
     }
 
-    /** Load a frame decoded by FFmpeg at its full size. */
-    fun load(f: Planes, y: YuvToCode) {
+    /** Load a frame decoded by FFmpeg, at its full size or [step] times smaller. */
+    fun load(f: Planes, y: YuvToCode, step: Int = 1) {
         val wide = f.depth > 8
         // Made first: creating a target binds its texture, which must not displace the planes bound below.
-        val into = sourceOf(f.width, f.height)
+        val into = sourceOf(f.width / step, f.height / step)
         val key = "${f.width}x${f.height}/${f.subX}${f.subY}/$wide"
         GL.glActiveTexture(GL.GL_TEXTURE0)
         fun w(i: Int) = if (i == 0) f.width else (f.width + f.subX - 1) / f.subX
@@ -189,7 +189,7 @@ class Renderer(with: Renderer? = null) {
         GL.glPixelStorei(GL.GL_UNPACK_ROW_LENGTH, 0)
         into.bind()
         GL.glUseProgram(planar.id)
-        planar.set("uY", 0); planar.set("uU", 1); planar.set("uV", 2)
+        planar.set("uY", 0); planar.set("uU", 1); planar.set("uV", 2); planar.set("uStep", step)
         planar.set("uScale", 1f / ((1 shl f.depth) - 1))
         GL.glUniform2i(planar["uSub"], f.subX, f.subY)
         yuv(planar, y)

@@ -387,4 +387,17 @@ class PipelineTest {
         assertEquals("40 different frames out of 50", STRIP, seen.map { it.second }.distinct().size); assertEquals((0 until STRIP).toList(), seen.map { it.first })
         for ((k, n) in seen) assertEquals("step $k", k * 50.0 / STRIP, n.toDouble(), 1.0)
     }
+
+    /** Playing a 4K camera file without a proxy loads it at half its size. */
+    @Test fun loadsSmaller() {
+        FfmpegSource(File(clips, "hevc422.mp4").path).use { src ->
+            val f = src.next()!!; r.load(f, std(src.info)); val g = listOf(Grade(look = Look.LOG)); val w = f.width; val h = f.height
+            val full = draw(w, h) { r.grade(g, Footage(), null, 0f, false) }; val e = Renderer(r); e.load(f, std(src.info), 2)
+            val half = draw(w / 2, h / 2) { e.grade(g, Footage(), null, 0f, false) }
+            var worst = 0f
+            for (y in 0 until h / 2 step 3) for (x in 0 until w / 2 step 3) for (c in 0..2) { fun a(dx: Int, dy: Int) = full[((y * 2 + dy) * w + x * 2 + dx) * 4 + c]
+                val l = listOf(a(0, 0), a(1, 0), a(0, 1), a(1, 1)); if (l.all { it in .02f.. .98f }) worst = max(worst, abs(half[(y * (w / 2) + x) * 4 + c] - l.average().toFloat())) }
+            assertEquals(0f, worst, 2f / 1023)
+        }
+    }
 }

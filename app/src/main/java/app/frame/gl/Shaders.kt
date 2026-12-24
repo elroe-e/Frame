@@ -37,21 +37,28 @@ uniform usampler2D uU;
 uniform usampler2D uV;
 uniform float uScale;
 uniform ivec2 uSub;
+uniform int uStep;
 out vec4 o;
 $YUV
 vec2 chroma(ivec2 p) {
     p = clamp(p, ivec2(0), textureSize(uU, 0) - 1);
     return vec2(float(texelFetch(uU, p, 0).r), float(texelFetch(uV, p, 0).r));
 }
-void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
+vec3 at(ivec2 p) {
     vec2 c = vec2(p) / vec2(uSub);
     if (uSub.y == 2) c.y -= 0.25;
     vec2 f = fract(c);
     ivec2 i = ivec2(floor(c));
     vec2 uv = mix(mix(chroma(i), chroma(i + ivec2(1, 0)), f.x),
                   mix(chroma(i + ivec2(0, 1)), chroma(i + ivec2(1, 1)), f.x), f.y);
-    o = code(vec3(float(texelFetch(uY, p, 0).r), uv) * uScale);
+    return vec3(float(texelFetch(uY, p, 0).r), uv);
+}
+void main() {
+    // A smaller picture averages the pixels that each of its own stands for.
+    ivec2 p = ivec2(gl_FragCoord.xy) * uStep;
+    vec3 sum = vec3(0.0);
+    for (int y = 0; y < uStep; y++) for (int x = 0; x < uStep; x++) sum += at(p + ivec2(x, y));
+    o = code(sum / float(uStep * uStep) * uScale);
 }
 """
 

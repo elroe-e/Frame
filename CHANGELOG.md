@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1
+- Fixed: a clip dragged over another one on a new video track took the other clip's sound away. Its sound now goes to a free audio track, or a new one.
+- Fixed: duplicating a clip could cut into the sound of the next clip if that started before its picture.
+- Dragging a clip by its sound now moves the sound between audio tracks.
+- Proxies are made only when you ask: for one clip, the chosen clips or all of them. A switch on the Media page makes them automatically instead.
+- Stop on the Media page and on the notification ends all proxy work, and it stays ended when Frame is opened again.
+- Swiping Frame away from the recent apps ends it too. Only an export or a card copy carries on.
+- Clips without a proxy are marked. They open, play and can be graded from the camera file, less smoothly.
+- The small pictures for scrubbing are made only for the clips in view on the Media page, before any proxies.
+
 ## 0.5
 - Edit page with as many video and audio tracks as you like. Every track can be locked, hidden or muted, played alone, and chosen as the one new clips go to.
 - In and out points on a clip, then insert, overwrite, replace, on top or append.

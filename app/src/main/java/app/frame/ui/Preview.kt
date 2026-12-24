@@ -106,11 +106,34 @@ class Preview(
 
     private fun slotOf(piece: String) = shown.map { slots[it] }.firstOrNull { it.piece == piece && it.loaded }
 
-    /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. [done] runs in any case. */
-    fun still(piece: String, f: Planes, yuv: YuvToCode, done: () -> Unit) = queueEvent {
-        slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() }
-        done()
+    /**
+     * Copies a frame that FFmpeg decoded into a slot and returns whether that worked. Its memory is free again then.
+     * Call from any thread but the main one and the one that draws.
+     */
+    fun frame(slot: Int, piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { r ->
+        val s = slots[slot]
+        // The hardware decoder's last frame must not come back over this one.
+        if (s.fresh) { s.fresh = false; GLES30.glActiveTexture(GLES30.GL_TEXTURE0); s.st!!.updateTexImage() }
+        s.has = false
+        // Half of 4K is plenty for the screen; a paused close-up reads the frame in full.
+        (s.r ?: Engine(r).also { s.r = it }).load(f, yuv, maxOf(1, minOf(f.width, f.height) / 1080))
+        s.loaded = true; s.fine = true; s.piece = piece
+        if (slot in shown) requestRender()
     }
+
+    /** Runs [use] on the drawing thread and waits for it. If that takes too long it does not run at all any more. */
+    private fun lend(use: (Engine) -> Unit): Boolean {
+        val taken = java.util.concurrent.atomic.AtomicBoolean()
+        val done = java.util.concurrent.CountDownLatch(1)
+        var fine = false
+        queueEvent { if (taken.compareAndSet(false, true)) try { r?.let { use(it); fine = true } } finally { done.countDown() } }
+        if (!done.await(2, java.util.concurrent.TimeUnit.SECONDS) && taken.compareAndSet(false, true)) return false
+        done.await()
+        return fine
+    }
+
+    /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. Waits like [frame]. */
+    fun still(piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() } }
 
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks see them. */
     fun pick(piece: String, x: Float, y: Float, done: (FloatArray) -> Unit) = queueEvent {

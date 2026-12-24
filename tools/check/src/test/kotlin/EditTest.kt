@@ -99,7 +99,7 @@ class EditTest {
     }
     @Test fun movesAndSwaps() {
         val ids = base.linked(setOf(base.id("V1", 1)))
-        val t = base.done { move(ids, -s(5.0), 1) }; assertEquals(listOf("a 0-10"), t.says("V1")); assertEquals(listOf("b 5-9"), t.says("V2")); assertEquals("the sound stays on its track", listOf("a 0-5", "b 5-9", "a 9-10 from 9"), t.says("A1"))
+        val t = base.done { move(ids, -s(5.0), 1) }; assertEquals(listOf("a 0-10"), t.says("V1")); assertEquals(listOf("b 5-9"), t.says("V2")); assertEquals("both sounds are kept", listOf("a 0-10"), t.says("A1")); assertEquals(listOf("b 5-9"), t.says("A2"))
         assertEquals(listOf("b 0-4", "a 4-10 from 4"), base.done { move(ids, -s(50.0)) }.says("V1")); assertEquals(listOf("a 0-10", "b 12-16"), base.done { move(ids, s(2.01)) }.says("V1"))
         assertEquals(listOf("b 0-4", "a 4-14"), base.done { swap(id("V1", 1), -1) }.says("V1")); assertEquals(listOf("b 0-4", "a 4-14"), base.done { swap(id("V1", 0), 1) }.says("A1")); assertEquals(base, base.swap(base.id("V1", 1), 1))
         assertEquals(listOf("a 0-10", "a 10-20", "b 20-24"), base.done { duplicate(linked(setOf(id("V1", 0)))) }.says("A1"))
@@ -113,5 +113,27 @@ class EditTest {
         val solo = base.append(music).let { x -> x.copy(lanes = x.lanes.map { if (x.nameOf(it) == "A2") it.copy(solo = true) else it }) }; assertEquals(listOf("A2"), solo.heard.map { solo.nameOf(it) })
         // Music first, then the clip that decides the frame rate.
         val m = doc.timeline.append(music).append(a.copy(info = a.info!!.copy(fps = 29.97))); assertEquals(Rate(30000, 1001), m.rate); for (x in m.items) assertEquals(x.endUs, m.rate.snap(x.endUs))
+    }
+    /** Reported from 0.5: the second of two clips, dragged over the first on a track of its own, took the first one's sound away. */
+    @Test fun movingAClipKeepsTheOthersSound() {
+        val ids = base.linked(setOf(base.id("V1", 1)))
+        for (by in listOf(-s(10.0), -s(7.0), -s(1.0))) { val t = base.done { move(ids, by, 1, Kind.VIDEO) }; assertEquals(listOf("a 0-10"), t.says("A1")); assertEquals(t.says("V2"), t.says("A2")); assertEquals(2, t.linked(setOf(t.id("V2", 0))).size) }
+        // Straight up nothing is in the way, so no track is made for the sound.
+        assertEquals(listOf("a 0-10", "b 10-14"), base.done { move(ids, 0, 1, Kind.VIDEO) }.says("A1"))
+        // A track that is free there is used, and a locked one is not.
+        val more = base.addLane(Kind.AUDIO).addLane(Kind.AUDIO).let { x -> x.copy(lanes = x.lanes.map { if (x.nameOf(it) == "A2") it.copy(locked = true) else it }) }
+        more.done { move(ids, -s(9.0), 1, Kind.VIDEO) }.let { assertEquals(listOf("b 1-5"), it.says("A3")); assertEquals(3, it.audio.size) }
+        // Dropped on the clip itself, it replaces picture and sound alike. Music there is not part of that clip and stays.
+        base.done { move(ids, -s(9.0), 0, Kind.VIDEO) }.let { assertEquals(it.says("V1"), it.says("A1")); assertEquals(1, it.audio.size) }
+        val m = doc.timeline.append(quiet).let { x -> x.copy(lanes = x.lanes.map { if (it.kind == Kind.AUDIO) it.copy(items = listOf(Segment("mu", "m", 0, s(5.0)))) else it }) }.append(b)
+        m.done { move(linked(setOf(id("V1", 1))), -s(4.0), 0, Kind.VIDEO) }.let { assertEquals(listOf("m 0-5"), it.says("A1")); assertEquals(listOf("b 1-5"), it.says("A2")) }
+        // Held by its sound, a clip's sound changes tracks and the picture stays on its own.
+        base.done { move(ids, 0, -1, Kind.AUDIO) }.let { assertEquals(listOf("b 10-14"), it.says("A2")); assertEquals(base.says("V1"), it.says("V1")) }
+        base.done { move(ids, -s(5.0), -1, Kind.AUDIO) }.let { assertEquals(listOf("a 0-10"), it.says("V1")); assertEquals(listOf("b 5-9"), it.says("V2")); assertEquals(listOf("a 0-10"), it.says("A1")) }
+    }
+    @Test fun duplicatingKeepsAnEarlySound() {
+        // The sound of b starts a second before its picture.
+        val j = base.copy(lanes = base.lanes.map { l -> if (l.kind == Kind.VIDEO) l else l.copy(items = l.items.map { if (it.media == "a") it.copy(outUs = s(9.0)) else it.copy(startUs = s(9.0)) }) })
+        val t = j.done { duplicate(linked(setOf(id("V1", 0)))) }; assertEquals(listOf("a 0-10", "a 10-20", "b 20-24"), t.says("V1")); assertEquals(listOf("a 0-9", "a 10-19", "b 19-23"), t.says("A1"))
     }
 }

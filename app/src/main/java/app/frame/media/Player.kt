@@ -60,8 +60,24 @@ class SoundClock {
     }
 }
 
-/** One decoder feeding one surface. Shows single frames when paused and keeps to the clock when playing. */
-private class Deck(private val out: Surface, private val clock: SoundClock, private val showing: (Playable, Long) -> Unit, private val onError: (String) -> Unit) {
+/** Shows one piece's pictures at a time. */
+private interface Deck {
+    var playing: Boolean
+    /** The timeline item whose picture can be seen. */
+    val shown: String?
+    /** Whether a decoder is taken up. */
+    val busy: Boolean
+    /** The file at hand, which can move to another piece without opening it again. */
+    val at: String?
+    /** Show the frame of [p] at [mediaUs], and carry on from there when playing. */
+    fun cue(p: Playable, mediaUs: Long)
+    /** Gives the decoder back to the phone. */
+    fun rest()
+    fun release()
+}
+
+/** One of the phone's decoders feeding one surface. Shows single frames when paused and keeps to the clock when playing. */
+private class HardDeck(private val out: Surface, private val clock: SoundClock, private val showing: (Playable, Long) -> Unit, private val onError: (String) -> Unit) : Deck {
     private val thread = HandlerThread("deck").apply { start() }
     private val handler = Handler(thread.looper)
     private val info = MediaCodec.BufferInfo()
@@ -78,28 +94,23 @@ private class Deck(private val out: Surface, private val clock: SoundClock, priv
     private var item: Playable? = null
 
     @Volatile private var next: Pair<Playable, Long>? = null
-    @Volatile var playing = false
+    @Volatile override var playing = false
         set(v) { field = v; kick() }
-    /** The timeline item whose picture is on the surface. */
-    @Volatile var shown: String? = null
+    @Volatile override var shown: String? = null
         private set
 
-    /** Show the frame of [p] at [mediaUs], and carry on from there when playing. */
-    fun cue(p: Playable, mediaUs: Long) { busy = true; next = p to mediaUs; kick() }
+    override fun cue(p: Playable, mediaUs: Long) { busy = true; next = p to mediaUs; kick() }
 
-    fun release() {
+    override fun release() {
         handler.post { shut() }
         thread.quitSafely()
         thread.join()
     }
 
-    /** Whether a decoder is taken up. */
-    @Volatile var busy = false
+    @Volatile override var busy = false
         private set
-    /** The file at hand, which can move to another piece without opening it again. */
-    val at get() = file
-    /** Gives the decoder back to the phone. */
-    fun rest() { busy = false; next = null; shown = null; handler.post { if (next == null) shut() } }
+    override val at get() = file
+    override fun rest() { busy = false; next = null; shown = null; handler.post { if (next == null) shut() } }
 
     private val pumper = Runnable { pump() }
     private fun kick() { handler.removeCallbacks(pumper); handler.post(pumper) }
@@ -207,6 +218,93 @@ private class Deck(private val out: Surface, private val clock: SoundClock, priv
 }
 
 /**
+ * Plays camera files that the phone has no decoder for, such as 4:2:2 without a proxy. FFmpeg decodes them on the
+ * processor, which can be slower than real time. The clock goes on then, and pictures are left out to keep up with it.
+ */
+private class SoftDeck(private val clock: SoundClock, private val showing: (Playable, Planes) -> Boolean, private val onError: (String) -> Unit) : Deck {
+    private val thread = HandlerThread("soft deck").apply { start() }
+    private val handler = Handler(thread.looper)
+    private var fd: ParcelFileDescriptor? = null
+    private var src: FfmpegSource? = null
+    private var item: Playable? = null
+    private var shownUs = -1L
+    private var shownAt = 0L
+    /** A decoded picture whose time has not come. */
+    private var ahead: Planes? = null
+    @Volatile private var file: String? = null
+    @Volatile private var next: Pair<Playable, Long>? = null
+    @Volatile override var playing = false
+        set(v) { field = v; kick() }
+    @Volatile override var shown: String? = null
+        private set
+    @Volatile override var busy = false
+        private set
+    override val at get() = file
+
+    override fun cue(p: Playable, mediaUs: Long) { busy = true; next = p to mediaUs; kick() }
+    override fun rest() { busy = false; next = null; shown = null; handler.post { if (next == null) shut() } }
+    override fun release() { next = null; playing = false; handler.post { shut() }; thread.quitSafely(); thread.join() }
+
+    private val pumper = Runnable { pump() }
+    private fun kick() { handler.removeCallbacks(pumper); handler.post(pumper) }
+
+    private fun shut() {
+        handler.removeCallbacks(pumper)
+        src?.close(); fd?.close()
+        src = null; fd = null; file = null; ahead = null; shownUs = -1; item = null
+    }
+
+    private fun show(p: Playable, f: Planes) {
+        if (!showing(p, f)) return
+        shownUs = f.timeUs; shownAt = android.os.SystemClock.uptimeMillis(); shown = p.id
+    }
+
+    private fun pump() {
+        try {
+            next?.let { (p, at) ->
+                next = null
+                val half = (500_000 / p.fps).toLong()
+                if (src == null || p.file != file) {
+                    shut(); shown = null
+                    val d = p.picture().also { fd = it }
+                    src = FfmpegSource("", d.fd); file = p.file
+                }
+                val s = src!!
+                val here = shownUs
+                item = p; ahead = null
+                if (here < 0 || shown == null || abs(here - at) > 1_000_000) {
+                    // Camera files can take a while to reach an exact frame, so the nearest quick one comes first.
+                    s.keyframe(at)?.let { if (next == null) show(p, it) }
+                    if (next != null) return kick()
+                }
+                s.seek(at)
+                var f = s.next()
+                var back = at
+                while (f == null && back > 0) { back = maxOf(0, back - 4 * half); s.seek(back); f = s.next() } // asked for a time past the last frame
+                f?.let { show(p, it) }
+            }
+            if (next != null) return kick()
+            val s = src ?: return
+            val p = item ?: return
+            if (!playing) return
+            val half = (500_000 / p.fps).toLong()
+            val f = ahead ?: s.next() ?: return
+            ahead = null
+            if (f.timeUs >= p.outUs - half) { ahead = f; return } // the item is over; keep its last frame
+            val early = p.startUs + f.timeUs - p.inUs - clock.now()
+            if (early > 2_000) { ahead = f; handler.postDelayed(pumper, (early / 1000).coerceIn(1, 10)); return }
+            // Left out when late, but never so many that the picture seems to stand still.
+            if (early > -3 * half || android.os.SystemClock.uptimeMillis() - shownAt > 300) show(p, f)
+            if (early < -1_500_000) s.seek((f.timeUs - early + 200_000).coerceAtMost(maxOf(p.inUs, p.outUs - 4 * half)))
+            handler.post(pumper)
+        } catch (x: Exception) {
+            shut()
+            onError("This clip could not be played: ${x.message}")
+        }
+    }
+}
+
+/**
  * Plays a timeline without gaps. Each surface has a deck, and every picture in view plays on one. The pictures that come
  * next are already waiting on their first frame on other decks when their time arrives. Call from the main thread.
  */
@@ -214,13 +312,15 @@ class Player(
     surfaces: List<Surface>, private val onSlot: (Int, String) -> Unit,
     /** The decks whose pictures to show, from the lowest up, with the piece on each. */
     private val onShow: (List<Pair<Int, String>>) -> Unit,
+    /** Puts a picture that Frame decoded itself on a deck's place and returns once it was copied. Called on any thread. */
+    private val onFrame: (Int, Playable, Planes) -> Boolean,
     private val onTime: (Long) -> Unit, private val onStop: () -> Unit, onError: (String) -> Unit,
 ) {
     /** What a deck was given to do: a piece, and the timeline time it was cued for. [live] while it is in view. */
-    private class Seat(val deck: Deck) { var piece: String? = null; var cuedUs = 0L; var live = false }
+    private class Seat(val hard: Deck, val soft: Deck) { var deck = hard; var piece: String? = null; var cuedUs = 0L; var live = false }
     private val clock = SoundClock()
     private val main = Handler(android.os.Looper.getMainLooper())
-    private val seats = surfaces.mapIndexed { i, s -> Seat(Deck(s, clock, { p, _ -> onSlot(i, p.id) }, { m -> main.post { onError(m) } })) }
+    private val seats = surfaces.mapIndexed { i, s -> Seat(HardDeck(s, clock, { p, _ -> onSlot(i, p.id) }, { m -> main.post { onError(m) } }), SoftDeck(clock, { p, f -> onFrame(i, p, f) }, { m -> main.post { onError(m) } })) }
     private var pictures: List<Playable> = emptyList()
     private var sounds: List<Playable> = emptyList()
     private var shown: List<Pair<Int, String>>? = null
@@ -257,6 +357,8 @@ class Player(
 
     private fun cue(s: Seat, p: Playable, us: Long) {
         s.piece = p.id; s.cuedUs = us
+        val deck = if (p.soft == null) s.hard else s.soft
+        if (deck !== s.deck) { s.deck.playing = false; s.deck.rest(); s.deck = deck }
         s.deck.cue(p, (p.inUs + us - p.startUs).coerceIn(p.inUs, maxOf(p.inUs, p.outUs - (1_000_000 / p.fps).toLong())))
     }
 
@@ -338,7 +440,7 @@ class Player(
         playing = false
         main.removeCallbacks(tick)
         clock.stop()
-        seats.forEach { it.deck.release() }
+        seats.forEach { it.hard.release(); it.soft.release() }
     }
 
     companion object {

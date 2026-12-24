@@ -10,7 +10,7 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 2. `Renderer.grade` runs a chain of passes: the input transform brings any recording type to S-Log3 / S-Gamut3.Cine, each node of the grade draws the next picture, and the last pass applies the Rec.709 look or a LUT. A pass runs again only when something before it changed. The pictures in between are 32-bit float, because half float drifted by more than one 10-bit code.
 3. `Log.kt` holds every recording type's published curve. The same passes feed the screen, the scopes and the exporter, so an export matches the preview.
 
-4:2:2 clips play from a 1080p 10-bit proxy that keeps the S-Log3 codes. Exports always read the original.
+4:2:2 clips play from a 1080p 10-bit proxy that keeps the S-Log3 codes. Proxies are made on request, or automatically if switched on; without one, FFmpeg decodes the camera file on the processor and late frames are left out. Exports always read the original.
 
 ## The project
 

@@ -21,7 +21,7 @@ class DocumentTest {
         val long = { x: Segment -> d[x.media]!!.info!!.durationUs }
         if (q.nextInt(28) == 0) d.withMedia(m.id) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)], rating = q.nextInt(6)) } else d.withTimeline(when (q.nextInt(27)) {
             0, 1 -> t.insert(m, at); 2, 3 -> t.overwrite(m, at); 4 -> t.append(m); 5 -> t.replace(m, at); 6, 7 -> t.onTop(m, at)
-            8 -> t.lift(ids); 9 -> t.rippleDelete(ids); 10 -> t.cut(at); 11 -> t.cut(at, ids); 12, 13 -> t.move(ids, at - 15_000_000, q.nextInt(3) - 1)
+            8 -> t.lift(ids); 9 -> t.rippleDelete(ids); 10 -> t.cut(at); 11 -> t.cut(at, ids); 12, 13 -> t.move(ids, at - 15_000_000, q.nextInt(3) - 1, listOf(null, Kind.VIDEO, Kind.AUDIO)[q.nextInt(3)])
             14, 15 -> t.trim(ids, q.nextBoolean(), q.nextInt(4_000_000) - 2_000_000L, q.nextBoolean(), long); 16 -> t.swap(s, if (q.nextBoolean()) 1 else -1)
             17 -> t.link(ids, q.nextBoolean()); 18 -> t.duplicate(ids); 19 -> if (t.lanes.size < 8) t.addLane(Kind.entries[q.nextInt(2)]) else t.removeLane(lane.id); 20 -> t.aim(lane.id)
             21 -> t.closeGap(lane.id, at); 22 -> t.copy(markers = t.markers + Marker(newId(), t.rate.snap(at), q.nextInt(6), "note")); 23 -> t.change(s) { it.with(it.grade.copy(exposure = q.nextFloat(), layers = List(q.nextInt(3)) { Layer(hue = q.nextFloat()) })) }

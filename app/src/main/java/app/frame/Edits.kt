@@ -171,14 +171,18 @@ fun Timeline.cut(us: Long, ids: Set<String>? = null): Timeline {
     return lanes { l -> if (l.locked) l else l.copy(items = l.items.flatMap { if (ids == null || it.id in ids) c.split(it, at) else listOf(it) }) }
 }
 
-/** Moves pieces by a time and a number of tracks, over whatever lies there. */
-fun Timeline.move(ids: Set<String>, byUs: Long, up: Int = 0): Timeline {
+/**
+ * Moves pieces by a time and a number of tracks. Pieces of the [held] kind change tracks and go over whatever lies there.
+ * The others come along on their own track. Where that would take away part of a clip whose other half stays, they go to
+ * a free track instead.
+ */
+fun Timeline.move(ids: Set<String>, byUs: Long, up: Int = 0, held: Kind? = null): Timeline {
     freeAll(ids)
     val first = items.filter { it.id in ids }.minOfOrNull { it.startUs } ?: return this
     val by = rate.snap(maxOf(0, first + byUs)) - first
     var t = this
-    // Pictures go up or down among the video tracks. Their sound stays on its own track, unless only sound is moved.
-    val kind = if (video.any { l -> l.items.any { it.id in ids } }) Kind.VIDEO else Kind.AUDIO
+    val kinds = lanes.filter { l -> l.items.any { it.id in ids } }.mapTo(HashSet()) { it.kind }
+    val kind = held?.takeIf { it in kinds } ?: if (Kind.VIDEO in kinds) Kind.VIDEO else Kind.AUDIO
     val step = if (kind == Kind.AUDIO) -up else up
     val places = HashMap<String, Int>()
     for (l in lanes) { val i = lanes.filter { it.kind == l.kind }.indexOf(l); for (s in l.items) if (s.id in ids) places[s.id] = if (l.kind == kind) i + step else i }
@@ -188,12 +192,21 @@ fun Timeline.move(ids: Set<String>, byUs: Long, up: Int = 0): Timeline {
     moving.forEach { t.free(it.first) }
     val c = Cutter(t)
     t = t.lanes { l -> l.copy(items = l.items.filter { it.id !in ids }) }
-    for ((to, _, s) in moving) t = t.lanes { l ->
-        if (l.id != to.id) l else {
-            // Rounded at both ends, so the piece still covers whole frames.
-            val start = rate.snap(s.startUs + by)
-            c.put(l, s.copy(startUs = start, outUs = s.inUs + rate.snap(s.endUs + by) - start))
+    val stays = t
+    val covered = HashSet<String>() // links of the clips that the held pieces were dropped on
+    for ((to, from, s) in moving.sortedBy { it.second.kind != kind }) {
+        // Rounded at both ends, so the piece still covers whole frames.
+        val start = rate.snap(s.startUs + by); val end = rate.snap(s.endUs + by)
+        fun Lane.under() = items.filter { it.startUs < end && it.endUs > start }
+        var goal = to.id
+        if (from.kind == kind) stays.lanes.first { it.id == goal }.under().mapNotNullTo(covered) { it.link }
+        else if (t.lanes.first { it.id == goal }.under().any { it.link == null || it.link !in covered }) {
+            val same = t.lanes.filter { it.kind == from.kind }; val at = same.indexOfFirst { it.id == goal }
+            // A picture only goes up, where it still shows.
+            val l = same.drop(at + 1) + if (from.kind == Kind.AUDIO) same.take(at) else emptyList()
+            goal = l.firstOrNull { !it.locked && it.under().isEmpty() }?.id ?: newId().also { t = t.addLane(from.kind, it) }
         }
+        t = t.lanes { l -> if (l.id != goal) l else c.put(l, s.copy(startUs = start, outUs = s.inUs + end - start)) }
     }
     return t
 }
@@ -318,7 +331,8 @@ fun Timeline.duplicate(ids: Set<String>): Timeline {
     val end = all.maxOfOrNull { it.endUs } ?: return this
     val by = end - all.minOf { it.startUs }
     val c = Cutter(this); val names = HashMap<String, String>()
-    val open = ripple(end, by)
+    // Sound that ends before its picture may have a neighbour that starts before the picture ends. That moves on too.
+    val open = ripple(end, by, on = lanes.filter { l -> l.items.any { it.id in ids } }.associate { l -> l.id to l.items.last { it.id in ids }.endUs })
     return open.lanes { l -> l.items.filter { it.id in ids }.fold(l) { x, s ->
         c.put(x, s.copy(id = newId(), startUs = rate.snap(s.startUs + by), link = s.link?.let { names.getOrPut(it, ::newId) }))
     }.evened(rate) }

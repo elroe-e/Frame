@@ -55,6 +55,8 @@ class ClipTile(c: Context) : Control(c) {
     var chosen = false
     var wide = false
     var problem = ""
+    /** The phone cannot play it smoothly as it is, and it has no proxy. */
+    var bare = false
     var picture: Bitmap? = null
     /** Reads the small frames when a drag begins. */
     var frames: () -> Bitmap? = { null }
@@ -105,6 +107,12 @@ class ClipTile(c: Context) : Control(c) {
             icon.setTint(Ui.DIM); icon.setBounds(box.centerX().toInt() - r, box.centerY().toInt() - r, box.centerX().toInt() + r, box.centerY().toInt() + r); icon.draw(c)
         }
         if (m.take == Take.REJECTED) { fill.color = Color.argb(150, 0, 0, 0); c.drawRect(box, fill) }
+        if (bare && at < 0) {
+            ink.textSize = 10 * resources.displayMetrics.scaledDensity; ink.isFakeBoldText = false
+            val w = ink.measureText("No proxy")
+            fill.color = Color.argb(190, 16, 16, 18); c.drawRoundRect(box.right - w - 16 * d, box.top + 5 * d, box.right - 5 * d, box.top + 22 * d, 5 * d, 5 * d, fill)
+            write(c, "No proxy", box.right - w - 10.5f * d, box.top + 17 * d, w + d, 10f, Ui.TEXT)
+        }
         if (at >= 0) { fill.color = Ui.ACCENT; c.drawRect(box.left + at * box.width() - d, box.top, box.left + at * box.width() + d, box.bottom, fill)
             if (s == null) write(c, "Reading frames…", box.left + 8 * d, box.bottom - 8 * d, box.width(), 11f, Ui.TEXT) }
         c.restore()
@@ -222,17 +230,65 @@ class MediaPage(
         override fun getView(i: Int, old: View?, parent: ViewGroup) = (old as? ClipTile ?: ClipTile(a)).apply {
             val m = shown[i]
             if (wide != this@MediaPage.wide) requestLayout()
-            media = m; wide = this@MediaPage.wide; chosen = m.id in this@MediaPage.chosen; problem = problem(m)
+            media = m; wide = this@MediaPage.wide; chosen = m.id in this@MediaPage.chosen; problem = problem(m); bare = m.bare && problem.isEmpty()
             picture = thumb(m.id)
-            frames = { project.stripFile(m.id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }.also { if (it == null) Jobs.urgent = m.id } }
+            frames = { project.stripFile(m.id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }.also { if (it == null) { Jobs.urgent = m.id; Jobs.tidy(a, project) } } }
             onScrub = { t -> scrubbed(m.id, t) }
-            contentDescription = listOf(m.name, if (chosen) "chosen" else "", problem, if (m.rating > 0) "${m.rating} stars" else "", if (m.take == Take.NONE) "" else m.take.label).filter { it.isNotEmpty() }.joinToString(", ")
+            contentDescription = listOf(m.name, if (chosen) "chosen" else "", problem, if (bare) "No proxy" else "", if (m.rating > 0) "${m.rating} stars" else "", if (m.take == Take.NONE) "" else m.take.label).filter { it.isNotEmpty() }.joinToString(", ")
             setOnClickListener { choose(m.id, this@MediaPage.chosen.size > 1) }
             setOnLongClickListener { choose(m.id, true); true }
             invalidate()
         }
     }
-    private val grid = GridView(a).apply { adapter = this@MediaPage.adapter; stretchMode = GridView.STRETCH_COLUMN_WIDTH; setPadding(dp(7), 0, dp(7), 0); selector = android.graphics.drawable.ColorDrawable(0); isVerticalFadingEdgeEnabled = true }
+    private val grid = GridView(a).apply { adapter = this@MediaPage.adapter; stretchMode = GridView.STRETCH_COLUMN_WIDTH; setPadding(dp(7), 0, dp(7), 0); selector = android.graphics.drawable.ColorDrawable(0); isVerticalFadingEdgeEnabled = true
+        setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+            override fun onScroll(v: android.widget.AbsListView, first: Int, count: Int, all: Int) {}
+            override fun onScrollStateChanged(v: android.widget.AbsListView, state: Int) { if (state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_IDLE) look() }
+        })
+    }
+
+    /** Lets the clips in view get the small pictures that scrubbing shows. */
+    private fun look() {
+        if (!isShown) return
+        val first = grid.firstVisiblePosition
+        Jobs.look(if (shown.isEmpty()) emptySet() else (first..grid.lastVisiblePosition.coerceAtLeast(first)).mapNotNullTo(HashSet()) { shown.getOrNull(it)?.id })
+        Jobs.tidy(a, project)
+    }
+    override fun onVisibilityChanged(v: View, state: Int) { super.onVisibilityChanged(v, state); if (!isShown) Jobs.look(emptySet()) }
+
+    private val proxyText = a.words("", 13f, Ui.DIM).apply { maxLines = 2 }
+    private val proxyButton = a.button("") {
+        if (proxyWork().isNotEmpty()) { Jobs.stop(a); redraw() } else Jobs.make(a, bare(), 1080)
+    }
+    private val autoButton = a.button("Automatic") {
+        val on = !Jobs.automatic(a)
+        Jobs.setAutomatic(a, project, on)
+        redraw()
+    }
+    /** Who makes proxies, what is missing, and a way to stop. */
+    private val proxyBar = LinearLayout(a).apply {
+        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, dp(10), 0)
+        addView(proxyText, LayoutParams(0, WRAP_CONTENT, 1f))
+        for (b in listOf(proxyButton, autoButton)) addView(b.apply { textSize = 13f; setPadding(dp(11), 0, dp(11), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginStart = dp(6) })
+    }
+    private fun proxyWork() = Jobs.all().filterIsInstance<Prepare>().filter { !it.cancelled }
+    /** The chosen clips without a proxy, or all of them when none is chosen. */
+    private fun bare() = (if (chosen.isEmpty()) project.media else project.media.filter { it.id in chosen }).filter { it.bare }
+    private fun fillProxies() {
+        val work = proxyWork(); val auto = Jobs.automatic(a); val all = project.media.count { it.bare }; val part = bare().size
+        proxyBar.visibility = if (work.isEmpty() && all == 0 && !auto) GONE else VISIBLE
+        a.mark(autoButton, auto)
+        autoButton.contentDescription = "Automatic proxies ${if (auto) "on" else "off"}"
+        val now = work.firstOrNull { it === Jobs.current }
+        proxyText.text = when {
+            work.isNotEmpty() -> "Making ${if (work.size == 1) "1 proxy" else "${work.size} proxies"}" + (now?.let { ", ${(it.progress * 100).toInt()}%" } ?: "")
+            all == 0 -> "Every clip plays smoothly"
+            else -> if (all == 1) "1 clip has no proxy" else "$all clips have no proxy"
+        }
+        proxyButton.text = if (work.isNotEmpty()) "Stop" else if (chosen.isEmpty()) "Make all" else if (part == 1) "Make 1" else "Make $part"
+        proxyButton.contentDescription = if (work.isNotEmpty()) "Stop making proxies" else "Make proxies"
+        proxyButton.visibility = if (work.isEmpty() && part == 0) GONE else VISIBLE
+    }
 
     init {
         orientation = VERTICAL
@@ -244,6 +300,7 @@ class MediaPage(
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(4), dp(4), dp(2))
             addView(search, LayoutParams(0, dp(38), 1f)); addView(filterButton); addView(wayButton); addView(a.icon(R.drawable.ic_add, "Add media") { addMenu(it) })
         })
+        addView(proxyBar, MATCH_PARENT, dp(42))
         addView(bar, MATCH_PARENT, dp(42))
         addView(empty, LayoutParams(MATCH_PARENT, 0, 1f))
         addView(grid, LayoutParams(MATCH_PARENT, 0, 1f))
@@ -305,6 +362,7 @@ class MediaPage(
             clearButton.visibility = if (one.markIn >= 0 || one.markOut >= 0) VISIBLE else GONE
         }
         bar.visibility = if (sel.isEmpty()) GONE else VISIBLE
+        fillProxies()
         val most = if (sel.isEmpty()) 0 else sel.minOf { it.rating }
         stars.forEachIndexed { i, s -> s.setTextColor(if (i < most) Ui.ACCENT else Ui.LINE) }
         a.mark(good, sel.isNotEmpty() && sel.all { it.take == Take.GOOD }); a.mark(rejected, sel.isNotEmpty() && sel.all { it.take == Take.REJECTED })
@@ -320,6 +378,7 @@ class MediaPage(
             b != null && b.filter == null && filter == Filter() -> "This bin is empty. Choose clips, then use ⋮ to move them here."
             else -> "No clips match."
         }
+        post(::look)
         adapter.notifyDataSetChanged()
     }
 
@@ -407,7 +466,7 @@ class MediaPage(
             menu.item("Match with a sound recording", project.media.any { it.soundOnly }) { Jobs.add(a, Sync(clips.map { it.id })) }
             if (clips.any { it.sound != null }) menu.item("Use the clip's own sound") { edit { it.copy(sound = null) } }
             menu.addSubMenu("Proxy").apply {
-                fun make(side: Int) = Jobs.add(a, *clips.filter { m -> Jobs.of(m.id).none { it is Prepare } }.map { Prepare(it.id, side) }.toTypedArray())
+                fun make(side: Int) = Jobs.make(a, clips, side)
                 item("Make 1080p, for speed") { make(1080) }
                 item("Make full size, for detail") { make(0) }
                 item("Play the original file", clips.any { it.proxy && it.info!!.chroma == "4:2:0" }) { original(clips) }
@@ -447,7 +506,7 @@ class MediaPage(
             if (m.soundOnly || i == null) null else "Recorded as" to m.log.label,
         ) + (m.notes ?: emptyMap()).toList() + listOfNotNull(
             "Bin" to (project.document.bins.firstOrNull { it.id == m.bin }?.name ?: "None"),
-            if (m.soundOnly) null else "Plays from" to if (m.proxy) "a proxy, " + (if (m.proxySide == 0) "full size" else "${m.proxySide}p") else if (m.ready) "the original file" else "nothing yet, it needs a proxy",
+            if (m.soundOnly) null else "Plays from" to if (m.proxy) "a proxy, " + (if (m.proxySide == 0) "full size" else "${m.proxySide}p") else if (m.ready) "the original file" else "the original file, decoded by Frame. A proxy makes it smooth",
             m.sound?.let { s -> "Sound" to "${project[s.media]?.name}, shifted ${"%+.2f".format(s.offsetUs / 1e6)} s" },
             if (m.id in missing) "File" to "missing" else null,
         )

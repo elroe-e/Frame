@@ -38,6 +38,8 @@ class Playable(
     val soundShiftUs: Long = 0,
     /** Height in the stack of tracks, and whether the piece hides everything below. */
     val lane: Int = 0, val covers: Boolean = true,
+    /** Set for a file that the phone's decoders cannot play. Frame decodes it by itself then, with these colors. */
+    val soft: app.frame.color.YuvToCode? = null,
 ) {
     val endUs get() = startUs + outUs - inUs
 }

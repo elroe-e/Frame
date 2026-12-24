@@ -32,6 +32,8 @@ data class Media(
     /** Goes to the end of the timeline as soon as its length is known. */
     val place: Boolean = false,
 ) {
+    /** The phone cannot play the camera file smoothly, and there is no proxy. */
+    val bare get() = !ready && !soundOnly && info != null && error == null
     val hasSound get() = soundOnly || info?.hasAudio == true || sound != null
     /** Width and height the way the clip is meant to be seen. */
     val shape get() = info?.takeIf { it.width > 0 }?.let { if (it.rotation % 180 != 0) it.height to it.width else it.width to it.height } ?: (16 to 9)
