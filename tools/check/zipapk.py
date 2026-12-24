@@ -1,4 +1,4 @@
-"""Adds dex files and native libraries to an APK, with libraries stored uncompressed on 16 KB boundaries."""
+"""Adds dex files and native libraries to an APK, with libraries compressed, because Android unpacks them on installing."""
 import os, sys, zipfile
 base, dex, lib, out = sys.argv[1:]
 with zipfile.ZipFile(base) as src, zipfile.ZipFile(out, 'w') as z:
@@ -15,4 +15,4 @@ with zipfile.ZipFile(base) as src, zipfile.ZipFile(out, 'w') as z:
     for f in sorted(os.listdir(dex)):
         if f.endswith('.dex'): add(f, open(os.path.join(dex, f), 'rb').read(), False)
     for abi in os.listdir(lib):
-        for f in sorted(os.listdir(os.path.join(lib, abi))): add(f'lib/{abi}/{f}', open(os.path.join(lib, abi, f), 'rb').read(), True, 16384)
+        for f in sorted(os.listdir(os.path.join(lib, abi))): add(f'lib/{abi}/{f}', open(os.path.join(lib, abi, f), 'rb').read(), False)

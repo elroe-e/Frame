@@ -1,0 +1,164 @@
+package app.frame.ai
+
+import java.io.Closeable
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** A block of numbers that a network reads or writes. It may live in the memory of the chip that runs the network. */
+interface Buf : Closeable {
+    fun write(v: FloatArray)
+    fun read(): FloatArray
+}
+
+/** One network. The names of its inputs and outputs come with the model. */
+interface Net : Closeable {
+    fun input(name: String): Buf
+    fun output(name: String): Buf
+    fun run(into: Map<String, Buf>, out: Map<String, Buf>)
+}
+
+/** What the tracker saw in one frame. */
+class Seen(
+    /** [Tracker.MASK] values a side, above zero on the subject. */
+    val mask: FloatArray,
+    /** Below zero when the subject is gone. */
+    val score: Float,
+    /** How good the model thinks its mask is, from 0 to 1. */
+    val sure: Float,
+)
+
+/** A place in the picture, from 0 to 1. [on] is false for something that does not belong to the subject. */
+class Tap(val x: Float, val y: Float, val on: Boolean = true)
+
+/** The constants that come with a model, by name. */
+class Constants(private val dir: File) {
+    operator fun get(name: String, count: Int): FloatArray {
+        val b = File(dir, "$name.pb").readBytes()
+        // The numbers are the last thing in the file.
+        return FloatArray(count).also { ByteBuffer.wrap(b, b.size - count * 4, count * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(it) }
+    }
+}
+
+/**
+ * Follows one subject through a clip with EdgeTAM. The first frame is marked with taps. After that the model compares each
+ * frame with what it remembers: the marked frame, and the last frame it stored.
+ */
+class Tracker(private val see: Net, private val follow: Net, private val remember: Net, private val point: Net, c: Constants) {
+    private val image = see.input("image")
+    private val features = listOf("vision_features", "high_res_feats_0", "high_res_feats_1").associateWith { see.output(it) }
+    private val found = listOf("low_res_mask_logits", "iou_predictions", "object_score_logits", "sam_output_token").associateWith { follow.output(it) }
+    private val prompt = follow.input("sparse_embeddings")
+    private val first = follow.input("is_reference_frame")
+    private val firstToo = remember.input("is_reference_frame")
+    private val fixed = mapOf(
+        "vision_pos_enc" to follow.input("vision_pos_enc").apply { write(c["vision_pos_enc", GRID * GRID * 256]) },
+        "dense_embeddings" to follow.input("dense_embeddings").apply { val v = c["no_mask_embed", 256]; write(FloatArray(GRID * GRID * 256) { v[it % 256] }) },
+        // The converted model has these positions built in and does not look at this input.
+        "memory_position_encoding" to follow.input("memory_position_encoding").apply { write(FloatArray(TOKENS * 64)) },
+    )
+    private val none = c["not_a_point_embed", 256].let { v -> FloatArray(TAPS * 256) { v[it % 256] } }
+
+    private class Memory(val what: Buf, val used: Buf)
+    private fun memory() = Memory(remember.output("updated_memories"), remember.output("updated_memory_mask"))
+    private var now = memory()
+    private var next = memory()
+    private var n = 0
+
+    /** Nanoseconds that the parts of the last [step] took: seeing the frame, finding the subject, storing the frame. */
+    val took = LongArray(3)
+
+    /** The next frame, as [SIZE] by [SIZE] pixels of red, green and blue from 0 to 255. [taps] mark the subject and start over. */
+    fun step(rgb: FloatArray, taps: List<Tap>? = null): Seen {
+        if (taps != null) {
+            n = 0
+            now.what.write(FloatArray(TOKENS * 64)); now.used.write(FloatArray(TOKENS))
+        } else check(n > 0) { "The first frame needs a mark." }
+        var t = System.nanoTime()
+        fun lap(i: Int) { val x = System.nanoTime(); took[i] = x - t; t = x }
+        image.write(rgb)
+        see.run(mapOf("image" to image), features)
+        lap(0)
+        if (n < 2) {
+            prompt.write(if (taps == null) none else marks(taps))
+            floatArrayOf(if (taps == null) 0f else 1f).let { first.write(it); firstToo.write(it) }
+        }
+        follow.run(features + fixed + mapOf("sparse_embeddings" to prompt, "is_reference_frame" to first, "memory_features" to now.what, "memory_mask" to now.used), found)
+        val s = Seen(found.getValue("low_res_mask_logits").read(), found.getValue("object_score_logits").read()[0], found.getValue("iou_predictions").read()[0])
+        lap(1)
+        // Every second frame is enough to remember, and it is how Google's own tracker uses this model.
+        if (n % 2 == 0) {
+            remember.run(mapOf("vision_features" to features.getValue("vision_features"), "mask_logits" to found.getValue("low_res_mask_logits"), "sam_output_token" to found.getValue("sam_output_token"),
+                "object_score_logits" to found.getValue("object_score_logits"), "is_reference_frame" to firstToo, "current_memories" to now.what, "current_memory_mask" to now.used),
+                mapOf("updated_memories" to next.what, "updated_memory_mask" to next.used))
+            now = next.also { next = now }
+        }
+        lap(2)
+        n++
+        return s
+    }
+
+    private fun marks(taps: List<Tap>): FloatArray {
+        require(taps.any { it.on } && taps.size <= TAPS)
+        val at = point.input("points"); val kind = point.input("point_labels"); val out = point.output("sparse_embeddings")
+        try {
+            at.write(FloatArray(TAPS * 2) { taps.getOrNull(it / 2)?.let { p -> (if (it % 2 == 0) p.x else p.y) * SIZE } ?: 0f })
+            kind.write(FloatArray(TAPS) { taps.getOrNull(it)?.let { p -> if (p.on) 1f else 0f } ?: -1f })
+            point.run(mapOf("points" to at, "point_labels" to kind), mapOf("sparse_embeddings" to out))
+            return out.read()
+        } finally { at.close(); kind.close(); out.close() }
+    }
+
+    companion object {
+        /** The picture the model sees, and its mask, in pixels a side. */
+        const val SIZE = 512
+        const val MASK = 128
+        const val TAPS = 8
+        private const val GRID = 32
+        private const val TOKENS = 1088
+    }
+}
+
+/**
+ * Takes the parts out of a MediaPipe model file: a zip with one uncompressed XPAK file, which begins with a list of names
+ * and places and then holds the parts one after another.
+ */
+fun unpack(task: File, into: File) {
+    into.mkdirs()
+    val at = java.util.zip.ZipFile(task).use { z -> z.entries().asSequence().first { it.name.endsWith(".xpak") }.let { e -> check(e.method == java.util.zip.ZipEntry.STORED); File(into, "all").also { f -> z.getInputStream(e).use { i -> f.outputStream().use(i::copyTo) } } } }
+    try {
+        RandomAccessFile(at, "r").use { f ->
+            val head = ByteArray(8).also(f::readFully)
+            if (String(head, 0, 4, Charsets.ISO_8859_1) != "XPAK") throw java.io.IOException("This is not a model file that Frame knows.")
+            val list = ByteArray(ByteBuffer.wrap(head, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int).also(f::readFully)
+            for ((k, v) in fields(list)) if (k == 3) {
+                val part = fields(v as ByteArray).toMap()
+                val place = fields(part.getValue(2) as ByteArray).toMap()
+                f.seek(place.getValue(1) as Long)
+                File(into, String(part.getValue(1) as ByteArray).substringAfterLast('/')).outputStream().use { o ->
+                    var left = place.getValue(2) as Long
+                    val b = ByteArray(1 shl 16)
+                    while (left > 0) { val n = f.read(b, 0, minOf(left, b.size.toLong()).toInt()); if (n < 0) throw java.io.EOFException(); o.write(b, 0, n); left -= n }
+                }
+            }
+        }
+    } finally { at.delete() }
+}
+
+/** The fields of a protocol buffer message: a number for each, with a Long or a ByteArray. */
+private fun fields(b: ByteArray): List<Pair<Int, Any>> {
+    var i = 0
+    fun number(): Long { var r = 0L; var s = 0; while (true) { val c = b[i++].toInt(); r = r or ((c and 127).toLong() shl s); if (c >= 0) return r; s += 7 } }
+    val out = ArrayList<Pair<Int, Any>>()
+    while (i < b.size) {
+        val k = number().toInt()
+        out += k ushr 3 to when (k and 7) {
+            0 -> number()
+            1 -> ByteBuffer.wrap(b, i, 8).order(ByteOrder.LITTLE_ENDIAN).long.also { i += 8 }
+            2 -> { val n = number().toInt(); b.copyOfRange(i, i + n).also { i += n } }
+            else -> throw java.io.IOException("This is not a model file that Frame knows.")
+        }
+    }
+    return out
+}

@@ -22,6 +22,8 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `Player` plays the timeline on up to six decoders: one for each picture in view, and the next ones waiting on their first frame, so cuts are gapless. The sound of all tracks is mixed and is the clock. `Compositor` stacks the graded pictures, for the screen and the exporter alike. `Jobs.kt` makes proxies and exports in the background.
 
+`ai/` is the start of subject masks: `Tracker` follows a subject with the EdgeTAM model, `Lite` runs its networks on the phone's AI chip, graphics chip or processor, and `Models.kt` downloads them when they are first needed. `MaskTest.kt` is the speed test for it. [MODELS.md](MODELS.md) lists the models and their licenses.
+
 ## Checks without a phone or an Android SDK
 
 `tools/check` compiles the app's own code on a computer, runs the decoder and shaders on software OpenGL, and opens the screens in Robolectric.

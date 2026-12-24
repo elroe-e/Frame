@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8-test
+- A speed test for the coming subject masks, in the ⋮ menu of the Color page. Tap a person or thing, and Frame follows it for 10 seconds on the AI chip, the graphics chip and the processor, and writes a report.
+- The model for this (77 MB) is downloaded when the test first runs. This is the only thing Frame uses the internet for.
+- A smaller app file, because the libraries inside are now compressed.
+
 ## 0.7
 - Nodes tab: Frame's own color space transform is now the last step of the graph. It shows from what to what it converts and has its own switch, and it is the same setting as on the Look tab. With it and all nodes off you see the log picture.
 - Fixed: a picture could be converted to Rec.709 twice, with a Color space node on the whole timeline over a clip that had its own output, or after choosing an output on the Look tab.

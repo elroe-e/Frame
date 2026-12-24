@@ -488,4 +488,29 @@ class ScreenTest {
             tab(a, "Look"); idle(); shot(a, "looks")
         }
     }
+
+    @Test fun maskSpeedTest() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle()
+            fun until(f: () -> Boolean) { val t = System.currentTimeMillis(); while (!f() && System.currentTimeMillis() - t < 10_000) { Thread.sleep(10); idle() }; assertTrue(f()) }
+            fun words(d: MaskTest) = all(d.window!!.decorView).filterIsInstance<TextView>().filter { it.isShown }.joinToString("\n") { it.text }
+            // The app died in the middle of a test before.
+            MaskSpeed.file(a).writeText("Samsung\n\nAI chip, first run\n")
+            val d = MaskTest(a, p.media[0], { throw java.io.IOException("gone") }, 0); d.show(); until { "could not be opened: gone" in words(d) }
+            val v = all(d.window!!.decorView).filterIsInstance<MaskPicture>().single()
+            v.set(Bitmap.createBitmap(960, 540, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff556677.toInt()) }, null)
+            fun press(s: String) = all(d.window!!.decorView).first { it is TextView && it.text == s }.performClick()
+            press("Start"); idle(); assertTrue("Start" in words(d))
+            v.dispatchTouchEvent(MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, v.width / 2f, v.height / 2f, 0)); v.dispatchTouchEvent(MotionEvent.obtain(0, 9, MotionEvent.ACTION_UP, v.width / 2f, v.height / 2f, 0))
+            assertEquals(.5f, v.tap!!.x, .01f); assertEquals(.5f, v.tap!!.y, .01f)
+            fun shot(n: String) { val w = d.window!!.decorView; val b = Bitmap.createBitmap(w.width, w.height, Bitmap.Config.ARGB_8888); w.draw(Canvas(b)); File("/tmp/shots/$n.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+            shot("masktest-tap")
+            // LiteRT is not here, so every run fails, and the report must say so without ending the app.
+            for (m in listOf(app.frame.ai.Model.ANY)) { m.dir(a).mkdirs(); File(m.dir(a), "done").writeText("") }
+            press("Start"); until { "Finished." in words(d) }; val r = words(d); assertTrue(r, "Graphics chip\n  failed" in r && "Processor\n  failed" in r && "Share the report" in r)
+            v.set(Bitmap.createBitmap(960, 540, Bitmap.Config.ARGB_8888).apply { eraseColor(0xff556677.toInt()) }, app.frame.ai.Seen(FloatArray(128 * 128) { 8f - hypot(it % 128 - 64f, it / 128 - 64f) / 3 }, 5f, .9f)); shot("masktest-report")
+            d.dismiss()
+            app.frame.ai.Model.ANY.dir(a).deleteRecursively()
+        }
+    }
 }

@@ -1298,7 +1298,16 @@ class MainActivity : Activity() {
         item("Add copied grade after this one", has && grading.copied != null) { grading.append() }
         item("Reset grade", has) { grading.reset() }
         item("Check this phone", Jobs.current == null) { checkPhone() }
+        item("Subject mask speed test", has && Jobs.current == null) { testMasks() }
         show()
+    }
+
+    private fun testMasks() {
+        val s = seg ?: return
+        val m = project.of(s) ?: return
+        val p = project.playables(this, line).first.firstOrNull { it.id == s.id } ?: return say("This clip is not ready yet.")
+        setPlaying(false)
+        MaskTest(this, m, p.picture, s.inUs + (linePos - s.startUs).coerceIn(0, s.lengthUs)).show()
     }
 
     private fun checkPhone() {

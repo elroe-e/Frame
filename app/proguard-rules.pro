@@ -11,3 +11,10 @@
 -keep class app.frame.media.JobService
 -dontobfuscate
 -dontwarn org.jetbrains.annotations.**
+# LiteRT finds these from native code. The left out parts belong to downloads that Frame does itself.
+-keep class com.google.ai.edge.litert.** { *; }
+-keep class org.tensorflow.lite.annotations.** { *; }
+-dontwarn androidx.lifecycle.**
+-dontwarn com.google.common.**
+-dontwarn kotlinx.coroutines.**
+-dontwarn com.google.ai.edge.litert.**

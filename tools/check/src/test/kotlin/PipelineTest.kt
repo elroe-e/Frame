@@ -698,4 +698,16 @@ class PipelineTest {
         for ((n, x) in listOf("only a tool" to Grade(more = More(boost = .1f)), "key, two shapes and warper" to asked, "the same with a cleaned key" to asked.copy(layers = l), "with blur too" to g)) println("$n: %.1f times a plain node".format((ms(listOf(x)) - rest) / one))
         big.release(); e.release(); assertEquals(0, G.glGetError()); t.release()
     }
+
+    /** The mask model gets the frame with its normal look: upright, rows from the top, red first. */
+    @Test fun maskModelSeesTheFrame() {
+        val f = File(System.getProperty("clips") ?: "/tmp/clips", "counter.mp4")
+        val src = app.frame.media.FfmpegSource(f.path)
+        val m = app.frame.Media("m", "", "counter.mp4", src.info.copy(rotation = 0), log = Log.REC709)
+        app.frame.ui.Frames(src, m, 400_000, {}).use { x ->
+            assertTrue(x.next()); val a = x.pixels().clone(); assertEquals(512 * 512 * 3, a.size)
+            for (p in listOf(100, 200_000, 700_000)) assertEquals("grey at $p", a[p - p % 3], a[p - p % 3 + 2], 1.01f)
+            val before = a.average(); assertTrue(x.next()); assertTrue("the next frame is a little brighter", x.pixels().average() - before in .2..4.0)
+        }
+    }
 }

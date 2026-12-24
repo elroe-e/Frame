@@ -32,6 +32,9 @@ class GlContext(surface: Surface?, tenBit: Boolean) : Closeable {
         check(EGL14.eglMakeCurrent(display, target, target, context)) { "Could not use the graphics chip." }
     }
 
+    /** Takes the thread back after other code, such as the mask model's, may have used OpenGL on it. */
+    fun take() { if (EGL14.eglGetCurrentContext() != context) check(EGL14.eglMakeCurrent(display, target, target, context)) { "Could not use the graphics chip." } }
+
     /** Aim drawing at the surface itself. */
     fun bind(w: Int, h: Int) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
