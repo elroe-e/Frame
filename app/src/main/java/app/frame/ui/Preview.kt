@@ -3,11 +3,13 @@ package app.frame.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.view.Surface
 import app.frame.color.Cube
+import app.frame.color.Footage
 import app.frame.color.Grade
 import app.frame.color.YuvToCode
 import app.frame.gl.Renderer as Engine
@@ -17,27 +19,42 @@ import java.nio.ByteBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
-/** The live picture. Decoded frames arrive on [Surface]; every grade change redraws the current one. */
+/** How to draw one piece of the timeline. */
+class PieceView(
+    val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
+    val footage: Footage, val grade: Grade, val cube: Cube?,
+)
+
+/** Where a picture sits: centred in the canvas, which is centred in the view. */
+fun fit(viewW: Int, viewH: Int, canvas: Pair<Int, Int>, picture: Pair<Int, Int>): RectF {
+    val k = minOf(viewW.toFloat() / canvas.first, viewH.toFloat() / canvas.second)
+    val w = canvas.first * k; val h = canvas.second * k
+    val z = minOf(w / picture.first, h / picture.second)
+    val pw = picture.first * z; val ph = picture.second * z
+    return RectF((viewW - pw) / 2, (viewH - ph) / 2, (viewW + pw) / 2, (viewH + ph) / 2)
+}
+
+/** The live picture. Two decoders feed it in turn; every grade change redraws the current frame. */
 @SuppressLint("ViewConstructor")
 class Preview(
-    c: Context, private val onSurface: (Surface) -> Unit, private val onError: (String) -> Unit,
+    c: Context, private val onSurfaces: (List<Surface>) -> Unit, private val onError: (String) -> Unit,
     private val onScope: (ByteArray, Int, Int) -> Unit,
 ) : GLSurfaceView(c), GLSurfaceView.Renderer {
-    private class Source(val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int)
+    private class Slot { var tex = 0; var st: SurfaceTexture? = null; @Volatile var fresh = false; @Volatile var piece: String? = null; var has = false }
 
     private var r: Engine? = null
-    private var tex = 0
-    private var st: SurfaceTexture? = null
+    private val slots = List(2) { Slot() }
     private var small: Target? = null
+    private var picker: Target? = null
     private val matrix = FloatArray(16)
     private val pixels = ByteBuffer.allocateDirect(SW * SH * 4)
     private var viewW = 1
     private var viewH = 1
-    private var hasFrame = false
-    @Volatile private var newFrame = false
-    @Volatile private var source: Source? = null
-    @Volatile private var grade = Grade()
-    @Volatile private var cube: Cube? = null
+    private var drawn = -1
+    @Volatile private var active = -1
+    @Volatile private var pieces: Map<String, PieceView> = emptyMap()
+    @Volatile private var canvas = 16 to 9
+    @Volatile private var matte = -1
 
     init {
         setEGLContextClientVersion(3)
@@ -48,65 +65,86 @@ class Preview(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    /** What the next frames contain. Clears the picture until one arrives. */
-    fun setSource(width: Int, height: Int, yuv: YuvToCode, videoRange: Boolean, rotation: Int) {
-        // Larger previews than 1080p only cost battery on a phone screen.
-        val k = minOf(1f, 1080f / height)
-        source = Source((width * k).toInt(), (height * k).toInt(), yuv, videoRange, rotation)
-        clear()
+    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>, matte: Int) {
+        pieces = p; this.canvas = canvas; this.matte = matte
+        requestRender()
     }
 
-    fun clear() = queueEvent { hasFrame = false; requestRender() }
+    /** Says which piece the next frames on a decoder belong to. Any thread. */
+    fun setSlot(slot: Int, piece: String) { slots[slot].piece = piece; if (slot == active) requestRender() }
+    fun setActive(slot: Int) { active = slot; requestRender() }
 
-    fun setGrade(g: Grade, lut: Cube?) {
-        grade = g; cube = lut
-        requestRender()
+    /** Hue, saturation and brightness at a point of the picture (0..1 from the top left), as the masks see them. */
+    fun pick(x: Float, y: Float, done: (FloatArray) -> Unit) = queueEvent {
+        val p = pieces[slots.getOrNull(active)?.piece] ?: return@queueEvent
+        val r = r ?: return@queueEvent
+        val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
+        t.bind()
+        r.grade(p.grade, p.footage, p.cube, 0f, toSurface = false, rotation = p.rotation, pick = true)
+        val n = 3
+        val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
+        GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
+        val f = FloatArray(n * n * 4).also { b.asFloatBuffer().get(it) }
+        // The middle sample's hue, because hues cannot simply be averaged; the rest is averaged against noise.
+        val out = floatArrayOf(f[4 * 4], (0 until n * n).map { f[it * 4 + 1] }.average().toFloat(), (0 until n * n).map { f[it * 4 + 2] }.average().toFloat())
+        post { done(out) }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         try {
             r = Engine()
             small = Target(SW, SH, GLES30.GL_RGBA8)
+            picker = null
         } catch (e: IllegalStateException) {
             r = null
             onError("This phone's graphics chip could not start the color engine: ${e.message}")
             return
         }
-        hasFrame = false
-        tex = newTexture(TEXTURE_EXTERNAL, GLES30.GL_LINEAR)
-        st?.release()
-        st = SurfaceTexture(tex).also { it.setOnFrameAvailableListener { newFrame = true; requestRender() } }
-        onSurface(Surface(st))
+        drawn = -1
+        active = -1
+        for (s in slots) {
+            s.has = false; s.fresh = false; s.piece = null
+            s.tex = newTexture(TEXTURE_EXTERNAL, GLES30.GL_LINEAR)
+            s.st?.release()
+            s.st = SurfaceTexture(s.tex).also { it.setOnFrameAvailableListener { s.fresh = true; requestRender() } }
+        }
+        onSurfaces(slots.map { Surface(it.st) })
     }
 
     override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) { viewW = w; viewH = h }
 
     override fun onDrawFrame(gl: GL10?) {
         val r = r ?: return
-        val s = source
-        if (newFrame) {
-            newFrame = false
-            val t = st!!
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            t.updateTexImage()
-            t.getTransformMatrix(matrix)
-            if (s != null) { r.loadExternal(tex, matrix, s.width, s.height, s.yuv, s.videoRange); hasFrame = true }
+        val i = active
+        val slot = slots.getOrNull(i)
+        val p = pieces[slot?.piece]
+        if (slot != null && p != null) {
+            val fresh = slot.fresh
+            if (fresh) {
+                slot.fresh = false
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                slot.st!!.updateTexImage()
+                slot.has = true
+            }
+            if (slot.has && (fresh || drawn != i)) {
+                slot.st!!.getTransformMatrix(matrix)
+                // Larger previews than 1080p only cost battery on a phone screen.
+                val k = minOf(1f, 1080f / minOf(p.width, p.height))
+                r.loadExternal(slot.tex, matrix, (p.width * k).toInt(), (p.height * k).toInt(), p.yuv, p.videoRange)
+                drawn = i
+            }
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        if (!hasFrame || s == null) return
-        val turned = s.rotation % 180 != 0
-        val iw = if (turned) s.height else s.width
-        val ih = if (turned) s.width else s.height
-        val k = minOf(viewW.toFloat() / iw, viewH.toFloat() / ih)
-        val w = (iw * k).toInt()
-        val h = (ih * k).toInt()
-        GLES30.glViewport((viewW - w) / 2, (viewH - h) / 2, w, h)
-        r.grade(grade, cube, 1f / 1023, toSurface = true, rotation = s.rotation)
+        if (p == null || drawn != i) return
+        val turned = p.rotation % 180 != 0
+        val q = fit(viewW, viewH, canvas, if (turned) p.height to p.width else p.width to p.height)
+        GLES30.glViewport(q.left.toInt(), q.top.toInt(), q.width().toInt(), q.height().toInt())
+        r.grade(p.grade, p.footage, p.cube, 1f / 1023, toSurface = true, rotation = p.rotation, matte = matte)
         small!!.bind()
-        r.grade(grade, cube, 0f, toSurface = false, rotation = s.rotation)
+        r.grade(p.grade, p.footage, p.cube, 0f, toSurface = false, rotation = p.rotation)
         pixels.position(0)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, SW, SH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)

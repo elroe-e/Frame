@@ -51,6 +51,7 @@ public class GLES30 {
     }
     public static void glUniform4f(int l, float a, float b, float c, float d) { org.lwjgl.opengles.GLES30.glUniform4f(l, a, b, c, d); }
     public static void glGetIntegerv(int p, int[] v, int o) { org.lwjgl.opengles.GLES30.glGetIntegerv(p, v); }
+    public static void glUniform4fv(int l, int n, float[] v, int o) { org.lwjgl.opengles.GLES30.glUniform4fv(l, v); }
     private static long address(Buffer b) {
         return b instanceof FloatBuffer ? MemoryUtil.memAddress((FloatBuffer) b) : MemoryUtil.memAddress((ByteBuffer) b);
     }

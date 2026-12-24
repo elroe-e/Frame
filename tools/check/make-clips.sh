@@ -18,3 +18,6 @@ ffmpeg -v error -y $IN -c:v libx265 -x265-params lossless=1:log-level=error:rang
 ffmpeg -v error -y $IN -c:v libx264 -qp 0 -profile:v high444 -pix_fmt yuv422p10le $FULL h264_422.mp4
 ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=25:d=1 -f lavfi -i sine=440:r=48000:d=1 -ac 2 -c:v libx264 -c:a pcm_s24le -f mov r.mov
 ffmpeg -v error -y -display_rotation:v:0 -90 -i r.mov -c copy -f mov rotated.mp4
+# Frame n has luma 100 + n; the tone starts at 0.5 s.
+ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=2,format=yuv420p10le,geq=lum='(100+N)*4':cb=512:cr=512" -f lavfi -i "aevalsrc='0.2*sin(2*PI*1000*t)*gte(t,0.5)':s=48000:d=2" \
+  -c:v libx265 -x265-params qp=4:keyint=50:bframes=3:log-level=error -tag:v hvc1 -c:a pcm_s16le -ac 2 -f mov counter.mp4

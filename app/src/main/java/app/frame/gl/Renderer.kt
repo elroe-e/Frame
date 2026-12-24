@@ -2,6 +2,8 @@ package app.frame.gl
 
 import android.opengl.GLES30 as GL
 import app.frame.color.Cube
+import app.frame.color.Footage
+import app.frame.color.Log
 import app.frame.color.Grade
 import app.frame.color.GradeParams
 import app.frame.color.Look
@@ -99,10 +101,14 @@ class Renderer {
     private var planes = IntArray(0)
     private var planesKey = ""
     private var params: GradeParams? = null
-    private var gradeIn: Grade? = null
+    private var gradeIn: Pair<Grade, Footage>? = null
+    private val transfer = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST)
+    private var log: Log? = null
 
     init {
-        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA32F, GradeParams.CURVE_SIZE, 1)
+        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_R32F, Log.TABLE, 2)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, curves)
+        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA32F, GradeParams.CURVE_SIZE, 2)
         GL.glBindVertexArray(IntArray(1).also { GL.glGenVertexArrays(1, it, 0) }[0])
         GL.glDisable(GL.GL_DITHER)
     }
@@ -198,14 +204,26 @@ class Renderer {
     }
 
     /** Draw the loaded frame through the grade into the bound target. */
-    fun grade(g: Grade, cube: Cube?, dither: Float, toSurface: Boolean = true, rotation: Int = 0) {
+    fun grade(
+        g: Grade, footage: Footage, cube: Cube?, dither: Float, toSurface: Boolean = true, rotation: Int = 0,
+        /** Layer whose mask to show by dimming everything outside it, or -1. */
+        matte: Int = -1,
+        /** Write hue, saturation and brightness as the masks see them, for picking a colour. */
+        pick: Boolean = false,
+    ) {
         val s = source ?: return
-        if (g != gradeIn) {
-            gradeIn = g
-            params = GradeParams(g).also {
+        if (g to footage != gradeIn) {
+            gradeIn = g to footage
+            params = GradeParams(g, footage).also {
                 texture(1, GL.GL_TEXTURE_2D, curves)
-                GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, GradeParams.CURVE_SIZE, 1, GL.GL_RGBA, GL.GL_FLOAT, it.curves.direct())
+                GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, GradeParams.CURVE_SIZE, 2, GL.GL_RGBA, GL.GL_FLOAT, (it.curves + it.hue).direct())
             }
+        }
+        if (log != footage.log) {
+            log = footage.log
+            texture(3, GL.GL_TEXTURE_2D, transfer)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, Log.TABLE, 2, GL.GL_RED, GL.GL_FLOAT, (footage.log.decodeTable + footage.log.encodeTable).direct())
         }
         if (cube !== lutCube || lut == 0) {
             lutCube = cube
@@ -220,7 +238,8 @@ class Renderer {
         val p = params!!
         val look = if (g.look == Look.LUT && cube == null) Look.REC709 else g.look
         GL.glUseProgram(grade.id)
-        texture(0, GL.GL_TEXTURE_2D, s.texture); texture(1, GL.GL_TEXTURE_2D, curves); texture(2, GL.GL_TEXTURE_3D, lut)
+        texture(0, GL.GL_TEXTURE_2D, s.texture); texture(1, GL.GL_TEXTURE_2D, curves); texture(2, GL.GL_TEXTURE_3D, lut); texture(3, GL.GL_TEXTURE_2D, transfer)
+        val turned = rotation % 180 != 0
         with(grade) {
             set("uTex", 0); set("uCurves", 1); set("uLut", 2)
             mat("uLin", p.lin.gl())
@@ -229,6 +248,11 @@ class Renderer {
             set("uContrast", p.contrast); set("uPivot", p.pivot); set("uSaturation", p.saturation)
             set("uShadows", p.shadows); set("uHighlights", p.highlights)
             set("uLutMin", *(cube?.min ?: FloatArray(3))); set("uLutMax", *(cube?.max ?: floatArrayOf(1f, 1f, 1f)))
+            set("uTransfer", 3); mat("uToLut", p.toLut.gl()); set("uLutOwn", if (g.lutSLog3) 0 else 1)
+            set("uHue", if (p.hueOn) 1 else 0); set("uLayers", p.layers); set("uMatte", matte); set("uStage", if (pick) 1 else 0)
+            set("uAspect", if (turned) s.height.toFloat() / s.width else s.width.toFloat() / s.height); set("uFlip", if (toSurface) 1f else 0f)
+            for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
+                GL.glUniform4fv(this[n], app.frame.color.Layer.MAX, v, 0)
             set("uLutMix", g.lutMix); set("uDither", dither); set("uLook", look.ordinal)
         }
         draw(grade, uv(toSurface, rotation))

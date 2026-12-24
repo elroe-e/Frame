@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
 class Aac(val format: MediaFormat, val samples: List<Pair<ByteArray, Long>>)
 
 object AacEncoder {
-    fun encode(path: String, fd: Int): Aac {
+    /** [pcm] pushes 48 kHz stereo 16-bit sound into the function it is given. */
+    fun encode(pcm: ((ByteArray) -> Unit) -> Unit): Aac {
         val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, FfmpegAudio.RATE, 2).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, 320_000)
             setInteger(MediaFormat.KEY_AAC_PROFILE, CodecProfileLevel.AACObjectLC)
@@ -60,7 +61,7 @@ object AacEncoder {
                     drain(0)
                 }
             }
-            FfmpegAudio.read(path, fd) { feed(it, false) }
+            pcm { feed(it, false) }
             feed(ByteArray(0), true)
             while (!drain(10_000)) Unit
             return Aac(format!!, out)
@@ -73,10 +74,10 @@ object AacEncoder {
 /** Writes an H.265 MP4 from pictures drawn on [surface]. 10-bit when the phone's encoder allows it. */
 class VideoWriter(
     out: FileDescriptor, width: Int, height: Int, fps: Double, bitrate: Int, keyframeSeconds: Float,
-    rotation: Int, private val audio: Aac?,
+    private val audio: Aac?,
 ) : Closeable {
     private val thread = HandlerThread("encoder").apply { start() }
-    private val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply { setOrientationHint(rotation) }
+    private val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     private val codec: MediaCodec
     private val done = CountDownLatch(1)
     private var videoTrack = -1

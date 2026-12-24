@@ -95,11 +95,15 @@ precision highp sampler3D;
 uniform sampler2D uTex;
 uniform highp sampler2D uCurves;
 uniform sampler3D uLut;
-uniform mat3 uLin;
+uniform highp sampler2D uTransfer;
+uniform mat3 uLin, uToLut;
 uniform vec3 uLift, uGamma, uGain, uOffset, uLutMin, uLutMax;
 uniform vec2 uCode;
 uniform float uContrast, uPivot, uSaturation, uShadows, uHighlights, uLutMix, uDither;
-uniform int uLook;
+uniform int uLook, uLayers, uMatte, uStage;
+uniform bool uHue, uLutOwn;
+uniform float uAspect, uFlip;
+uniform vec4 uKeyA[4], uKeyB[4], uShapeA[4], uShapeB[4], uAdjustA[4], uAdjustB[4];
 out vec4 o;
 $UV
 
@@ -116,6 +120,47 @@ vec3 toLog(vec3 l) {
     vec3 hi = (420.0 + log2(max(l + 0.01, 1e-6) / 0.19) * (261.5 / 3.32192809489)) / 1023.0;
     vec3 lo = (l * (76.2102946929 / 0.01125) + 95.0) / 1023.0;
     return mix(lo, hi, greaterThanEqual(l, vec3(0.01125)));
+}
+float transfer(float x, float lo, float span, int row) {
+    float t = clamp((x - lo) / span, 0.0, 1.0) * 4095.0;
+    int i = min(int(t), 4094);
+    return mix(texelFetch(uTransfer, ivec2(i, row), 0).r, texelFetch(uTransfer, ivec2(i + 1, row), 0).r, t - float(i));
+}
+// Brightness and colour difference. The angle of yz is the hue as a vectorscope shows it.
+vec3 split(vec3 c) { float y = dot(c, LUMA); return vec3(y, (c.b - y) / 1.8556, (c.r - y) / 1.5748); }
+vec3 join(vec3 s) {
+    float b = s.x + s.y * 1.8556, r = s.x + s.z * 1.5748;
+    return vec3(r, (s.x - LUMA.r * r - LUMA.b * b) / LUMA.g, b);
+}
+float hueOf(vec2 d) { return dot(d, d) < 1e-12 ? 0.0 : fract(atan(d.y, d.x) / 6.28318530718); }
+vec2 turn(vec2 d, float a) { float s = sin(a * 6.28318530718), c = cos(a * 6.28318530718); return vec2(c * d.x - s * d.y, s * d.x + c * d.y); }
+vec3 hueCurves(vec3 c) {
+    vec3 s = split(c);
+    float t = hueOf(s.yz) * 1024.0;
+    int i = int(t) % 1024;
+    vec3 v = mix(texelFetch(uCurves, ivec2(i, 1), 0).rgb, texelFetch(uCurves, ivec2((i + 1) % 1024, 1), 0).rgb, fract(t));
+    float w = smoothstep(0.0, 0.05, length(s.yz)); // near-greys have no reliable hue
+    return join(vec3(s.x + v.z * w, turn(s.yz, v.x * w) * mix(1.0, v.y, w)));
+}
+float band(float x, float lo, float hi, float soft) {
+    float f = soft * 0.2 + 0.001;
+    return smoothstep(lo - f, lo, x) * (1.0 - smoothstep(hi, hi + f, x));
+}
+float mask(int i, vec3 s, vec2 pic) {
+    float m = 1.0;
+    if (uKeyA[i].w > 0.5) {
+        float d = abs(fract(hueOf(s.yz) - uKeyA[i].x + 0.5) - 0.5);
+        m = 1.0 - smoothstep(uKeyA[i].y, uKeyA[i].y + uKeyA[i].z * 0.12 + 0.002, d);
+        m *= band(length(s.yz) * 3.0, uKeyB[i].x, uKeyB[i].y, uKeyA[i].z * 0.3) * band(s.x, uKeyB[i].z, uKeyB[i].w, uKeyA[i].z);
+    }
+    int shape = int(uShapeB[i].z + 0.5);
+    if (shape > 0) {
+        vec2 q = turn((pic - uShapeA[i].xy) * vec2(uAspect, 1.0), -uShapeB[i].x) / uShapeA[i].zw;
+        float d = shape == 1 ? length(q) : shape == 2 ? max(abs(q.x), abs(q.y)) : q.y + 1.0;
+        float f = shape == 3 ? 1.0 : uShapeB[i].y;
+        m *= 1.0 - smoothstep(1.0 - f, 1.0 + f + 0.002, d);
+    }
+    return uShapeB[i].w > 0.5 ? 1.0 - m : m;
 }
 vec3 curve(vec3 c) {
     vec3 x = clamp(c, 0.0, 1.0);
@@ -153,7 +198,9 @@ vec3 rec709(vec3 c) {
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 
 void main() {
-    vec3 c = toLog(uLin * toLinear(texture(uTex, uv()).rgb * uCode.x + uCode.y));
+    vec3 v = texture(uTex, uv()).rgb * uCode.x + uCode.y;
+    v = vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0));
+    vec3 c = toLog(uLin * v);
     vec3 n = (c - BLACK) / (1.0 - BLACK) * uGain;
     n += uLift * (1.0 - clamp(n, 0.0, 1.0));
     n = mix(pow(max(n, 0.0), uGamma), n, lessThan(n, vec3(0.0)));
@@ -164,7 +211,30 @@ void main() {
     c = curve(c);
     y = dot(c, LUMA);
     c = y + (c - y) * uSaturation;
-    vec3 s = uLook == 0 ? rec709(c) : uLook == 2 ? mix(rec709(c), lut(c), uLutMix) : c;
+    if (uHue) c = hueCurves(c);
+    if (uStage == 1) { vec3 k = split(c); o = vec4(hueOf(k.yz), length(k.yz) * 3.0, k.x, 1.0); return; }
+    vec2 pic = (gl_FragCoord.xy - uView.xy) * uView.zw;
+    if (uFlip > 0.5) pic.y = 1.0 - pic.y;
+    float matte = 1.0;
+    for (int i = 0; i < uLayers; i++) {
+        vec3 k = split(c);
+        float m = mask(i, k, pic);
+        if (i == uMatte) matte = m;
+        vec3 a = c + uAdjustA[i].x + uAdjustB[i].rgb;
+        k = split(uPivot + (a - uPivot) * uAdjustA[i].y);
+        c = mix(c, join(vec3(k.x, turn(k.yz, uAdjustA[i].w) * uAdjustA[i].z)), m);
+    }
+    vec3 s = c;
+    if (uLook == 0) s = rec709(c);
+    if (uLook == 2) {
+        vec3 l = c;
+        if (uLutOwn) {
+            l = toLog(uToLut * toLinear(c));
+            l = vec3(transfer(l.r, -0.1, 1.3, 1), transfer(l.g, -0.1, 1.3, 1), transfer(l.b, -0.1, 1.3, 1));
+        }
+        s = mix(rec709(c), lut(l), uLutMix);
+    }
+    s = mix(vec3(dot(clamp(s, 0.0, 1.0), LUMA) * 0.35), s, matte);
     o = vec4(clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0);
 }
 """

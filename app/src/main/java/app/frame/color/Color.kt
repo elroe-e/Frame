@@ -47,7 +47,14 @@ class Mat3(val m: DoubleArray) {
 enum class Gamut(val label: String, vararg p: Double) {
     S_GAMUT3_CINE("S-Gamut3.Cine", .766, .275, .225, .800, .089, -.087),
     S_GAMUT3("S-Gamut3", .730, .280, .140, .855, .100, -.050),
-    REC709("Rec.709", .640, .330, .300, .600, .150, .060);
+    REC709("Rec.709", .640, .330, .300, .600, .150, .060),
+    REC2020("Rec.2020", .708, .292, .170, .797, .131, .046),
+    S_GAMUT("S-Gamut", .730, .280, .140, .855, .100, -.050),
+    V_GAMUT("V-Gamut", .730, .280, .165, .840, .100, -.030),
+    CINEMA_GAMUT("Cinema Gamut", .740, .270, .170, 1.140, .080, -.100),
+    D_GAMUT("D-Gamut", .710, .310, .210, .880, .090, -.080),
+    ARRI_WG3("ARRI Wide Gamut 3", .684, .313, .221, .848, .0861, -.102),
+    ARRI_WG4("ARRI Wide Gamut 4", .7347, .2653, .1424, .8576, .0991, -.0308);
 
     /** Linear RGB to XYZ, D65 white. */
     val toXyz: Mat3 = run {
@@ -101,6 +108,12 @@ object Tone {
             if (scale(s) * (.18 / (.18 + s)).pow(POWER) > .11) lo = s else hi = s
         }
         S = lo; SCALE = scale(lo)
+    }
+
+    /** Scene light that the look turns into this Rec.709 display light, so ordinary video passes through unchanged. */
+    fun inverse(display: Double): Double {
+        val r = (display.coerceIn(0.0, .9999) / SCALE).pow(1 / POWER)
+        return S * r / (1 - r)
     }
 }
 

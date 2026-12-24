@@ -11,6 +11,18 @@ import android.graphics.RectF
 import android.graphics.SweepGradient
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.graphics.LinearGradient
+import android.graphics.Shader
+import android.view.ScaleGestureDetector
+import app.frame.Segment
+import app.frame.at
+import app.frame.color.Layer
+import app.frame.color.Shape
+import app.frame.color.sampleAround
+import app.frame.starts
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -31,6 +43,9 @@ object Ui {
     val ACCENT = Color.parseColor("#F2A33A")
     val CHANNELS = intArrayOf(Color.parseColor("#ECECEF"), Color.parseColor("#FF6B5E"), Color.parseColor("#5FD07A"), Color.parseColor("#6BA8FF"))
 }
+
+/** Vectorscope angle (0..1) to an ordinary colour-wheel hue in degrees. */
+fun hsvHue(v: Float) = ((v * 360 - 103) % 360 + 360) % 360
 
 @SuppressLint("ViewConstructor")
 abstract class Control(c: Context) : View(c) {
@@ -62,6 +77,8 @@ class WheelView(c: Context, private val name: String, private val onChange: (Whe
             return true
         }
     })
+
+    init { value = Wheel() }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         val top = 20 * d; val bottom = 30 * d
@@ -147,6 +164,8 @@ class Slider(
         override fun onDoubleTap(e: MotionEvent): Boolean { value = rest; from = rest; onChange(rest, true); return true }
     })
 
+    init { value = rest }
+
     override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w), (52 * d).toInt())
 
     private fun x(v: Float) = 16 * d + (width - 32 * d) * (v - lo) / (hi - lo)
@@ -187,13 +206,17 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
         set(v) { field = v; invalidate() }
     var tint = Ui.TEXT
         set(v) { field = v; invalidate() }
+    /** A curve around the colour circle, where the middle line means no change. */
+    var around = false
+        set(v) { field = v; invalidate() }
     private var held = -1
     private val area = RectF()
     private val path = Path()
+    private val hues = IntArray(13) { Color.HSVToColor(floatArrayOf(hsvHue(it / 12f), .7f, .85f)) }
     private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDoubleTap(e: MotionEvent): Boolean {
             val i = hit(e.x, e.y)
-            if (i > 0 && i < value.points.size - 1) { held = -1; value = Curve(value.points.filterIndexed { k, _ -> k != i }); onChange(value, true) }
+            if (if (around) i >= 0 && value.points.size > 3 else i > 0 && i < value.points.size - 1) { held = -1; value = Curve(value.points.filterIndexed { k, _ -> k != i }); onChange(value, true) }
             return true
         }
     })
@@ -210,8 +233,13 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
         line.strokeWidth = d; line.color = Ui.RAISED
         for (i in 0..4) { c.drawLine(px(i / 4f), area.top, px(i / 4f), area.bottom, line); c.drawLine(area.left, py(i / 4f), area.right, py(i / 4f), line) }
         line.color = Ui.LINE
-        c.drawLine(px(0f), py(0f), px(1f), py(1f), line)
-        val s = value.sample(129)
+        if (around) {
+            c.drawLine(px(0f), py(.5f), px(1f), py(.5f), line)
+            fill.shader = LinearGradient(area.left, 0f, area.right, 0f, hues, null, Shader.TileMode.CLAMP)
+            c.drawRect(area.left, area.bottom + 3 * d, area.right, area.bottom + 9 * d, fill)
+            fill.shader = null
+        } else c.drawLine(px(0f), py(0f), px(1f), py(1f), line)
+        val s = if (around) value.sampleAround(128).let { it + it[0] } else value.sample(129)
         path.reset()
         s.forEachIndexed { i, v -> val x = px(i / 128f); val y = py(v.coerceIn(0f, 1f)); if (i == 0) path.moveTo(x, y) else path.lineTo(x, y) }
         line.color = tint; line.strokeWidth = 2 * d
@@ -227,8 +255,9 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
                 parent.requestDisallowInterceptTouchEvent(true)
                 held = hit(e.x, e.y)
                 val p = value.points
-                if (held < 0 && p.size < 12 && p.none { abs(it.first - x) < .03f } && x > p.first().first && x < p.last().first) {
-                    value = Curve((p + (x to value.sample(1025)[(x * 1024).toInt()])).sortedBy { it.first })
+                if (held < 0 && p.size < 12 && p.none { abs(it.first - x) < .03f } && (around || x > p.first().first && x < p.last().first)) {
+                    val now = if (around) value.sampleAround(1024)[(x * 1023).toInt()] else value.sample(1025)[(x * 1024).toInt()]
+                    value = Curve((p + (x to now)).sortedBy { it.first })
                     held = value.points.indexOfFirst { it.first == x }
                 }
             }
@@ -347,35 +376,181 @@ class ScopeView(c: Context, private vararg val modes: String) : Control(c) {
     }
 }
 
-/** Timeline of one clip with timecode. */
-@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class Timeline(c: Context, private val onSeek: (Long, Boolean) -> Unit) : Control(c) {
-    var durationUs = 0L
-        set(v) { field = v; invalidate() }
-    var fps = 25.0
-    var timeUs = 0L
-        set(v) { field = v; contentDescription = "Timeline, ${code(v)} of ${code(durationUs)}"; postInvalidate() }
+fun timecode(us: Long, fps: Double): String {
+    val s = us / 1_000_000
+    return "%02d:%02d:%02d".format(s / 60, s % 60, ((us % 1_000_000) * fps / 1e6 + .01).toInt())
+}
 
-    private fun code(us: Long): String {
-        val s = us / 1_000_000
-        return "%02d:%02d:%02d".format(s / 60, s % 60, ((us % 1_000_000) * fps / 1e6 + .01).toInt())
-    }
+/**
+ * The timeline. The playhead stays in the middle and the clips slide under it. The clip under the playhead is the
+ * selected one, and its edges can be dragged to trim it.
+ */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+class Track(
+    c: Context, private val thumb: (Segment) -> Bitmap?, private val name: (Segment) -> String,
+    private val onSeek: (Long) -> Unit,
+    /** Which piece, whether its start edge moved, by how much from where the drag began, and whether it is over. */
+    private val onTrim: (String, Boolean, Long, Boolean) -> Unit,
+) : Control(c) {
+    var pieces: List<Segment> = emptyList()
+        set(v) { field = v; starts = v.starts(); invalidate() }
+    var timeUs = 0L
+        set(v) { field = v; contentDescription = "Timeline at ${timecode(v, 25.0)}"; invalidate() }
+    private var starts: List<Long> = emptyList()
+    private var perSecond = 60 * d
+    private var mode = 0 // 1 scroll, 2 trim start, 3 trim end, 4 pinch
+    private var downX = 0f
+    private var fromUs = 0L
+    private var held = ""
+    private var moved = false
+    private val box = RectF()
+    private val clip = Path()
+    private val photo = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val pinch = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(g: ScaleGestureDetector): Boolean { perSecond = (perSecond * g.scaleFactor).coerceIn(4 * d, 600 * d); invalidate(); return true }
+    })
+
+    private val total get() = if (pieces.isEmpty()) 0L else starts.last() + pieces.last().lengthUs
+    private fun x(us: Long) = width / 2f + (us - timeUs) / 1e6f * perSecond
+    private fun us(px: Float) = (px / perSecond * 1e6f).toLong()
 
     override fun onDraw(c: Canvas) {
-        val y = height / 2f + 7 * d; val a = 10 * d; val b = width - 10 * d
-        label(c, code(timeUs), a, 16 * d, Ui.TEXT)
-        label(c, code(durationUs), b, 16 * d, Ui.DIM, Paint.Align.RIGHT)
-        val x = a + (b - a) * (if (durationUs > 0) (timeUs.toFloat() / durationUs).coerceIn(0f, 1f) else 0f)
-        line.strokeWidth = 3 * d; line.color = Ui.LINE; c.drawLine(a, y, b, y, line)
-        line.color = Ui.ACCENT; c.drawLine(a, y, x, y, line)
-        fill.color = Ui.TEXT; c.drawCircle(x, y, 7 * d, fill)
+        val top = 6 * d; val bottom = height - 6 * d
+        val now = pieces.at(timeUs)
+        pieces.forEachIndexed { i, s ->
+            box.set(x(starts[i]) + d, top, x(starts[i] + s.lengthUs) - d, bottom)
+            if (box.right < 0 || box.left > width || box.width() < 1) return@forEachIndexed
+            fill.color = Ui.RAISED
+            c.drawRoundRect(box, 6 * d, 6 * d, fill)
+            thumb(s)?.let { b ->
+                c.save()
+                clip.reset(); clip.addRoundRect(box, 6 * d, 6 * d, Path.Direction.CW); c.clipPath(clip)
+                val w = (bottom - top) * b.width / b.height
+                var at = box.left + maxOf(0f, kotlin.math.floor(-box.left / w)) * w
+                while (at < minOf(box.right, width.toFloat())) { c.drawBitmap(b, null, RectF(at, top, at + w, bottom), photo); at += w }
+                fill.color = Color.argb(if (i == now) 20 else 110, 0, 0, 0)
+                c.drawRect(box, fill)
+                c.restore()
+            }
+            if (i == now) {
+                line.strokeWidth = 2 * d; line.color = Ui.ACCENT
+                c.drawRoundRect(box, 6 * d, 6 * d, line)
+                fill.color = Ui.ACCENT
+                for (e in floatArrayOf(box.left, box.right - 7 * d)) c.drawRoundRect(e, top, e + 7 * d, bottom, 3 * d, 3 * d, fill)
+            }
+        }
+        line.strokeWidth = 2 * d; line.color = Ui.TEXT
+        c.drawLine(width / 2f, 0f, width / 2f, height.toFloat(), line)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (durationUs <= 0) return false
+        if (pieces.isEmpty()) return false
         parent.requestDisallowInterceptTouchEvent(true)
-        timeUs = (((e.x - 10 * d) / (width - 20 * d)).coerceIn(0f, 1f) * durationUs).toLong()
-        onSeek(timeUs, e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL)
+        pinch.onTouchEvent(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.x; fromUs = timeUs; moved = false
+                val i = pieces.at(timeUs)
+                val a = x(starts[i]); val b = x(starts[i] + pieces[i].lengthUs)
+                held = pieces[i].id
+                val reach = minOf(22 * d, maxOf(8 * d, (b - a) / 3))
+                mode = if (abs(e.x - a) < reach) 2 else if (abs(e.x - b) < reach) 3 else 1
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> { if (mode == 2 || mode == 3) onTrim(held, mode == 2, us(e.x - downX), true); mode = 4 }
+            MotionEvent.ACTION_MOVE -> if (moved || abs(e.x - downX) > slop) {
+                moved = true
+                when (mode) {
+                    1 -> { timeUs = (fromUs - us(e.x - downX)).coerceIn(0, total); onSeek(timeUs) }
+                    2, 3 -> onTrim(held, mode == 2, us(e.x - downX), false)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (moved && (mode == 2 || mode == 3)) onTrim(held, mode == 2, us(e.x - downX), true)
+                else if (!moved && mode != 4 && e.actionMasked == MotionEvent.ACTION_UP) {
+                    timeUs = (timeUs + us(e.x - width / 2f)).coerceIn(0, total); onSeek(timeUs)
+                }
+                mode = 0
+            }
+        }
+        return true
+    }
+}
+
+/** Draws a mask's shape over the picture. Drag inside to move it, or drag a dot to resize it. */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, private val onPick: (Float, Float) -> Unit) : Control(c) {
+    var layer: Layer? = null
+        set(v) { field = v; invalidate() }
+    /** Where the picture is inside this view. */
+    var picture = RectF()
+        set(v) { field = v; invalidate() }
+    var picking = false
+        set(v) { field = v; invalidate() }
+    private var grab = 0
+    private var from = Layer()
+    private var downX = 0f; private var downY = 0f
+
+    init { contentDescription = "Mask shape" }
+
+    private fun place(l: Layer, x: Float, y: Float): Pair<Float, Float> { // shape units to view
+        val h = picture.height(); val s = sin(l.angle * 2 * PI.toFloat()); val k = cos(l.angle * 2 * PI.toFloat())
+        return picture.left + l.cx * picture.width() + (k * x - s * y) * h to picture.top + l.cy * h + (s * x + k * y) * h
+    }
+
+    override fun onDraw(c: Canvas) {
+        if (picking) {
+            label(c, "Tap a color in the picture", width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
+            return
+        }
+        val l = layer ?: return
+        if (l.shape == Shape.NONE || picture.isEmpty) return
+        c.save(); c.clipRect(0, 0, width, height)
+        val (x, y) = place(l, 0f, 0f)
+        line.color = Ui.ACCENT; line.strokeWidth = 1.5f * d
+        c.save(); c.rotate(l.angle * 360, x, y)
+        val h = picture.height()
+        when (l.shape) {
+            Shape.ELLIPSE -> c.drawOval(x - l.rx * h, y - l.ry * h, x + l.rx * h, y + l.ry * h, line)
+            Shape.RECT -> c.drawRect(x - l.rx * h, y - l.ry * h, x + l.rx * h, y + l.ry * h, line)
+            else -> for (k in -1..1) { line.alpha = if (k == 0) 255 else 120; c.drawLine(x - 2 * h, y + k * l.ry * h, x + 2 * h, y + k * l.ry * h, line) }
+        }
+        c.restore()
+        fill.color = Ui.ACCENT
+        c.drawCircle(x, y, 4 * d, fill)
+        for ((hx, hy) in handles(l)) { val (a, b) = place(l, hx, hy); fill.color = Ui.TEXT; c.drawCircle(a, b, 7 * d, fill) }
+        c.restore()
+    }
+
+    private fun handles(l: Layer) = if (l.shape == Shape.GRADIENT) listOf(0f to l.ry) else listOf(l.rx to 0f, 0f to l.ry)
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (picking) {
+            if (e.actionMasked == MotionEvent.ACTION_UP && picture.contains(e.x, e.y)) onPick((e.x - picture.left) / picture.width(), (e.y - picture.top) / picture.height())
+            return true
+        }
+        val l = layer ?: return false
+        if (l.shape == Shape.NONE || picture.isEmpty) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.x; downY = e.y; from = l
+                val hs = handles(l)
+                val i = hs.indices.minByOrNull { k -> place(l, hs[k].first, hs[k].second).let { hypot(it.first - e.x, it.second - e.y) } }!!
+                val near = place(l, hs[i].first, hs[i].second).let { hypot(it.first - e.x, it.second - e.y) } < 26 * d
+                grab = if (!near) 1 else if (hs[i].first != 0f) 2 else 3
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val h = picture.height()
+                val dx = (e.x - downX) / h; val dy = (e.y - downY) / h
+                val s = sin(from.angle * 2 * PI.toFloat()); val k = cos(from.angle * 2 * PI.toFloat())
+                val n = when (grab) {
+                    1 -> from.copy(cx = (from.cx + dx * h / picture.width()).coerceIn(-.2f, 1.2f), cy = (from.cy + dy).coerceIn(-.2f, 1.2f))
+                    2 -> from.copy(rx = (from.rx + k * dx + s * dy).coerceIn(.02f, 2f))
+                    else -> from.copy(ry = (from.ry - s * dx + k * dy).coerceIn(.02f, 2f))
+                }
+                layer = n
+                onChange(n, e.actionMasked != MotionEvent.ACTION_MOVE)
+            }
+        }
         return true
     }
 }

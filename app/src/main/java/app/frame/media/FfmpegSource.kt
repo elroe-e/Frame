@@ -1,5 +1,6 @@
 package app.frame.media
 
+import app.frame.color.Log
 import org.bytedeco.ffmpeg.avcodec.AVCodecContext
 import org.bytedeco.ffmpeg.avcodec.AVPacket
 import org.bytedeco.ffmpeg.avformat.AVFormatContext
@@ -81,6 +82,12 @@ private class Demux(path: String, fd: Int, type: Int) : Closeable {
         }
     }
 
+    fun seek(us: Long) {
+        av_seek_frame(fmt, stream.index(), av_rescale_q(us.coerceAtLeast(0), US, stream.time_base()) + start, AVSEEK_FLAG_BACKWARD).check("Could not move in the clip")
+        avcodec_flush_buffers(codec)
+        draining = false
+    }
+
     val start get() = stream.start_time().let { if (it == AV_NOPTS_VALUE) 0 else it }
     fun timeUs() = av_rescale_q(frame.best_effort_timestamp() - start, stream.time_base(), US)
 
@@ -122,8 +129,36 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
         return if (deg.isNaN()) 0 else ((Math.round(deg / 90) * 90).toInt() % 360 + 360) % 360
     }
 
+    /** Go to just before [us]; the next frame returned is the first one at or after it. */
+    fun seek(us: Long) {
+        d.seek(us)
+        from = us
+    }
+    private var from = Long.MIN_VALUE
+
+    /** A first guess at how the clip was recorded, from what the camera wrote into the file. */
+    fun guessLog(xml: String): Log {
+        fun tag(k: String) = av_dict_get(d.fmt.metadata(), k, null, 0)?.value()?.string
+        val gamma = Regex("CaptureGammaEquation\"\\s+value=\"([^\"]+)").find(xml)?.groupValues?.get(1)?.lowercase()
+        val primaries = Regex("CaptureColorPrimaries\"\\s+value=\"([^\"]+)").find(xml)?.groupValues?.get(1)?.lowercase() ?: ""
+        val trc = d.codec.color_trc()
+        return when {
+            trc == AVCOL_TRC_ARIB_STD_B67 -> Log.HLG
+            gamma != null && "log3" in gamma -> if ("cine" in gamma || "cine" in primaries) Log.SLOG3_CINE else Log.SLOG3
+            gamma != null && "log2" in gamma -> Log.SLOG2
+            gamma != null && "709" in gamma -> Log.REC709
+            tag("major_brand")?.startsWith("XAVC") == true -> Log.SLOG3_CINE
+            tag("com.android.version") != null -> if (info.bt2020 && info.depth > 8) Log.SAMSUNG else Log.REC709
+            tag("com.apple.quicktime.make") != null -> if (info.bt2020 && info.depth > 8) Log.APPLE else Log.REC709
+            info.depth > 8 -> Log.SLOG3_CINE
+            else -> Log.REC709
+        }
+    }
+
     fun next(): Planes? {
-        if (!d.next()) return null
+        val half = (500_000 / info.fps).toLong()
+        do if (!d.next()) return null while (from != Long.MIN_VALUE && d.timeUs() < from - half)
+        from = Long.MIN_VALUE
         val time = d.timeUs()
         var f = d.frame
         when (f.format()) {
@@ -163,30 +198,38 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
 }
 
 /** Reads a clip's sound as 48 kHz stereo 16-bit PCM, whatever the camera recorded. */
-object FfmpegAudio {
-    const val RATE = 48_000
+class FfmpegAudio(path: String, fd: Int = -1, private val onClose: () -> Unit = {}) : Closeable {
+    private val d = Demux(path, fd, AVMEDIA_TYPE_AUDIO)
+    private val swr = SwrContext(null)
+    private var out = BytePointer(1L)
+    private var ended = false
 
-    fun read(path: String, fd: Int, onChunk: (ByteArray) -> Unit) {
-        Demux(path, fd, AVMEDIA_TYPE_AUDIO).use { d ->
-            val stereo = AVChannelLayout()
-            av_channel_layout_default(stereo, 2)
-            val swr = SwrContext(null)
-            swr_alloc_set_opts2(swr, stereo, AV_SAMPLE_FMT_S16, RATE, d.codec.ch_layout(), d.codec.sample_fmt(), d.codec.sample_rate(), 0, null)
-                .check("Could not read the sound")
-            swr_init(swr).check("Could not read the sound")
-            var out = BytePointer(1L)
-            fun pull(from: AVFrame?) {
-                val n = from?.nb_samples() ?: 0
-                val room = swr_get_out_samples(swr, n)
-                if (room <= 0) return
-                if (out.capacity() < room * 4L) { out.deallocate(); out = BytePointer(room * 4L) }
-                val got = swr_convert(swr, PointerPointer<BytePointer>(1L).put(0, out), room, from?.extended_data(), n).check("Could not read the sound")
-                if (got > 0) onChunk(ByteArray(got * 4).also { out.position(0).get(it) })
-            }
-            while (d.next()) pull(d.frame)
-            pull(null)
-            swr_free(swr)
-            out.deallocate()
-        }
+    init {
+        val stereo = AVChannelLayout()
+        av_channel_layout_default(stereo, 2)
+        swr_alloc_set_opts2(swr, stereo, AV_SAMPLE_FMT_S16, RATE, d.codec.ch_layout(), d.codec.sample_fmt(), d.codec.sample_rate(), 0, null)
+            .check("Could not read the sound")
+        swr_init(swr).check("Could not read the sound")
     }
+
+    /** The next piece and the time it starts, or null at the end. */
+    fun next(): Pair<ByteArray, Long>? {
+        while (!ended) {
+            val more = d.next()
+            if (!more) ended = true
+            val n = if (more) d.frame.nb_samples() else 0
+            val room = swr_get_out_samples(swr, n)
+            if (room <= 0) continue
+            if (out.capacity() < room * 4L) { out.deallocate(); out = BytePointer(room * 4L) }
+            val got = swr_convert(swr, PointerPointer<BytePointer>(1L).put(0, out), room, if (more) d.frame.extended_data() else null, n).check("Could not read the sound")
+            if (got > 0) return ByteArray(got * 4).also { out.position(0).get(it) } to if (more) d.timeUs() else -1L
+        }
+        return null
+    }
+
+    fun seek(us: Long) { d.seek(us); ended = false }
+
+    override fun close() { swr_free(swr); out.deallocate(); d.close(); onClose() }
+
+    companion object { const val RATE = 48_000 }
 }
