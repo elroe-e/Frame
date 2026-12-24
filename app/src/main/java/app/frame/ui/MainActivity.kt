@@ -1307,7 +1307,7 @@ class MainActivity : Activity() {
         val m = project.of(s) ?: return
         val p = project.playables(this, line).first.firstOrNull { it.id == s.id } ?: return say("This clip is not ready yet.")
         setPlaying(false)
-        MaskTest(this, m, p.picture, s.inUs + (linePos - s.startUs).coerceIn(0, s.lengthUs)).show()
+        MaskTest(this, m, p.picture, MaskSpeed.from(s, posUs, m.info!!.fps)).show()
     }
 
     private fun checkPhone() {

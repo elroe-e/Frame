@@ -513,4 +513,23 @@ class ScreenTest {
             app.frame.ai.Model.ANY.dir(a).deleteRecursively()
         }
     }
+
+    /** On the phone the test asked for a frame past the end, because it did not use the playhead's own place. */
+    @Test fun maskTestStartsAtThePlayhead() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); idle()
+            fun open(): MaskTest {
+                find(a, "More").performClick(); idle(); org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu().let { m -> val i = (0 until m.menu.size()).map { m.menu.getItem(it) }.first { it.title == "Subject mask speed test" }; assertTrue(i.isEnabled); i.javaClass.getMethod("invoke").invoke(i) }
+                idle(); return org.robolectric.shadows.ShadowDialog.getLatestDialog() as MaskTest
+            }
+            val long = Media("a", "content://x/1", "C2007.MP4", info(3840, 2160, 24.0, 21.0, "H.265", "4:2:2", true), proxy = true, ready = true)
+            // Adding a clip leaves the insert place at its end, which is what went wrong.
+            p.change { Document(listOf(long)).withSegments(listOf(Segment("s1", "a"))) }; idle()
+            MainActivity::class.java.getDeclaredField("linePos").apply { isAccessible = true }.setLong(a, 21_000_000)
+            find(a, "Color page").performClick(); idle()
+            fun at(us: Long): Long { MainActivity::class.java.getDeclaredField("posUs").apply { isAccessible = true }.setLong(a, us); val d = open(); return d.fromUs.also { d.dismiss() } }
+            assertEquals(0L, at(0)); assertEquals(4_000_000L, at(4_000_000)); val last = at(20_900_000); assertTrue("$last leaves ten seconds", last in 10_700_000..10_900_000)
+            val s = Segment("x", "a", 5_000_000, 9_000_000); assertEquals("a short piece from its start", 5_000_000L, MaskSpeed.from(s, s.startUs + 3_000_000, 24.0))
+        }
+    }
 }

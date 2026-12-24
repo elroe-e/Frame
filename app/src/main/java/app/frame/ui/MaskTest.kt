@@ -22,6 +22,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import app.frame.Media
+import app.frame.Segment
 import app.frame.ai.Chip
 import app.frame.ai.Lite
 import app.frame.ai.LiteNet
@@ -175,6 +176,8 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
 
     companion object {
         const val FRAMES = 240
+        /** Where the test starts in the clip's file: at the playhead, or earlier if too little would be left of the clip. */
+        fun from(s: Segment, playheadUs: Long, fps: Double): Long = minOf(s.inUs + playheadUs - s.startUs, s.outUs - ((FRAMES + 5) * 1e6 / fps).toLong()).coerceAtLeast(s.inUs)
         fun file(c: Context) = File(c.filesDir, "mask-test.txt")
         /** How much two masks cover the same place, from 0 to 1. */
         fun likeness(a: BooleanArray, b: BooleanArray): Double { var both = 0; var any = 0; for (i in a.indices) { if (a[i] && b[i]) both++; if (a[i] || b[i]) any++ }; return if (any == 0) 1.0 else both.toDouble() / any }
@@ -223,7 +226,7 @@ class MaskPicture(c: Context, val onTap: (Tap) -> Unit) : View(c) {
 }
 
 /** The screen around the speed test. */
-class MaskTest(private val a: MainActivity, m: Media, open: () -> ParcelFileDescriptor, fromUs: Long) : Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
+class MaskTest(private val a: MainActivity, m: Media, open: () -> ParcelFileDescriptor, internal val fromUs: Long) : Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen) {
     private var test: MaskSpeed? = null
     private var report = ""
     private val note = a.words("Opening the clip…", 14f)
@@ -250,7 +253,7 @@ class MaskTest(private val a: MainActivity, m: Media, open: () -> ParcelFileDesc
         setOnDismissListener { test?.stopped = true }
         val last = MaskSpeed.file(a).let { if (it.exists()) it.readText() else "" }
         Thread {
-            val r = runCatching { frames(open, m, fromUs) { f -> check(f.next()) { "The clip has no more frames here." }; f.picture() } }
+            val r = runCatching { frames(open, m, fromUs) { f -> check(f.next()) { "no frame at ${fromUs / 1000} ms of ${m.info!!.durationUs / 1000}, ${if (m.proxy) "proxy" else "camera file"}, ${m.info.summary}" }; f.picture() } }
             a.runOnUiThread {
                 r.onSuccess {
                     picture.set(it, null)

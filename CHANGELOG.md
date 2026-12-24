@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8-test2
+- Fixed: the subject mask speed test did not open ("The clip has no more frames here"). It looked at the place where clips were last added, which is the end of the clip, instead of at the playhead.
+- Close to the end of a clip, the test now starts earlier, so that ten seconds are left to follow.
+
 ## 0.8-test
 - A speed test for the coming subject masks, in the ⋮ menu of the Color page. Tap a person or thing, and Frame follows it for 10 seconds on the AI chip, the graphics chip and the processor, and writes a report.
 - The model for this (77 MB) is downloaded when the test first runs. This is the only thing Frame uses the internet for.
