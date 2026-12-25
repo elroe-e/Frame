@@ -73,7 +73,7 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
         val missing = a.project.mattes.missing(x, s.inUs, s.outUs, fps); val gone = lost(x, s)
         if (job() != null) { progress = say("", true); wide("Stop", false) { Jobs.cancel { it is Follow && it.subject == x.id }; a.show() }; tick() }
         else if (looking > 0) say("Looking at this frame…", true)
-        else if (missing.isNotEmpty()) wide(if (x.marks.size == 1 && a.project.mattes.at(x, x.marks[0].us + (1_500_000 / fps).toLong(), fps) == null) "Track through the clip" else "Track the rest", true) { track(x, s) }
+        else if (missing.isNotEmpty()) wide(if (a.project.mattes.older(x)) "Track again for a better mask" else if (x.marks.size == 1 && a.project.mattes.at(x, x.marks[0].us + (1_500_000 / fps).toLong(), fps) == null) "Track through the clip" else "Track the rest", true) { track(x, s) }
         else say(if (gone.isEmpty()) "Tracked through this whole clip." else "Tracked through this whole clip. The subject was out of sight or lost in ${gone.size} ${if (gone.size == 1) "frame" else "frames"}.", true)
         // Frames that may need a look.
         val stops = ArrayList<Triple<String, Boolean, () -> Unit>>()

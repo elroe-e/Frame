@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.4
+- Subject masks: many taps no longer make the mask worse. With 8 taps on a frame the model missed about twice as much of the person. Frame now gives it at most 7, and a "Not this" tap only while the mask covers its place.
+- Masks that were tracked with 8 taps or with "Not this" taps stay as they are until "Track again for a better mask" is pressed on the Masks tab.
+- Not in this version: a shoulder in front of a wall of nearly the same color can still be cut short by the model. Add a tap on the missing part.
+
 ## 0.9.3
 - Subject masks: part of a shoulder or hand could drop out, and a patch of wall could be lit, where the two had a similar color. This came with the new edge of 0.9.2, which looked too far around itself. It now looks half as far, and where the mask model is sure, its mask stands.
 - Loose hair at 50% now looks as far as 0% did before, and 100% as far as 50% did.

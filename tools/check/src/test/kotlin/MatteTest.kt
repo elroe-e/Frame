@@ -68,7 +68,29 @@ class MatteTest {
     @Test fun severalTapsAndNotThis() {
         fun size(vararg t: Tap): Float { val m = Mattes(dir); val x = Mark(us(10), t.toList()); assertTrue(frames.goTo(us(10))); val r = m.mark(Subject(1), x, ByColor(), frames); return if (r.empty) 0f else r.told().third }
         val one = PI.toFloat() * 1600; val two = one + PI.toFloat() * 1225
-        assertEquals(one, size(red(10)), 200f); assertEquals("both", two, size(red(10), blue), 400f); assertEquals("without the other", one, size(red(10), blue, blue.copy(on = false)), 200f); assertEquals("nothing there", 0f, size(Tap(.02f, .02f)), 0f)
+        assertEquals(one, size(red(10)), 200f); assertEquals("both", two, size(red(10), blue), 400f); assertEquals("without the other", one, size(red(10), blue.copy(on = false)), 200f); assertEquals("nothing there", 0f, size(Tap(.02f, .02f)), 0f)
+    }
+
+    /** The model gets the taps it needs, and always has room left over. */
+    @Test fun tapsThatSayNothingNewStayOut() {
+        fun Int.off() = Tap(.03f + .01f * this, .05f, false)
+        fun told(taps: List<Tap>, f: ByColor = ByColor()): Pair<List<String>, Matte> { assertTrue(frames.goTo(us(10))); return Mattes(dir).mark(Subject(1), Mark(us(10), taps), f, frames).let { f.log to it } }
+        val near = List(4) { red(10).copy(x = red(10).x + (it - 1.5f) * .02f) }
+        assertEquals("nothing to leave out", listOf("mark 4", "mark 4 rough"), told(near + List(4) { it.off() }).first)
+        assertEquals("never 8", listOf("mark 7", "mark 7 rough"), told(near + near.map { it.copy(y = .52f) }).first)
+        // A model that takes both discs for the subject has to hear that one of them is not.
+        val both = object : Finder { val f = ByColor(); override fun step(rgb: FloatArray, taps: List<Tap>?, rough: FloatArray?) = f.step(rgb, taps?.let { t -> if (t.all { it.on }) t + blue else t }, rough) }
+        assertTrue(frames.goTo(us(10))); val m = Mattes(dir).mark(Subject(2), Mark(us(10), near + List(3) { it.off() } + blue.copy(on = false)), both, frames)
+        assertEquals(listOf("mark 5", "mark 5", "mark 5 rough"), both.f.log); assertEquals(PI.toFloat() * 1600, m.told().third, 250f)
+    }
+
+    /** Masks that 0.9.3 made for such taps show until they are tracked again. */
+    @Test fun olderMasksStayUntilTrackedAgain() {
+        val a = Mark(us(0), listOf(red(0), blue.copy(on = false))); val s = Subject(6, listOf(a)); val n = Span(a, null); val m = Mattes(dir); assertNotEquals(n.name(6), n.name(6, old = true))
+        val plain = Span(Mark(us(0), listOf(red(0))), null); assertEquals("other masks stay valid", plain.name(6), plain.name(6, old = true))
+        m.follow(s, 0, 50); assertFalse(m.older(s)); File(dir, "6").listFiles()!!.filter { it.name == n.name(6) }.forEach { assertTrue(it.renameTo(File(dir, "6/" + n.name(6, old = true)))) }
+        val b = Mattes(dir); b.tidy(listOf(media.copy(subjects = listOf(s)))); b.right(s, 30, "the old one"); assertTrue(b.older(s)); assertEquals(1, b.missing(s, 0, us(50), fps).size)
+        b.follow(s, 0, 50); b.right(s, 30, "the new one"); assertFalse(b.older(s)); assertEquals(0, b.missing(s, 0, us(50), fps).size)
     }
 
     @Test fun aCorrectionMendsWhatCameBefore() {

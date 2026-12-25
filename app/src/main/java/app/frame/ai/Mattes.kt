@@ -27,7 +27,7 @@ class Mattes(private val dir: File) {
     @Synchronized private fun drop(subject: Int, name: String) { open.remove("$subject/$name")?.close(); File(dir, "$subject/$name").delete() }
     @Synchronized private fun rename(subject: Int, from: String, to: String) { drop(subject, to); open.remove("$subject/$from")?.close(); File(dir, "$subject/$from").renameTo(File(dir, "$subject/$to")) }
 
-    private fun nameOf(subject: Int, m: Mark) = Span(m, m).name(subject).replace("between", "mark")
+    private fun nameOf(subject: Int, m: Mark, old: Boolean = false) = Span(m, m).name(subject, old).replace("between", "mark")
 
     /** Subjects as they were before their marks changed, the latest first. Their masks show until the new ones are made. */
     private val before = HashMap<Int, List<Subject>>()
@@ -40,8 +40,10 @@ class Mattes(private val dir: File) {
         val near = (750_000 / fps).toLong()
         val span = spans(s.marks).firstOrNull { (it.from == null || it.from.us <= us) && (it.to == null || us < it.to.us) } ?: return null
         val n = span.name(s.id)
-        return listOf(n, n + FORWARD, n + BACK).firstNotNullOfOrNull { tape(s.id, it)?.get(us, near) }
-            ?: listOfNotNull(span.from, span.to).firstOrNull { Math.abs(it.us - us) <= near }?.let { tape(s.id, nameOf(s.id, it))?.get(it.us, near) }
+        val mark = listOfNotNull(span.from, span.to).firstOrNull { Math.abs(it.us - us) <= near }
+        // Masks of an older version show until they are tracked again.
+        return listOf(n, n + FORWARD, n + BACK).firstNotNullOfOrNull { tape(s.id, it)?.get(us, near) } ?: mark?.let { tape(s.id, nameOf(s.id, it))?.get(it.us, near) }
+            ?: tape(s.id, span.name(s.id, old = true))?.get(us, near) ?: mark?.let { tape(s.id, nameOf(s.id, it, old = true))?.get(it.us, near) }
     }
 
     fun three(s: Subject, us: Long, fps: Double): Three? {
@@ -69,6 +71,9 @@ class Mattes(private val dir: File) {
             }
         }
     }
+
+    /** The masks that show were made by an older version, and tracking again gives better ones. */
+    fun older(s: Subject) = spans(s.marks).any { val n = it.name(s.id); val o = it.name(s.id, old = true); n != o && tape(s.id, n) == null && tape(s.id, o) != null }
 
     /** Frames from [from] to [to] in which the subject could not be found. */
     fun lost(s: Subject, from: Long, to: Long): List<Long> = spans(s.marks).flatMap { p -> tape(s.id, p.name(s.id))?.lost ?: emptyList() }.filter { it in from..to }.distinct().sorted()
@@ -120,7 +125,7 @@ class Mattes(private val dir: File) {
 
     /** Deletes what no mark needs any more. */
     @Synchronized fun tidy(media: List<Media>) {
-        val keep = media.flatMap { m -> m.subjects.flatMap { s -> spans(s.marks).map { "${s.id}/${it.name(s.id)}" } + s.marks.flatMap { x -> listOfNotNull(nameOf(s.id, x), x.base).map { "${s.id}/$it" } } } }.toSet()
+        val keep = media.flatMap { m -> m.subjects.flatMap { s -> spans(s.marks).flatMap { listOf(it.name(s.id), it.name(s.id, old = true)) }.map { "${s.id}/$it" } + s.marks.flatMap { x -> listOfNotNull(nameOf(s.id, x), nameOf(s.id, x, old = true), x.base).map { "${s.id}/$it" } } } }.toSet()
         dir.walkBottomUp().forEach { f -> if (f.isFile) { if ("${f.parentFile!!.name}/${f.name}" !in keep) f.delete() } else if (f != dir && f.list().isNullOrEmpty()) f.delete() }
     }
 
