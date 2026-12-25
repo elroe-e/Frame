@@ -275,6 +275,7 @@ void main() {
 
     /** Everything that only [node] with all tools has. */
     private const val MORE = """
+uniform int uTaped;
 uniform highp sampler2D uBlurred, uSharp, uMist, uWide, uClean0, uClean1, uClean2, uClean3, uShapes, uWarp, uWarpLight, uSubjects;
 uniform vec4 uAround, uSteps, uCleanSteps; // how much of blur, sharpening, mist and detail, and how many times smaller their pictures are
 uniform bool uZonesOn, uLogOn, uMixerOn, uSatOn, uWarpOn, uWarpLightOn;
@@ -330,6 +331,16 @@ vec3 wheelsAndMixer(vec3 c) {
 """
 
     /** Color tools and keys that need the ways to split a color. */
+    /** Spots that a finger drew add to a subject's mask or are cut out of it. */
+    private const val SPOTS = """for (int j = 0; j < uLayers; j++) {
+        float w = uAdjustB[j].w;
+        if (((int(abs(w) + 0.5) >> i) & 1) == 0) continue;
+        bool byColor = ((uTaped >> j) & 1) == 1;
+        float a = 1.0 - smoothstep(-uShapeB[j].y * 0.3, uShapeC[j].x * 0.3 + 0.0015, big(uShapes, 2.0)[j] - (byColor ? uShapeB[j].w : 0.0));
+        if (byColor) { float hers = big(uSubjects, 1.0)[j]; a *= w > 0.0 ? hers : 1.0 - hers; }
+        m = w > 0.0 ? 1.0 - (1.0 - m) * (1.0 - a) : m * (1.0 - a);
+    }"""
+
     private const val KEYS = """
 vec3 boosted(vec3 c) {
     if (uBoost == 0.0 && !uSatOn) return c;
@@ -665,6 +676,7 @@ float mask(int i, vec3 s, vec3 c, vec2 pic) {
         vec2 f = shape == 3 ? vec2(1.0) : vec2(uShapeB[i].y, uShapeC[i].x);
         m *= 1.0 - smoothstep(1.0 - f.x, 1.0 + f.y + 0.002, d);
     }
+    ${SPOTS.ifMore()}
     return uShapeB[i].w > 0.5 ? 1.0 - m : m;
 }
 vec3 curve(vec3 c) {
@@ -709,6 +721,7 @@ void main() {
     for (int i = 0; i < uLayers; i++) {
         vec3 k = split(c);
         ${"if (uStage == 4) keys[i] = key(i, k, c);".ifMore()}
+        ${"if (uAdjustB[i].w != 0.0) continue; // only a part of another mask".ifMore()}
         float m = mask(i, k, c, pic);
         if (i == uMatte) matte = m;
         all = max(all, m);

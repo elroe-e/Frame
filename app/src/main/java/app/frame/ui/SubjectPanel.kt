@@ -18,7 +18,7 @@ import app.frame.media.Follow
 import app.frame.media.Jobs
 
 /** The part of the Masks tab for a mask that follows a subject: tapping it, tracking it, and mending a frame. */
-internal class SubjectPanel(private val a: MainActivity, private val layer: () -> Layer?, private val change: ((Layer) -> Layer) -> Unit) {
+internal class SubjectPanel(private val a: MainActivity, private val layer: () -> Layer?, private val follow: (Int) -> Unit) {
     /** The next tap marks something that does not belong to the subject. */
     private var leave = false
     /** Frames being looked at right now. */
@@ -27,6 +27,8 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
 
     private val here: Triple<Segment, Media, Double>? get() { val s = a.seg ?: return null; val m = a.media ?: return null; return Triple(s, m, m.info?.fps ?: return null) }
     private val subject: Subject? get() = layer()?.takeIf { it.shape == Shape.SUBJECT }?.let { l -> a.media?.subjects?.firstOrNull { it.id == l.subject } }
+    /** The mask of this frame is there and nothing is being worked on, so that its spots can be mended. */
+    val tracked: Boolean get() { val (s, m, fps) = here ?: return false; val x = subject ?: return false; return m.id == s.media && job() == null && looking == 0 && a.project.mattes.missing(x, s.inUs, s.outUs, fps).isEmpty() }
     private fun job(): Follow? = subject?.let { s -> Jobs.all().filterIsInstance<Follow>().firstOrNull { it.subject == s.id && !it.cancelled } }
     private val fetch get() = Jobs.all().firstOrNull { it is Fetch && !it.cancelled }
 
@@ -71,8 +73,8 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
         }
         val x = subject; val n = taps.size; val at = now(s)
         fun list() {
-            if (m.subjects.isNotEmpty()) a.options(m.subjects.mapIndexed { i, o -> Triple("Subject ${i + 1}", o.id == x?.id) { change { it.copy(subject = o.id) } } } +
-                Triple("New subject", x == null) { leave = false; change { it.copy(subject = Subject.newId()) } }, to, 3)
+            if (m.subjects.isNotEmpty()) a.options(m.subjects.mapIndexed { i, o -> Triple("Subject ${i + 1}", o.id == x?.id) { follow(o.id) } } +
+                Triple("New subject", x == null) { leave = false; follow(Subject.newId()) }, to, 3)
         }
         say(when {
             x == null -> "Tap the person or thing in the picture. Then tap whatever is still missing, such as hair, arms or hands."

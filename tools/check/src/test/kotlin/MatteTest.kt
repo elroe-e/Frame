@@ -171,6 +171,30 @@ class MatteTest {
         r.mattes = { null }
     }
 
+    /** Spots add to a subject's mask or are cut out of it, as a whole or only where the colors say so. They correct nothing by themselves. */
+    @Test fun spotsMendAMask() {
+        val n = Tracker.MASK; val r = PipelineTest.r; fun plane() = java.nio.ByteBuffer.allocateDirect(256 * 256).also { b -> repeat(256 * 256) { b.put(128.toByte()) }; b.rewind() }
+        r.load(Planes(256, 256, 8, 1, 1, arrayOf(plane(), plane(), plane()), intArrayOf(256, 256, 256), 0), app.frame.color.YuvToCode(true, false, 8, false))
+        fun matte(f: (Int, Int) -> Boolean) = Mattes.Three(null, Matte(0, Area.WHOLE, ByteArray(n * n) { if (f(it % n, it / n)) 250.toByte() else 5 }, 9f), null)
+        // The subject is the left half. What has its colors is the upper half.
+        r.mattes = { if (it == 1) matte { x, _ -> x < 64 } else null }; r.spots = { if (it == 5) matte { _, y -> y < 64 } else null }
+        fun go(g: Grade, limit: Boolean = false) = PipelineTest.draw(256, 256) { r.grade(Recipe(serial(g).map { it.copy(limit = limit) }, media.footage, Output(Look.LOG)), 0f, false) }
+        val plain = go(Grade()); val s = Layer(shape = Shape.SUBJECT, subject = 1, push = Wheel(master = 1 / 3f))
+        fun loop(x: Float, how: Int, track: Int = 0) = Layer.loop(List(60) { val t = it * .105; x + .1f * kotlin.math.cos(t).toFloat() to .5f + .2f * kotlin.math.sin(t).toFloat() }, 1.0, 1, how)!!.copy(track = track)
+        fun at(l: List<Layer>, x: Int, y: Int, g: Grade = Grade(layers = l)) = (go(g)[(y * 256 + x) * 4 + 1] - plain[(y * 256 + x) * 4 + 1]) * 10
+        val fill = loop(.75f, 1); val cut = loop(.25f, -1)
+        assertEquals(1f, at(listOf(s, fill), 192, 100), .02f); assertEquals(1f, at(listOf(s, fill), 192, 150), .02f); assertEquals(0f, at(listOf(s, fill), 240, 128), .02f); assertEquals(1f, at(listOf(s, fill), 64, 128), .02f)
+        assertEquals(0f, at(listOf(s, cut), 64, 128), .02f); assertEquals(1f, at(listOf(s, cut), 20, 128), .02f); assertEquals("in any order", 1f, at(listOf(cut, fill, s), 192, 128), .02f)
+        // By color, the lower half of a filled spot stays out, and the upper half of a cut one stays in.
+        assertEquals(1f, at(listOf(s, fill.copy(track = 5)), 192, 100), .03f); assertEquals(0f, at(listOf(s, fill.copy(track = 5)), 192, 150), .03f); assertEquals(1f, at(listOf(s, cut.copy(track = 5)), 64, 100), .03f); assertEquals(0f, at(listOf(s, cut.copy(track = 5)), 64, 150), .03f)
+        assertEquals("all of the loop", 1f, at(listOf(s, fill.copy(track = 5, refine = 0f)), 192, 150), .02f); assertEquals("no colors for this frame", 1f, at(listOf(s, fill.copy(track = 6)), 192, 150), .02f)
+        // Turned around, the whole mask is. A second mask on the same subject has the same spots, and one on another has none.
+        assertEquals(0f, at(listOf(s.copy(invert = true), fill), 192, 128), .02f); assertEquals(1f, at(listOf(s.copy(invert = true), fill), 240, 128), .02f); assertEquals(0f, at(listOf(s.copy(subject = 2), fill), 192, 128), .02f)
+        assertEquals("a spot alone does nothing", 0f, at(listOf(fill.copy(push = Wheel(master = 1f))), 192, 128), .001f)
+        val whole = Grade(exposure = 1f, layers = listOf(s, fill)); val lim = go(whole, true); assertEquals(plain[(128 * 256 + 240) * 4 + 1], lim[(128 * 256 + 240) * 4 + 1], .002f); assertTrue(lim[(128 * 256 + 192) * 4 + 1] > plain[(128 * 256 + 192) * 4 + 1] + .05f)
+        r.mattes = { null }; r.spots = { null }
+    }
+
     /** Half-sure places as large as an arm are pointed out, and the narrow band along the outline is not. More of them come in with the slider. */
     @Test fun halfSurePlaces() {
         val n = Tracker.MASK; val a = Area(.1f, .2f, .5f, .5f)

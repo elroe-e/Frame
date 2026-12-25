@@ -489,7 +489,7 @@ private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: 
     private val yuv = cameraYuv(src.info)
     private val half = (500_000 / src.info.fps).toLong()
     private var next: Planes? = null
-    init { r.mattes = { id -> p.matte(m, id, shown) } }
+    init { r.mattes = { id -> p.matte(m, id, shown) }; r.spots = { id -> p.motions.spot(id, shown, m.info?.fps ?: 25.0) } }
     private var at = Long.MIN_VALUE
     /** The time in the file of the frame that is loaded. */
     var shown = 0L

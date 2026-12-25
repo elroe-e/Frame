@@ -4,6 +4,7 @@ import app.frame.Media
 import app.frame.Project
 import app.frame.Segment
 import app.frame.color.Layer
+import app.frame.color.Node
 import app.frame.color.Shape
 import app.frame.media.FfmpegSource
 import app.frame.media.Frames
@@ -17,7 +18,11 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /** A clip's frames in grey, from one time of the file to another in either direction, until [walk]'s function says to stop. */
-interface Greys : Closeable { fun walk(fromUs: Long, toUs: Long, each: (Long, Grey) -> Boolean) }
+interface Greys : Closeable {
+    fun walk(fromUs: Long, toUs: Long, each: (Long, Grey) -> Boolean)
+    /** The same in color, where there is any. */
+    fun colors(fromUs: Long, toUs: Long, each: (Long, Colors) -> Boolean) {}
+}
 
 /** Looks through clips for how windows and cameras move. Runs as background work. */
 object Watch {
@@ -29,6 +34,7 @@ object Watch {
             val f = try { Frames(s, m, longer = 960) } catch (e: Throwable) { s.close(); throw e }
             object : Greys {
                 override fun walk(fromUs: Long, toUs: Long, each: (Long, Grey) -> Boolean) { f.walk(fromUs, toUs) { us -> each(us, f.grey()) } }
+                override fun colors(fromUs: Long, toUs: Long, each: (Long, Colors) -> Boolean) { f.walk(fromUs, toUs) { us -> each(us, f.colors()) } }
                 override fun close() { f.close(); fd.close() }
             }
         } catch (e: Throwable) { fd.close(); throw e }
@@ -84,12 +90,22 @@ object Watch {
     /** Tracks a mask's window and has the mask go along. Returns what to tell the person, if anything. */
     fun trace(p: Project, m: Media, j: Trace, progress: (Float) -> Unit): String? {
         val aspect = m.shape.let { (w, h) -> w / h.toDouble() }
-        val new = look(p, m).use { follow(it, m.id, inside(j.layer, aspect), j.us, j.fromUs, j.toUs, j.ahead, j.back, progress) }
-            ?: return "There is too little detail in this window to follow, such as plain sky or a blurred wall. Make it larger, or put it on something with edges."
-        val old = p.motions[j.old]
-        val id = p.motions.add(if (old == null) new else old.joined(new, j.us, j.back))
-        p.change { d -> d.copy(timelines = d.timelines.map { t -> t.change(j.piece) { s -> s.copy(nodes = s.nodes.map { n -> if (n.id != j.node) n else n.mask(j.mask) { if (it.shape == Shape.SUBJECT) it else it.copy(track = id) } }) } }) }
-        return null
+        val fps = m.info?.fps ?: 25.0; val subject = if (j.layer.spot != 0) m.subjects.firstOrNull { it.id == j.layer.subject } else null
+        return look(p, m).use { g ->
+            val new = follow(g, m.id, inside(j.layer, aspect), j.us, j.fromUs, j.toUs, j.ahead, j.back) { progress(if (subject == null) it else it * .6f) }
+                ?: return "There is too little detail in this window to follow, such as plain sky or a blurred wall. Make it larger, or put it on something with edges."
+            val old = p.motions[j.old]; val whole = if (old == null) new else old.joined(new, j.us, j.back); val id = p.motions.add(whole)
+            fun Node.with() = mask(j.mask) { if (it.shape == Shape.SUBJECT) it else it.copy(track = id) }
+            val node = p.document.timelines.firstNotNullOfOrNull { it[j.piece] }?.nodes?.firstOrNull { it.id == j.node }?.with()
+            // A spot also looks at the colors in every frame, because the outline of what it lies on changes.
+            if (subject != null && node != null) { val by = Belongs(aspect)
+                p.motions.spots(id) { keep -> g.colors(whole.from, whole.to) { us, c ->
+                    progress(.6f + .4f * ((us - whole.from).toFloat() / (whole.to - whole.from).coerceAtLeast(1)).coerceIn(0f, 1f))
+                    val l = node.gradeAt(us).layers.getOrNull(j.mask) ?: return@colors false; val (x, y) = l.middle(aspect)
+                    p.mattes.at(subject, us, fps)?.let { by.look(us, c, l.moved(whole.at(us, l.use, x, y), aspect), it) }?.let(keep); true } } }
+            p.change { d -> d.copy(timelines = d.timelines.map { t -> t.change(j.piece) { s -> s.copy(nodes = s.nodes.map { n -> if (n.id != j.node) n else n.with() }) } }) }
+            null
+        }
     }
 
     /** How the camera moves from each frame to the next. */

@@ -117,6 +117,25 @@ class MotionTest {
         for (s in listOf(Shape.ELLIPSE, Shape.RECT, Shape.POLYGON, Shape.CURVE)) { val f = Watch.inside(Layer(cx = .5f, cy = .5f, rx = .4f, ry = .1f, angle = .25f).shaped(s), ASPECT); val x = ASPECT / 2; assertTrue("$s", f(x, .5) > 0 && f(x, .8) > 0 && f(x + .05, .5) > 0); assertTrue("$s", f(x + .2, .5) <= 0 && f(x, .95) <= 0) }
     }
 
+    /** A face in front of wood of nearly its color. The mask model misses a strip along its edge, and the loop around that strip lies partly on the wood. */
+    @Test fun aSpotTakesOnlyTheSubjectsColors() {
+        val w = 480; val h = 270; val r = Random(3); val by = Belongs(ASPECT); val n = app.frame.ai.Tracker.MASK
+        for (f in 0..5) {
+            val edge = 240 + 3 * f // she turns, so that her edge moves away from where the loop is
+            val c = Colors(w, h, ByteArray(w * h * 4) { i -> val x = i / 4 % w; val skin = x > edge; (listOf(if (skin) 176 else 170, if (skin) 132 else 142, if (skin) 100 else 96, 255)[i % 4] + (r.nextGaussian() * 3).toInt()).toByte() })
+            // Sure of the wall up to 20 pixels before her, and of her from 30 pixels behind the edge.
+            val m = app.frame.ai.Matte(0, app.frame.ai.Area.WHOLE, ByteArray(n * n) { i -> val x = (i % n + .5) / n * w; (128 + (if (x < edge - 5) -6 else if (x > edge + 30) 6 else -3) * app.frame.ai.Matte.STEP).toInt().toByte() }, 9f)
+            val l = Layer.loop(List(80) { val t = it * .08; ((250 + 25 * cos(t)) / w).toFloat() to ((135 + 60 * sin(t)) / h).toFloat() }, ASPECT, 1, 1)!!
+            val o = by.look(f * 40_000L, c, l, m)!!
+            for (y in listOf(100, 135, 170)) { assertTrue("$f her edge", o.at((edge + 8f) / w, y / 270f) > 0); assertTrue("$f her strip", o.at((edge + 20f) / w, y / 270f) > 0); assertTrue("$f the wood", o.at((edge - 9f) / w, y / 270f) < 0) }
+            assertTrue("the area covers the loop", o.area.x < 225f / w && o.area.x + o.area.w > 275f / w)
+        }
+        assertNull("nothing to compare with", by.look(0, Colors(w, h, ByteArray(w * h * 4) { 100 }), Layer.loop(List(80) { val t = it * .08; (.5 + .1 * cos(t)).toFloat() to (.5 + .1 * sin(t)).toFloat() }, ASPECT, 1, 1)!!, app.frame.ai.Matte(0, app.frame.ai.Area.WHOLE, ByteArray(n * n) { 100 }, 9f)))
+        val dir = java.nio.file.Files.createTempDirectory("m").toFile(); val all = Motions(dir); val id = all.add(Motion("a", longArrayOf(0), listOf(Warp.NONE))); fun one(us: Long) = app.frame.ai.Matte(us, app.frame.ai.Area.WHOLE, ByteArray(n * n) { 9 }, 1f)
+        assertNull(all.spot(id, 0, 25.0)); all.spots(id) { for (i in 0..4) it(one(i * 40_000L)) }; val t = Motions(dir).spot(id, 41_000, 25.0)!!; assertEquals(40_000L, t.now.us); assertEquals(0L, t.before!!.us); assertEquals(80_000L, t.after!!.us); assertNull(all.spot(id, 500_000, 25.0))
+        assertThrows(IllegalStateException::class.java) { all.spots(id) { throw IllegalStateException() } }; assertEquals(2, dir.list()!!.size); all.tidy(setOf(id)); assertEquals(2, dir.list()!!.size); all.tidy(emptySet()); assertEquals(0, dir.list()!!.size)
+    }
+
     @Test fun movementsAreKept() {
         val m = Motion("clip", LongArray(5) { 1000 + it * 40_000L }, List(5) { Warp.of(.1 * it, -.05 * it, 1 + .1 * it, .1 * it) })
         val dir = java.nio.file.Files.createTempDirectory("m").toFile(); val all = Motions(dir); val id = all.add(m); val b = Motions(dir)[id]!!

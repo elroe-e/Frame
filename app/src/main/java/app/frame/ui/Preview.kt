@@ -33,6 +33,8 @@ class PieceView(
     val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long,
     /** Where a subject is in the frame at a time of the file. */
     val matte: (Int, Long) -> app.frame.ai.Mattes.Three?,
+    /** What belongs to a subject around a spot, by the number of the spot's movement. */
+    val spot: (Int, Long) -> app.frame.ai.Mattes.Three?,
     /** How the frame at a time of the file is steadied. */
     val warp: (Long) -> app.frame.motion.Warp?, val recipe: (Long, Long) -> Recipe,
 )
@@ -258,7 +260,7 @@ class Preview(
         val s = slots[i]
         val p = pieces[s.piece] ?: return@mapNotNull null
         if (!take(s, p, close)) return@mapNotNull null
-        s.r!!.mattes = { p.matte(it, s.mediaUs) }
+        s.r!!.mattes = { p.matte(it, s.mediaUs) }; s.r!!.spots = { p.spot(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
         Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs))
     }

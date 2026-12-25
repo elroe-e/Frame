@@ -457,6 +457,11 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     var onDot: (Float, Float, Pair<Float, Float>) -> Unit = { _, _, _ -> }
     /** What to tap while [picking]. */
     var asks = ""
+    /** The next drag draws a loop around a spot, which [onLoop] gets as places in shares of the picture: 1 to add it to a subject's mask, -1 to cut it out, or 0. */
+    var drawing = 0
+        set(v) { if (field != v) { field = v; way.clear(); invalidate() } }
+    var onLoop: (List<Pair<Float, Float>>) -> Unit = {}
+    private val way = ArrayList<Pair<Float, Float>>()
     private var grab = 0
     /** The corner touched last, whose handles are shown. */
     var corner = -1
@@ -479,7 +484,9 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     })
 
     private fun spot(l: Layer, i: Int, hand: Int = 0): Pair<Float, Float> = l.corners[i].let { place(l, (it.x + hand * it.hx) * l.rx, (it.y + hand * it.hy) * l.ry) }
-    private fun near(l: Layer, x: Float, y: Float): Int = l.corners.indices.minByOrNull { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } }?.takeIf { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } < 22 * s1 } ?: -1
+    private fun near(l: Layer, x: Float, y: Float): Int = l.corners.indices.minByOrNull { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } }?.takeIf { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } < reach(l) } ?: -1
+    /** How near a corner has to be touched. A small spot stays easy to move as a whole. */
+    private fun reach(l: Layer) = if (l.spot == 0) 22 * s1 else (minOf(l.rx, l.ry) * picture.height() * .5f).coerceIn(8 * s1, 22 * s1)
     private var from = Layer()
     private var downX = 0f; private var downY = 0f
 
@@ -493,6 +500,13 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     override fun onDraw(c: Canvas) {
         if (picking) {
             label(c, asks, width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
+            return
+        }
+        if (drawing != 0) {
+            c.save(); c.concat(still); path.reset()
+            way.forEachIndexed { i, (x, y) -> val a = picture.left + x * picture.width(); val b = picture.top + y * picture.height(); if (i == 0) path.moveTo(a, b) else path.lineTo(a, b) }
+            line.color = Ui.ACCENT; line.strokeWidth = 2 * d; c.drawPath(path, line); c.restore()
+            label(c, if (drawing > 0) "Circle what is missing" else "Circle what should not be in the mask", width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
             return
         }
         val l = layer ?: return
@@ -520,7 +534,7 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         if (l.shape.free) {
             path.reset(); l.outline().forEachIndexed { i, (u, v) -> val (a, b) = place(l, u * l.rx, v * l.ry); if (i == 0) path.moveTo(a, b) else path.lineTo(a, b) }; path.close(); c.drawPath(path, line)
             if (l.shape == Shape.CURVE && corner in l.corners.indices) for (hand in listOf(-1, 1)) { val (a, b) = spot(l, corner); val (u, v) = spot(l, corner, hand); c.drawLine(a, b, u, v, line); fill.color = Ui.ACCENT; c.drawCircle(u, v, 6 * d, fill) }
-            for (i in l.corners.indices) { val (a, b) = spot(l, i); fill.color = if (i == corner) Ui.ACCENT else Ui.TEXT; c.drawCircle(a, b, 6 * d, fill) }
+            for (i in l.corners.indices) { val (a, b) = spot(l, i); fill.color = if (i == corner) Ui.ACCENT else Ui.TEXT; c.drawCircle(a, b, (if (l.spot == 0) 6 else 3) * d, fill) }
             c.restore()
             return
         }
@@ -544,6 +558,17 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         if (picking) {
             val (x, y) = map(inverse(still), e)
             if (e.actionMasked == MotionEvent.ACTION_UP && picture.contains(x, y)) onPick((x - picture.left) / picture.width(), (y - picture.top) / picture.height())
+            return true
+        }
+        if (drawing != 0 && !picture.isEmpty) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_CANCEL) way.clear()
+            if (e.actionMasked != MotionEvent.ACTION_CANCEL) {
+                val back = inverse(still)
+                fun add(x: Float, y: Float) { val p = floatArrayOf(x, y).also { back.mapPoints(it) }; way += ((p[0] - picture.left) / picture.width()).coerceIn(0f, 1f) to ((p[1] - picture.top) / picture.height()).coerceIn(0f, 1f) }
+                for (i in 0 until e.historySize) add(e.getHistoricalX(i), e.getHistoricalY(i)); add(e.x, e.y)
+            }
+            invalidate()
+            if (e.actionMasked == MotionEvent.ACTION_UP) onLoop(way.toList().also { way.clear() })
             return true
         }
         val l = layer ?: return false

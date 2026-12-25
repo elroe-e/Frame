@@ -186,7 +186,7 @@ class MainActivity : Activity() {
     }
     internal val media get() = project.of(seg)
     private val grading by lazy { Grading(this) }
-    private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { f -> grading.mask(layerAt, f = f) }) }
+    private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { id -> grading.follow(layerAt, id) }) }
     private val tracking by lazy { TrackPanel(this, grading) { layerAt } }
     private val steady by lazy { SteadyPanel(this) }
     internal val playing get() = player?.playing == true
@@ -353,6 +353,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
             shape = ShapeView(context, { l, end -> layer(end, true) { l } }, { f -> grading.mask(layerAt, f = f) }, ::picked)
+            shape.onLoop = ::circled
             shape.onDot = { x, y, near -> if (player?.playing == true) setPlaying(false) else subjects.tapped(x, y, near) }
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
@@ -428,7 +429,7 @@ class MainActivity : Activity() {
         val rgb = { l: Layer -> l.key && l.kind == KeyKind.RGB }
         val edged = { l: Layer -> l.shape != Shape.NONE && l.shape != Shape.GRADIENT && l.shape != Shape.SUBJECT }
         val following = { l: Layer -> l.shape == Shape.SUBJECT }
-        val always = { _: Layer -> true }
+        val always = { l: Layer -> l.spot == 0 }
         maskSliders = listOf(
             mask("Take in unsure places", -1f, 1f, .25f, { "%+.0f".format(it * 100) }, { it.more }, following) { copy(more = it) },
             mask("Keep to the picture's edges", 0f, 1f, 1f, percent, { it.refine }, following) { copy(refine = it) },
@@ -452,7 +453,7 @@ class MainActivity : Activity() {
             mask("Blur the key", 0f, 1f, 0f, percent, { it.blur }, keyed) { copy(blur = it) },
             mask("Edge softness inside", 0f, 1f, .3f, percent, { it.feather }, edged) { copy(feather = it) },
             mask("Edge softness outside", 0f, 1f, .3f, percent, { it.outer }, edged) { copy(outer = it) },
-            mask("Angle", -.5f, .5f, 0f, degrees, { it.angle }, { it.shape != Shape.NONE && it.shape != Shape.SUBJECT }) { copy(angle = it) },
+            mask("Angle", -.5f, .5f, 0f, degrees, { it.angle }, { it.shape != Shape.NONE && it.shape != Shape.SUBJECT && it.spot == 0 }) { copy(angle = it) },
             mask("Exposure", -4f, 4f, 0f, { "%+.2f stops".format(it) }, { it.exposure }, always) { copy(exposure = it) },
             mask("Contrast", .5f, 2f, 1f, { "%.2f".format(it) }, { it.contrast }, always) { copy(contrast = it) },
             mask("Saturation", 0f, 2f, 1f, { "%.2f".format(it) }, { it.saturation }, always) { copy(saturation = it) },
@@ -983,30 +984,32 @@ class MainActivity : Activity() {
 
     private fun fillMasks() {
         val g = grade
-        layerAt = layerAt.coerceIn(0, maxOf(0, g.layers.size - 1))
+        if (l0(g)?.shape != Shape.SUBJECT) shape.drawing = 0
         val l = g.layers.getOrNull(layerAt)
         maskPage.visibility = if (l == null) View.GONE else View.VISIBLE
         if (l != null) {
             maskSliders.forEach { (s, get, on) -> s.visibility = if (on(l)) View.VISIBLE else View.GONE; if (s.value != get(l)) s.value = get(l) }
             if (maskWheel.value != l.push) maskWheel.value = l.push
+            maskWheel.visibility = if (l.spot == 0) View.VISIBLE else View.GONE
         }
         mark(whiteButton, shape.picking && forWhite)
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
         placeShape()
         shape.dots = if (l?.shape == Shape.SUBJECT) subjects.taps else emptyList()
         shape.asked = if (l?.shape == Shape.SUBJECT) subjects.asked else emptyList()
-        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else if (l != null && l.shape != Shape.NONE) tracking.key() else null)
+        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, shape.drawing, g.layers.map { it.spot to it.subject }, l?.refine, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else if (l != null && l.shape != Shape.NONE) tracking.key() else null)
         if (key == maskShown) return
         maskShown = key
         maskBar.removeAllViews()
-        options(g.layers.indices.map { i -> Triple("${i + 1}", i == layerAt) { layerAt = i; show() } } +
+        options(g.layers.indices.map { i -> Triple(g.layers[i].let { x -> if (x.spot == 0) "${i + 1}" else "${maskOf(g, x) + 1} ${if (x.spot > 0) "fill" else "cut"}" }, i == layerAt) { layerAt = i; show() } } +
             (if (g.layers.size < Layer.MAX) listOf(Triple("+ Mask", false) { layerAt = g.layers.size; change(g.copy(layers = g.layers + Layer()), true) }) else emptyList()), maskBar, 5)
         if (l == null) {
             maskBar.addView(words("A mask limits a correction to one color, one area, or both. Add one to start.", 13f, Ui.DIM).apply { setPadding(dp(3), dp(10), dp(3), 0) })
             return
         }
+        if (l.spot != 0) return fillSpot(g, l)
         // Tapping and tracking come first, so that nothing has to be scrolled to while working on a subject.
-        if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar) }
+        if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar); if (subjects.tracked) spots(l) }
         else if (l.shape != Shape.NONE) { section("Follow motion", maskBar); tracking.fill(maskBar) }
         section("Area", maskBar)
         options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().map { s -> Triple(s.label, l.shape == s) {
@@ -1025,8 +1028,48 @@ class MainActivity : Activity() {
             Triple("Use the key", l.key) { grading.mask(layerAt) { it.copy(key = !l.key) } },
             Triple("Show mask", showMask) { showMask = !showMask; show() },
             Triple("Invert", l.invert) { grading.mask(layerAt) { it.copy(invert = !l.invert) } },
-            Triple("Delete mask", false) { change(g.copy(layers = g.layers.filterIndexed { i, _ -> i != layerAt }), true) },
+            Triple("Delete mask", false) { deleteMask(g) },
         ), maskBar)
+    }
+
+    private fun l0(g: Grade): Layer? { layerAt = layerAt.coerceIn(0, maxOf(0, g.layers.size - 1)); return g.layers.getOrNull(layerAt) }
+    /** The first mask that the spot [x] belongs to, or -1. */
+    private fun maskOf(g: Grade, x: Layer) = g.layers.indexOfFirst { it.has(x) }
+    /** A subject's mask takes its spots with it, unless another mask still uses them. */
+    private fun deleteMask(g: Grade) { val rest = g.layers.filterIndexed { i, _ -> i != layerAt }; val gone = g.layers[layerAt]
+        change(g.copy(layers = rest.filter { x -> !gone.has(x) || rest.any { it.has(x) } }), true) }
+
+    private fun spots(l: Layer) {
+        section("Mend the mask", maskBar)
+        maskBar.addView(words(if (shape.drawing != 0) "Now draw a loop around it in the picture. Two fingers still zoom." else "For a hole or a piece of background that taps do not mend: go to a frame that shows it, press one of these and circle it in the picture. The spot then follows the subject.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(2), dp(3), dp(4)) })
+        fun way(n: String, how: Int) = Triple(n, shape.drawing == how) {
+            if (shape.drawing == how) shape.drawing = 0
+            else if (grade.layers.size >= Layer.MAX) toast("A node holds ${Layer.MAX} masks and spots together. Delete one first, or go on in a new node.")
+            else { setPlaying(false); shape.picking = false; showMask = true; shape.drawing = how }
+            show() }
+        options(listOf(way("Fill a spot", 1), way("Cut a spot", -1)), maskBar)
+    }
+
+    /** A finger drew a loop on the picture. */
+    private fun circled(way: List<Pair<Float, Float>>) {
+        val how = shape.drawing; val g = grade; val l = g.layers.getOrNull(layerAt)?.takeIf { it.shape == Shape.SUBJECT } ?: return
+        val spot = Layer.loop(way, shapeOf(), l.subject, how) ?: return toast("Draw a loop around the whole place.")
+        shape.drawing = 0; layerAt = g.layers.size
+        change(g.copy(layers = g.layers + spot), true)
+        if (grading.scope == Scope.CLIP) tracking.trace(true, true)
+        show()
+    }
+
+    /** The Masks tab for a spot, which has no correction of its own. */
+    private fun fillSpot(g: Grade, l: Layer) {
+        val of = maskOf(g, l)
+        section(if (l.spot > 0) "Filled spot" else "Cut spot", maskBar)
+        maskBar.addView(words(if (of < 0) "The mask of this spot follows another subject now, so the spot does nothing." else "This spot ${if (l.spot > 0) "adds to" else "is cut out of"} mask ${of + 1}. Drag it or its corners where it slips.", 13f).apply { setPadding(dp(3), 0, dp(3), dp(6)) })
+        options(listOfNotNull(if (of < 0) null else Triple("Back to mask ${of + 1}", false) { layerAt = of; show() }, Triple("Delete spot", false) { deleteMask(g) }), maskBar)
+        section("Follow motion", maskBar); tracking.fill(maskBar)
+        section(if (l.spot > 0) "What it adds" else "What it cuts", maskBar)
+        options(listOf(Triple(if (l.spot > 0) "Only the subject's colors" else "Only background colors", l.refine > 0) { grading.mask(layerAt) { it.copy(refine = 1f) } }, Triple("All of the loop", l.refine == 0f) { grading.mask(layerAt) { it.copy(refine = 0f) } }), maskBar)
+        options(listOf(Triple("Show mask", showMask) { showMask = !showMask; show() }), maskBar)
     }
 
     internal fun toTop() { (maskPage.parent.parent as ScrollView).smoothScrollTo(0, 0) }
@@ -1191,7 +1234,7 @@ class MainActivity : Activity() {
             val steady = project.steadied(s, m)
             val t = line; val plain = comparing || !gradeOn; val log = !transformOn
             pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
-                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { us -> steady?.at(us) }) { at, us ->
+                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) }) { at, us ->
                 t.recipe(s, m, at, project.motions::get, us, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log) r.out else recorded(m)) }
             }
         }

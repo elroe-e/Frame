@@ -1,5 +1,8 @@
 package app.frame.motion
 
+import app.frame.ai.Matte
+import app.frame.ai.Mattes
+import app.frame.ai.Tape
 import app.frame.color.Corner
 import app.frame.color.Layer
 import app.frame.color.Shape
@@ -119,8 +122,23 @@ class Motions(private val dir: File) {
         m.write(File(dir, "$id")); open[id] = m
         return id
     }
+    /** What around a spot belongs to the subject, frame by frame, for the movement [id]. */
+    private val tapes = HashMap<Int, Tape?>()
+    private fun file(id: Int) = File(dir, "$id.spot")
+    @Synchronized fun spot(id: Int, us: Long, fps: Double): Mattes.Three? {
+        val t = tapes.getOrPut(id) { file(id).takeIf { it.exists() }?.let { f -> runCatching { Tape(f) }.getOrNull() } } ?: return null
+        val step = (1_000_000 / fps).toLong(); val near = step * 3 / 4; val now = t.get(us, near) ?: return null
+        return Mattes.Three(t.get(now.us - step, near), now, t.get(now.us + step, near))
+    }
+    /** Keeps what [make] finds. It is only there once it is complete. */
+    fun spots(id: Int, make: ((Matte) -> Unit) -> Unit) {
+        val part = File(dir, "$id.spot.part"); part.delete(); val t = Tape(part)
+        try { make(t::add) } catch (e: Throwable) { t.close(); part.delete(); throw e }
+        t.close()
+        synchronized(this) { tapes.remove(id)?.close(); if (part.exists() && !part.renameTo(file(id))) throw java.io.IOException("The spot could not be saved.") }
+    }
     /** Deletes those that are not in [keep]. */
-    @Synchronized fun tidy(keep: Set<Int>) { dir.listFiles()?.forEach { if (it.name.toIntOrNull() !in keep) it.delete() } }
+    @Synchronized fun tidy(keep: Set<Int>) { dir.listFiles()?.forEach { val id = it.name.substringBefore('.').toIntOrNull(); if (id !in keep) { tapes.remove(id)?.close(); it.delete() } } }
 }
 
 /** The middle of a mask's window in heights of a picture that is [aspect] times as wide as high. */

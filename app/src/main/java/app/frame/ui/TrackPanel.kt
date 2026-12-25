@@ -42,7 +42,7 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
         fun wide(s: String, strong: Boolean, f: () -> Unit) = to.addView(a.button(s, strong) { f() }, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(44)).apply { setMargins(a.dp(3), a.dp(5), a.dp(3), a.dp(3)) })
         val l = layer ?: return; val s = a.seg ?: return
         if (g.scope != Scope.CLIP) { say("Windows can follow motion in a clip's own nodes, not in those of a group or the timeline."); return }
-        val m = motion
+        val m = motion; val spot = l.spot != 0
         if (job() != null) { progress = say("", true); wide("Stop", false) { Jobs.cancel { it is Trace && it.piece == s.id }; a.show() }; tick(); return }
         if (m == null) {
             a.options(listOf(Triple("Track", true) { trace(true, true) }, Triple("Only back", false) { trace(false, true) }, Triple("Only ahead", false) { trace(true, false) }), to, 3)
@@ -59,6 +59,7 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
         a.options(listOf(Triple("Track back from here", false) { trace(false, true) }, Triple("Track on from here", false) { trace(true, false) }), to)
         say("When you move the window, change")
         a.options(listOf(Triple("The whole track", !here) { here = false; a.show() }, Triple("From here on", here) { here = true; a.show() }), to)
+        if (spot) { a.options(listOf(Triple("Stop following", false) { free() }), to); return }
         say("Goes along with")
         fun turn(n: String, bit: Int) = Triple(n, l.use and bit != 0) { g.mask(at()) { it.copy(use = it.use xor bit) } }
         a.options(listOf(turn("Left, right", Motion.X), turn("Up, down", Motion.Y), turn("Zoom", Motion.ZOOM), turn("Turn", Motion.TURN)) + (if (l.shape == Shape.GRADIENT) emptyList() else listOf(turn("Perspective", Motion.DEEP))) + Triple("Stop following", false) { free() }, to, 3)
@@ -69,7 +70,7 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
     /** The window as it is in the frame on the screen. */
     private fun placed(l: Layer): Layer { val m = motion ?: return l; val w = a.shapeOf(); val (x, y) = l.middle(w); return l.moved(m.at(now, l.use, x, y), w) }
 
-    private fun trace(ahead: Boolean, back: Boolean) {
+    fun trace(ahead: Boolean, back: Boolean) {
         val s = a.seg ?: return; val l = layer ?: return
         if (a.playing) return a.toast("Stop playing first, at the frame to track from.")
         g.settle()

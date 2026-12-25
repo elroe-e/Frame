@@ -62,10 +62,11 @@ data class Node(
         val old = gradeAt(us)
         var n = this
         if (g.layers.size != old.layers.size) {
-            // The keys of the masks after a deleted one move up with them.
-            val gone = old.layers.indices.firstOrNull { it >= g.layers.size || old.layers[it] != g.layers[it] }
-            if (g.layers.size < old.layers.size && gone != null) n = n.copy(keys = n.keys.filterKeys { it != "mask$gone" }.mapKeys { (k, _) ->
-                k.removePrefix("mask").toIntOrNull()?.takeIf { k.startsWith("mask") && it > gone }?.let { "mask${it - 1}" } ?: k })
+            // The keys of the masks after deleted ones move up with them.
+            if (g.layers.size < old.layers.size) {
+                var k = 0; val now = old.layers.mapIndexed { i, l -> "mask$i" to if (k < g.layers.size && g.layers[k] == l) "mask${k++}" else null }.toMap()
+                n = n.copy(keys = n.keys.filterKeys { it !in now || now[it] != null }.mapKeys { (k, _) -> now[k] ?: k })
+            }
             n = n.copy(grade = n.grade.copy(layers = g.layers))
         }
         for (p in Param.all) {
@@ -86,6 +87,11 @@ data class Node(
     /** Changes the mask [i] at all times, for what cannot change gradually such as its kind or the number of its corners. */
     fun mask(i: Int, f: (Layer) -> Layer) = copy(grade = grade.copy(layers = grade.layers.mapIndexed { k, l -> if (k == i) f(l) else l }),
         keys = keys.mapValues { (n, a) -> if (n == "mask$i") a.each { v -> f(Layer.of(v.toFloatArray())).numbers().toList() } else a })
+
+    /** Has the mask [i] follow another subject. Its spots stay with it, unless a second mask follows the first subject too. */
+    fun follow(i: Int, subject: Int): Node { val was = grade.layers.getOrNull(i) ?: return this
+        val with = grade.layers.indices.filter { grade.layers[it].spot != 0 && grade.layers[it].subject == was.subject }.takeIf { grade.layers.withIndex().none { (k, l) -> k != i && l.shape == Shape.SUBJECT && l.subject == was.subject } } ?: emptyList()
+        return (with + i).fold(this) { n, k -> n.mask(k) { it.copy(subject = subject) } } }
 
     /** Puts the mask [i] right at [us], while at [from] it stays as it was. In between it goes gradually from one to the other. */
     fun pinned(i: Int, l: Layer, us: Long, from: Long): Node {

@@ -12,6 +12,7 @@ import app.frame.gl.Program
 import app.frame.gl.Renderer
 import app.frame.gl.Shaders
 import app.frame.gl.Target
+import app.frame.motion.Colors
 import app.frame.motion.Grey
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -107,6 +108,13 @@ class Frames(internal val src: FfmpegSource, private val m: Media, private val g
         return Grey(now.width, now.height, FloatArray(n) { .213f * (copied[it * 4].toInt() and 255) + .715f * (copied[it * 4 + 1].toInt() and 255) + .072f * (copied[it * 4 + 2].toInt() and 255) })
     }
     private var copied = ByteArray(0)
+
+    /** The frame at hand, until the next one is asked for. */
+    fun colors(): Colors {
+        val n = now.width * now.height * 4; val b = read(); if (copied.size != n) copied = ByteArray(n)
+        b.position(0); b.get(copied); b.position(0)
+        return Colors(now.width, now.height, copied)
+    }
 
     /** The frame at hand to look at. */
     fun picture(): Bitmap {

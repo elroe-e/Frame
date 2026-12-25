@@ -81,8 +81,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(11, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 12)) }
+        val j = d.toJson(); assertEquals(12, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 13)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -178,6 +178,28 @@ class DocumentTest {
         assertEquals(Management(), d.timeline.color); assertEquals(listOf(null, old, Output(), old, Output(Look.FILMIC), old.copy(on = false)), s.map { it.out })
         assertEquals("a node that made the picture goes on as before", Log.REC709_DISPLAY, s[5].nodes[0].to); assertEquals(listOf(old, null), s[0].versions.map { it.out }); assertEquals(Layer(shape = Shape.SUBJECT, subject = 9, hair = .8f, more = 0f), s[1].grade.layers[0])
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A project that version 0.9.5 itself wrote. Masks had no spots. */
+    @Test fun opensVersion095Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-11.json")!!.readText())); check(d, "0.9.5")
+        assertEquals(listOf(Layer(shape = Shape.SUBJECT, subject = 9, hair = .8f, more = .4f, exposure = .5f), Layer(track = 0xabcdef, use = 5, exposure = .2f).shaped(Shape.CURVE)), d.segments[1].nodes[0].grade.layers)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun spotsStayWithTheirMask() {
+        val a = Layer(shape = Shape.SUBJECT, subject = 7); val way = List(80) { val t = it * .08; .4f + .1f * kotlin.math.cos(t).toFloat() to .5f + .1f * kotlin.math.sin(t).toFloat() }
+        val f = Layer.loop(way, 16 / 9.0, 7, 1)!!; val c = Layer.loop(way, 16 / 9.0, 7, -1)!!; assertEquals(f, Layer.of(f.numbers())); assertEquals(c, Layer.of(c.numbers()))
+        // The loop is where the finger went, without the part that it drew twice.
+        assertEquals(.4f, f.cx, .004f); assertEquals(.5f, f.cy, .004f); assertEquals(.1f * 16 / 9, f.rx, .006f); assertEquals(.1f, f.ry, .004f)
+        for ((x, y) in f.outline()) assertEquals(1.0, kotlin.math.hypot(x.toDouble(), y.toDouble()), .05)
+        assertNull("a tap is no loop", Layer.loop(List(9) { .5f + it * .0005f to .5f }, 1.0, 7, 1))
+        assertTrue(a.has(f)); assertFalse(f.has(c)); assertFalse(a.copy(subject = 8).has(f))
+        // Another subject: the spots go along, unless a second mask shares the first one.
+        assertEquals(listOf(8, 8, 8), Node("1", Grade(layers = listOf(a, f, c))).follow(0, 8).grade.layers.map { it.subject }); assertEquals(listOf(8, 7, 7), Node("1", Grade(layers = listOf(a, f, a))).follow(0, 8).grade.layers.map { it.subject })
+        // A mask that goes with its spots leaves the keys of the others with them.
+        val z = Layer(cx = .1f); val n = Node("1", Grade(layers = listOf(z, a, f, z.copy(cx = .2f)))).pinned(3, z.copy(cx = .9f), 100_000, 0).pinned(2, f.copy(cx = .9f), 100_000, 0)
+        val l = n.gradeAt(0).layers; val m = n.changed(n.gradeAt(0).copy(layers = listOf(l[0], l[3])), 0); assertEquals(setOf("mask1"), m.keys.keys); assertEquals(.9f, m.gradeAt(100_000).layers[1].cx, 1e-5f); assertEquals(2, m.grade.layers.size)
     }
 
     /** A project that version 0.9.1 itself wrote. Subjects had no setting for loose hair. */

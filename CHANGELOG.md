@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.6
+- New for subject masks: Fill a spot and Cut a spot, on the Masks tab under "Mend the mask" once the subject is tracked. For a hole or a piece of background that taps do not mend, press one of them and circle the place in the picture with a finger.
+- The spot follows the subject through the clip by itself, both ways. In every frame it also compares colors, so that it stays on the subject and off the background when the subject turns. "All of the loop" takes the whole loop instead.
+- Where a spot slips, go to that frame and drag it or its corners, as with any window that follows motion.
+- A node holds 4 masks and spots together.
+- Not in this version: background of exactly the subject's color beside the loop can still come along. Cut it out with a second spot.
+- Project format 12. Older projects open as before.
+
 ## 0.9.5
 - Subject masks: skin in front of a wall of nearly the same color no longer drops out so easily. The model was only half sure there, and Frame left out everything below the half. New masks now take in places that are nearly half sure.
 - New slider, Take in unsure places: higher fills in missing shoulders, faces and fingers, lower keeps more of the background out. It works at once, without tracking again. Masks from before start at 0, which is how they looked.

@@ -5,6 +5,7 @@ import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -104,13 +105,21 @@ data class Layer(
     val hair: Float = .5f,
     /** Takes in places where the model is not quite sure of the subject, or leaves out some where it is, from -1 to 1. Until 0.9.4 this was 0. */
     val more: Float = .25f,
+    /** This is no mask of its own but a spot of the subject mask with the same [subject] number: 1 adds its area to that mask, and -1 cuts it out. */
+    val spot: Int = 0,
 ) {
+    /** For a spot that goes by color: how far around its outline it reaches, in heights of the picture, because its place is never quite right. */
+    val halo get() = (maxOf(rx, ry) * .3f).coerceIn(.008f, .025f)
+    /** The spot takes only what has the colors of the subject, or cuts only what has not. */
+    val byColor get() = spot != 0 && refine > 0
+    /** Whether the other mask [l] is a spot of this one. */
+    fun has(l: Layer) = shape == Shape.SUBJECT && spot == 0 && l.spot != 0 && l.subject == subject
     /** The key needs passes of its own. */
     val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
 
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
         angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
-        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(), hair, more, 0f, // one to spare, which keeps the lengths of all formats apart
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(), hair, more, spot.toFloat(),
         *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
 
     /** The outline of a free shape as short straight lines, in the shape's own units. */
@@ -141,6 +150,25 @@ data class Layer(
 
     companion object {
         const val MAX = 4
+        /** A spot along a loop that a finger drew: places in shares of a picture that is [aspect] times as wide as high. Null when it is hardly more than a dot. */
+        fun loop(way: List<Pair<Float, Float>>, aspect: Double, subject: Int, spot: Int): Layer? {
+            var p = way.map { (x, y) -> x * aspect to y.toDouble() }
+            fun far(a: Pair<Double, Double>, b: Pair<Double, Double>) = hypot(a.first - b.first, a.second - b.second)
+            if (p.size < 4) return null
+            // A finger often goes on past the place where it began. What is over is left out.
+            val q = p.size / 4; val (i, j) = (0..q).flatMap { i -> (p.size - 1 - q until p.size).map { i to it } }.minBy { (i, j) -> far(p[i], p[j]) + .0005 * (i + p.size - 1 - j) }
+            p = p.subList(i, j + 1)
+            val steps = p.indices.map { far(p[it], p[(it + 1) % p.size]) }; val long = steps.sum()
+            if (long < .04) return null
+            val even = List(LOOP) { n -> var d = long * n / LOOP; var k = 0; while (k < p.size - 1 && d > steps[k]) d -= steps[k++]; val a = p[k]; val b = p[(k + 1) % p.size]; val t = if (steps[k] > 0) d / steps[k] else 0.0; a.first + (b.first - a.first) * t to a.second + (b.second - a.second) * t }
+            val x0 = even.minOf { it.first }; val x1 = even.maxOf { it.first }; val y0 = even.minOf { it.second }; val y1 = even.maxOf { it.second }
+            val cx = (x0 + x1) / 2; val cy = (y0 + y1) / 2; val rx = maxOf((x1 - x0) / 2, .004); val ry = maxOf((y1 - y0) / 2, .004)
+            val soft = (minOf(rx, ry) * .3).coerceAtMost(.02).toFloat()
+            return Layer(shape = Shape.CURVE, cx = (cx / aspect).toFloat(), cy = cy.toFloat(), rx = rx.toFloat(), ry = ry.toFloat(), feather = soft, outer = soft, subject = subject, spot = spot, hair = 0f, more = 0f, steady = .5f,
+                corners = even.map { (x, y) -> Corner(((x - cx) / rx).toFloat(), ((y - cy) / ry).toFloat()) }).rounded()
+        }
+        /** Corners of a loop drawn by hand. */
+        private const val LOOP = 12
         /** Most corners of a free shape, most tapped colors, and lines for each bend. */
         const val CORNERS = 16; const val COLORS = 8; const val BEND = 8
         val ANY = listOf(0f, 1f, 0f, 1f, 0f, 1f)
@@ -151,10 +179,10 @@ data class Layer(
                 n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
             if (n.size < 38) return l
             // Colors and corners are four numbers each, so what is left over tells how many come in front of them: 38 in
-            // project format 7, 43 in format 8, 45 in format 9 and 48 since.
+            // project format 7, 43 in format 8, 45 in format 9 and 48 since. Before format 12 the last of those was always 0.
             val front = when (n.size % 4) { 2 -> 38; 3 -> 43; 1 -> 45; else -> 48 }
             val rest = n.drop(front); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
-            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.let { if (front > 45) it.copy(hair = n[45], more = n[46]) else if (it.shape == Shape.SUBJECT) it.copy(more = 0f) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.let { if (front > 45) it.copy(hair = n[45], more = n[46], spot = n[47].toInt()) else if (it.shape == Shape.SUBJECT) it.copy(more = 0f) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
                 colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
         }
     }
@@ -253,7 +281,7 @@ class GradeParams(g: Grade, val space: Log = Log.SLOG3_CINE) {
     val keyA = pack(g) { listOf(it.hue, it.hueWidth, it.soft, if (it.key) 1f + it.kind.ordinal else 0f) }
     val keyB = pack(g) { listOf(it.satLo, it.satHi, it.lumLo, it.lumHi) }
     val shapeA = pack(g) { listOf(it.cx, it.cy, it.rx.coerceAtLeast(.001f), it.ry.coerceAtLeast(.001f)) }
-    val shapeB = pack(g) { listOf(it.angle, it.feather, it.shape.ordinal.toFloat(), if (it.invert) 1f else 0f) }
+    val shapeB = pack(g) { listOf(it.angle, it.feather, it.shape.ordinal.toFloat(), if (it.spot != 0) it.halo else if (it.invert) 1f else 0f) }
     /** Softness outward, whether the key was cleaned in passes of its own, and how many colors were tapped and how close they have to be. */
     val shapeC = pack(g) { listOf(it.outer, if (it.finesse) 1f else 0f, minOf(it.colors.size, Layer.COLORS).toFloat(), it.reach * .4f) }
     val rgbLo = pack(g) { listOf(it.rgb[0], it.rgb[2], it.rgb[4]) }
@@ -262,7 +290,8 @@ class GradeParams(g: Grade, val space: Log = Log.SLOG3_CINE) {
     /** Null when the node uses none of the tools of [More] and only simple masks, which is less work for the phone. */
     val more = if (g.more != More.NONE || g.layers.any { it.finesse || it.shape.ordinal > Shape.GRADIENT.ordinal || it.key && it.kind != KeyKind.HSL }) MoreParams(g.more, space) else null
     val adjustA = pack(g) { listOf(it.exposure * STOP, it.contrast, it.saturation, it.hueShift) }
-    val adjustB = pack(g) { it.push.rgb(.1f, .3f).toList() + 0f }
+    /** For a spot, the last number names the masks that it belongs to, one bit each and one that is always there, below 0 when it cuts. */
+    val adjustB = pack(g) { l -> l.push.rgb(.1f, .3f).toList() + if (l.spot == 0) 0f else l.spot.coerceIn(-1, 1) * (16f + g.layers.take(Layer.MAX).withIndex().filter { (_, o) -> o.has(l) }.sumOf { (i, _) -> 1 shl i }) }
 
     companion object {
         const val CURVE_SIZE = 1024

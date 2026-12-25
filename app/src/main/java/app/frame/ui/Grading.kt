@@ -52,6 +52,9 @@ internal class Grading(private val a: MainActivity) {
     /** Changes one of the node's masks at all of its keyframes. */
     fun mask(i: Int, done: Boolean = true, f: (Layer) -> Layer) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.mask(i, f) }, done) }
 
+    /** Has one of the node's masks follow another subject. */
+    fun follow(i: Int, subject: Int) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.follow(i, subject) }, true) }
+
     /** Puts a mask that goes along with something right in this frame. */
     fun pin(i: Int, l: Layer, from: Long, done: Boolean) = put(nodes.change(node.id) { it.pinned(i, l, timeUs, from) }, done)
 
@@ -224,7 +227,7 @@ internal class Grading(private val a: MainActivity) {
             fun changed(vararg p: String) = p.any { Param[it]!!.let { p -> p.get(g) != p.get(was) } } || p.any { it in n.keys }
             listOfNotNull("wheels".takeIf { changed("lift", "gamma", "gain", "offset") }, "exposure".takeIf { changed("exposure") }, "white balance".takeIf { changed("temp", "tint") }, "contrast".takeIf { changed("contrast", "pivot") },
                 "saturation".takeIf { changed("saturation") }, "shadows and highlights".takeIf { changed("shadows", "highlights") }, "curves".takeIf { changed("curve0", "curve1", "curve2", "curve3") }, "hue curves".takeIf { changed("hue0", "hue1", "hue2") },
-                g.layers.size.let { if (it == 0) null else if (it == 1) "1 mask" else "$it masks" }, "log wheels".takeIf { changed("log0", "log1", "log2") }, "HDR wheels".takeIf { changed(*Array(7) { "zone$it" }) }, "mixer".takeIf { changed("mixer") }, "color boost".takeIf { changed("boost") },
+                g.layers.count { it.spot == 0 }.let { if (it == 0) null else if (it == 1) "1 mask" else "$it masks" }, "log wheels".takeIf { changed("log0", "log1", "log2") }, "HDR wheels".takeIf { changed(*Array(7) { "zone$it" }) }, "mixer".takeIf { changed("mixer") }, "color boost".takeIf { changed("boost") },
                 "saturation curves".takeIf { changed("sat0", "sat1") }, "warper".takeIf { changed("warpHue", "warpLight", "strokes") }, "blur".takeIf { changed("blur") }, "sharpening".takeIf { changed("sharpen") }, "mist".takeIf { changed("mist") }, "detail".takeIf { changed("detail") },
                 "outside node ${nodes.number(n.outside ?: "")}".takeIf { n.outside != null }, n.areas.takeIf { it.isNotEmpty() }?.joinToString(", ", "area of ") { b -> (if (b.how == Join.CUT) "less " else if (b.how == Join.BOTH) "also in " else "") + "node ${nodes.number(b.id)}" }, "keyframes".takeIf { n.keys.isNotEmpty() })
                 .joinToString(", ").replaceFirstChar { it.uppercase() }.ifEmpty { "Nothing yet" }

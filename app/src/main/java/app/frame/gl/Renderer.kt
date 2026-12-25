@@ -162,6 +162,8 @@ class Renderer(with: Renderer? = null) {
 
     /** Where the subject with a number is in the frame loaded now, or null if nobody followed it there. */
     var mattes: (Int) -> Mattes.Three? = { null }
+    /** What belongs to the subject around a spot, by the number of the spot's movement. */
+    var spots: (Int) -> Mattes.Three? = { null }
 
     /** Counts the frames loaded, so that passes can tell a new one. */
     private var frame = 0
@@ -292,7 +294,7 @@ class Renderer(with: Renderer? = null) {
         val div: Int = 1, val draw: (Step) -> Unit = {}) { var uses = 0 }
 
     /** Pictures that a node's shader reads besides the one it changes. */
-    private class Extra(val around: List<Stage?>, val keys: List<Stage?>, val shapes: Stage?, val areas: Stage?, val subjects: Stage? = null) { val all get() = around + keys + shapes + areas + subjects }
+    private class Extra(val around: List<Stage?>, val keys: List<Stage?>, val shapes: Stage?, val areas: Stage?, val subjects: Stage? = null, /** The spots that go by color, one bit each. */ val taped: Int = 0) { val all get() = around + keys + shapes + areas + subjects }
 
     private val Stage.texture get() = step?.picture?.texture ?: source!!.texture
 
@@ -375,7 +377,7 @@ class Renderer(with: Renderer? = null) {
 
         /** The mask of a subject at the size of the picture, or some times smaller when it is soft. */
         private fun subject(l: Layer, m: Mattes.Three): Stage {
-            val name = "subject ${l.subject}"
+            val name = if (l.spot != 0) "spot ${l.track}" else "subject ${l.subject}"
             val now = listOf(l.steady, l.refine, l.swell, l.soften, l.hair, l.more)
             // How large one pixel of the model is here, and how much smaller a picture may be to look that far around each place.
             val one = m.now.area.w * (w / crop[2]) / Tracker.MASK
@@ -406,9 +408,11 @@ class Renderer(with: Renderer? = null) {
             return s
         }
 
+        private fun spot(l: Layer) = if (l.byColor && l.track != 0) spots(l.track) else null
+
         private fun subjects(n: Node, layers: List<Layer>): Stage? {
             if (layers.none { it.shape == Shape.SUBJECT }) return null
-            val l = layers.map { x -> if (x.shape == Shape.SUBJECT) mattes(x.subject)?.let { subject(x, it) } else null }
+            val l = layers.map { x -> if (x.shape == Shape.SUBJECT) mattes(x.subject)?.let { subject(x, it) } else spot(x)?.let { subject(x, it) } }
             return pass("subjects ${n.id}", l.filterNotNull(), l.map { it != null }) {
                 val p = shared.subjects; GL.glUseProgram(p.id)
                 for (i in 0..3) { l.getOrNull(i)?.let { texture(i, GL.GL_TEXTURE_2D, it.texture) }; p.set("uMask$i", i) }
@@ -434,7 +438,7 @@ class Renderer(with: Renderer? = null) {
                     keys[i] = s
                 } }
             }
-            return Extra(around, keys.toList(), shapes, null, subjects(n, layers))
+            return Extra(around, keys.toList(), shapes, null, subjects(n, layers), layers.withIndex().sumOf { (i, x) -> if (spot(x) != null) 1 shl i else 0 })
         }
 
         private val before get() = { id: String -> stages[id] ?: begin }
@@ -445,7 +449,7 @@ class Renderer(with: Renderer? = null) {
             if (n.outside != null && key == null) return b
             val space = recipe.spaces.getValue(n.id)
             val params = params(n.grade, space)
-            val x = (if (params.more != null) extra(n, b, params) else Extra(emptyList(), emptyList(), null, null)).let { if (n.areas.isEmpty()) it else Extra(it.around, it.keys, it.shapes, joined(n), it.subjects) }
+            val x = (if (params.more != null) extra(n, b, params) else Extra(emptyList(), emptyList(), null, null)).let { if (n.areas.isEmpty()) it else Extra(it.around, it.keys, it.shapes, joined(n), it.subjects, it.taped) }
             return pass(name, listOfNotNull(b, key) + x.all.filterNotNull(), listOf(n.grade, n.limit, n.strength, space, matte, stage, crop, key == null, x.areas == null)) { st -> node(st, b.texture, n, params, w / crop[2] / tall, crop, matte, uv(b), stage, x, key?.texture ?: 0) }
         }
 
@@ -501,8 +505,9 @@ class Renderer(with: Renderer? = null) {
         /** The result in the space that the output starts from. */
         fun finished(): Stage = run().let { if (recipe.look == Look.LOG) it else convert("out", it, recipe.end, Log.SLOG3_CINE) }
 
-        /** Where the mask [layer] of a node works. */
-        fun matte(id: String, layer: Int): Stage? = recipe.nodes.firstOrNull { it.id == id }?.let { grade(it, before(it.inputs[0]), layer, 3, "matte") }
+        /** Where the mask [layer] of a node works. For a spot it is the mask that it belongs to. */
+        fun matte(id: String, layer: Int): Stage? = recipe.nodes.firstOrNull { it.id == id }?.let { n -> val l = n.grade.layers; val i = l.getOrNull(layer)?.takeIf { it.spot != 0 }?.let { s -> l.indexOfFirst { it.has(s) } }?.takeIf { it >= 0 } ?: layer
+            grade(n, before(n.inputs[0]), i, 3, "matte") }
 
         /** Draws what [ends] need, and lets go of pictures that nothing needs any more. */
         fun draw(ends: List<Stage>) {
@@ -648,7 +653,7 @@ class Renderer(with: Renderer? = null) {
         fun read(name: String, unit: Int, s: Stage?) { set(name, unit); if (s != null) texture(unit, GL.GL_TEXTURE_2D, s.texture) }
         listOf("uBlurred", "uSharp", "uMist", "uWide").forEachIndexed { i, n -> read(n, 4 + i, x?.around?.getOrNull(i)) }
         for (i in 0..3) read("uClean$i", 8 + i, x?.keys?.getOrNull(i))
-        read("uShapes", 12, x?.shapes); set("uWarp", 13); set("uWarpLight", 14); read("uSubjects", 15, x?.subjects)
+        read("uShapes", 12, x?.shapes); set("uWarp", 13); set("uWarpLight", 14); read("uSubjects", 15, x?.subjects); set("uTaped", x?.taped ?: 0)
         if (m.hueOn) texture(13, GL.GL_TEXTURE_2D, st.nets[0])
         if (m.lightOn) texture(14, GL.GL_TEXTURE_2D, st.nets[1])
         fun four(n: String, v: List<Float>) = GL.glUniform4f(this[n], v[0], v[1], v[2], v[3])
