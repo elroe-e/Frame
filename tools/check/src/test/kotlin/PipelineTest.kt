@@ -474,6 +474,32 @@ class PipelineTest {
         var worst = 0f; for (y in 2 until 268) for (x in 2 until 478) for (c in 0..2) worst = max(worst, abs(z[(y * 480 + x) * 4 + c] - old[((1080 - 270 - 270 + y) * 1920 + 960 + x) * 4 + c])); assertEquals(0f, worst, 1.5f / 1023)
     }
 
+    /** A steadied picture is graded first and then warped. */
+    @Test fun warpsThePicture() {
+        val m = Compositor(); FfmpegSource(File(clips, "hevc422.mp4").path).use { s -> r.load(s.next()!!, std(s.info)) }
+        val g = listOf(Grade(exposure = .4f, contrast = 1.2f, saturation = 1.3f)); val all = Box(0f, 0f, 1920f, 1080f)
+        fun p(w: app.frame.motion.Warp?) = Picture(r, Recipe(serial(*g.toTypedArray())), 0, 1920, 1080, warp = w)
+        val old = draw(1920, 1080) { m.draw(listOf(p(null)), 1920 to 1080, all, 0f, true) }
+        fun worst(a: FloatArray, dx: Int, dy: Int): Float { var w = 0f; for (y in 60 until 1020 step 3) for (x in 60 until 1860 step 3) for (c in 0..2) w = max(w, abs(a[(y * 1920 + x) * 4 + c] - old[((y + dy) * 1920 + x + dx) * 4 + c])); return w }
+        assertEquals("left alone it is the same picture", 0f, worst(draw(1920, 1080) { m.draw(listOf(p(app.frame.motion.Warp.NONE)), 1920 to 1080, all, 0f, true) }, 0, 0), 1.5f / 1023)
+        // 24 pixels to the right in the camera's picture and 10 further down. This view is drawn upside down, the way screens want it.
+        val move = app.frame.motion.Warp.of(24 / 1080.0, 10 / 1080.0); val moved = draw(1920, 1080) { m.draw(listOf(p(move)), 1920 to 1080, all, 0f, true) }
+        assertEquals(0f, worst(moved, 24, -10), 1.5f / 1023); assertEquals("nothing outside the camera's picture", 0f, moved[(540 * 1920 + 1910) * 4], 0f)
+        // The same in the exporter's direction, in a stack, zoomed in, and for the scopes.
+        val e = Renderer(r); flat(e, 64, 36, 0)
+        val down = draw(1920, 1080) { m.draw(listOf(p(move)), 1920 to 1080, all, 0f, false) }; val stack = draw(1920, 1080) { m.draw(listOf(p(move), pic(e, 64, 36, o = 0f)), 1920 to 1080, all, 0f, true) }
+        for (y in 60 until 1020 step 7) for (x in 60 until 1860 step 7) for (c in 0..2) { assertEquals(moved[(y * 1920 + x) * 4 + c], down[((1079 - y) * 1920 + x) * 4 + c], 1.5f / 1023); assertEquals(moved[(y * 1920 + x) * 4 + c], stack[(y * 1920 + x) * 4 + c], 1.5f / 1023) }
+        val close = draw(480, 270) { m.draw(listOf(p(move)), 1920 to 1080, Box(-960f, -270f, 1920f, 1080f), 0f, false) }; for (y in 0 until 270 step 7) for (x in 0 until 480 step 7) assertEquals(down[((270 + y) * 1920 + 960 + x) * 4], close[(y * 480 + x) * 4], 1.5f / 1023)
+        val scope = draw(256, 144) { val l = listOf(p(move)); m.draw(l, 1920 to 1080, Box(0f, 0f, 256f, 144f), 0f, true); m.again(l, false) }; val direct = draw(256, 144) { m.draw(listOf(p(move)), 1920 to 1080, Box(0f, 0f, 256f, 144f), 0f, false) }; assertArrayEquals(direct, scope, 2f / 1023)
+        // A turn of a window and the picture's own: the place that is shown is the one that the warp names.
+        val w = app.frame.motion.Warp.of(.03, -.02, .9, .05); val o = draw(1920, 1080) { m.draw(listOf(p(w)), 1920 to 1080, all, 0f, false) }
+        val flatUp = draw(1920, 1080) { m.draw(listOf(p(null)), 1920 to 1080, all, 0f, false) }; var sum = 0.0; var n = 0
+        for (y in 200 until 900 step 9) for (x in 200 until 1700 step 9) { val u = w.x((x + .5) / 1080, (y + .5) / 1080) * 1080 - .5; val v = w.y((x + .5) / 1080, (y + .5) / 1080) * 1080 - .5; val i = u.toInt(); val j = v.toInt(); val a = (u - i).toFloat(); val b = (v - j).toFloat()
+            fun q(i: Int, j: Int) = flatUp[(j * 1920 + i) * 4 + 1]
+            sum += abs(o[(y * 1920 + x) * 4 + 1] - ((q(i, j) * (1 - a) + q(i + 1, j) * a) * (1 - b) + (q(i, j + 1) * (1 - a) + q(i + 1, j + 1) * a) * b)); n++ }
+        assertEquals(0.0, sum / n, .004)
+    }
+
     @Test fun mixesTracks() {
         fun item(id: String, start: Long, a: Long, b: Long, v: Float) = Playable(id, start, a, b, 25.0, v, "f", { error("") }, { FfmpegAudio(File(clips, "counter.mp4").path) })
         fun pcm(l: List<Playable>, end: Long, from: Long = 0): ShortArray { val o = java.io.ByteArrayOutputStream(); timelineSound(l, from, end) { o.write(it); true }

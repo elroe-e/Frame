@@ -12,11 +12,13 @@ import app.frame.gl.Program
 import app.frame.gl.Renderer
 import app.frame.gl.Shaders
 import app.frame.gl.Target
+import app.frame.motion.Grey
 import java.io.Closeable
 import java.nio.ByteBuffer
 
 /** A clip's frames with their normal look, for the mask model. Stays on the thread that made it. */
-class Frames(internal val src: FfmpegSource, private val m: Media, private val gl: Closeable = GlContext(null, false)) : Walk {
+class Frames(internal val src: FfmpegSource, private val m: Media, private val gl: Closeable = GlContext(null, false),
+    /** How many pixels the longer side has. */ longer: Int = 1280) : Walk {
     private val yuv = if (m.proxy) PROXY_YUV else cameraYuv(src.info)
     private val r = Renderer()
     private val look by lazy { Program(Shaders.CUT) }
@@ -24,7 +26,7 @@ class Frames(internal val src: FfmpegSource, private val m: Media, private val g
     private val bytes = ByteBuffer.allocateDirect(Tracker.SIZE * Tracker.SIZE * 4)
     private val raw = ByteArray(bytes.capacity())
     private val rgb = FloatArray(Tracker.SIZE * Tracker.SIZE * 3)
-    private val size = m.shape.let { (w, h) -> val k = minOf(1f, 1280f / maxOf(w, h)); (w * k).toInt() to (h * k).toInt() }
+    private val size = m.shape.let { (w, h) -> val k = minOf(1f, longer.toFloat() / maxOf(w, h)); (w * k).toInt() to (h * k).toInt() }
     override val aspect = size.first / size.second.toFloat()
     /** The upright frame at hand, and room for others while going backward. */
     private var now = target()
@@ -87,14 +89,29 @@ class Frames(internal val src: FfmpegSource, private val m: Media, private val g
         return toUs <= half
     }
 
-    /** The frame at hand to look at. */
-    fun picture(): Bitmap {
+    private val all by lazy { ByteBuffer.allocateDirect(now.width * now.height * 4) }
+    private fun read(): ByteBuffer {
         take()
         now.bind()
-        val b = ByteBuffer.allocateDirect(now.width * now.height * 4)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
-        GLES30.glReadPixels(0, 0, now.width, now.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
-        return Bitmap.createBitmap(now.width, now.height, Bitmap.Config.ARGB_8888).apply { b.rewind(); copyPixelsFromBuffer(b) }
+        all.rewind()
+        GLES30.glReadPixels(0, 0, now.width, now.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, all)
+        return all.apply { rewind() }
+    }
+
+    /** How bright the frame at hand is, from 0 to 255. */
+    fun grey(): Grey {
+        // Copied in one go, because reading a buffer byte by byte is slow on Android.
+        val n = now.width * now.height; val b = read(); if (copied.size != n * 4) copied = ByteArray(n * 4)
+        b.position(0); b.get(copied); b.position(0)
+        return Grey(now.width, now.height, FloatArray(n) { .213f * (copied[it * 4].toInt() and 255) + .715f * (copied[it * 4 + 1].toInt() and 255) + .072f * (copied[it * 4 + 2].toInt() and 255) })
+    }
+    private var copied = ByteArray(0)
+
+    /** The frame at hand to look at. */
+    fun picture(): Bitmap {
+        val b = read()
+        return Bitmap.createBitmap(now.width, now.height, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(b) }
     }
 
     override fun close() { src.close(); take(); (spare + now + small).forEach { it.release() }; r.release(); gl.close() }

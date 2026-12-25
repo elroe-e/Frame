@@ -7,6 +7,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Matrix
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Paint
@@ -72,6 +73,7 @@ import app.frame.rippleDelete
 import app.frame.swap
 import app.frame.trim
 import app.frame.visible
+import app.frame.color.Corner
 import app.frame.color.Footage
 import app.frame.color.Grade
 import app.frame.color.TEMP_RANGE
@@ -92,6 +94,8 @@ import app.frame.color.Shape
 import app.frame.color.Tool
 import app.frame.color.SLog3
 import app.frame.gl.Compositor
+import app.frame.motion.Warp
+import app.frame.motion.middle
 import app.frame.media.Export
 import app.frame.media.FfmpegSource
 import app.frame.media.Jobs
@@ -182,12 +186,19 @@ class MainActivity : Activity() {
     }
     internal val media get() = project.of(seg)
     private val grading by lazy { Grading(this) }
-    private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { f -> grading.mask(layerAt, f) }) }
+    private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { f -> grading.mask(layerAt, f = f) }) }
+    private val tracking by lazy { TrackPanel(this, grading) { layerAt } }
+    private val steady by lazy { SteadyPanel(this) }
+    internal val playing get() = player?.playing == true
+    /** The time in the file of the frame on the screen. */
+    internal fun shownUs(): Long { val s = seg ?: return 0; return preview.shownUs(s.id) ?: s.mediaTime(line.rate.floor(posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1)))) }
+    /** How many times as wide as high the clip's picture is. */
+    internal fun shapeOf() = media!!.shape.let { (w, h) -> w / h.toDouble() }
     /** The settings of the chosen node at the playhead. */
     internal val grade get() = grading.grade
     private val out get() = seg?.out ?: line.color.output
     /** What makes the picture under the playhead, whatever the switches say. */
-    internal fun recipe(): Recipe? = seg?.let { s -> media?.let { line.recipe(s, it, posUs, project::cube) } }
+    internal fun recipe(): Recipe? = seg?.let { s -> media?.let { line.recipe(s, it, posUs, project.motions::get, cube = project::cube) } }
 
     private lateinit var root: LinearLayout
     private lateinit var picture: LinearLayout
@@ -341,7 +352,7 @@ class MainActivity : Activity() {
         viewer = Viewer(this, { if (seg != null) showFull(!full) }, { x, y -> if (preview.zoom.scale > 1f) zoomTo(Zoom()) else zoomBy(3f, x, y, 0f, 0f) }, ::zoomBy).apply {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
-            shape = ShapeView(context, { l, end -> layer(end) { l } }, { f -> grading.mask(layerAt, f) }, ::picked)
+            shape = ShapeView(context, { l, end -> layer(end, true) { l } }, { f -> grading.mask(layerAt, f = f) }, ::picked)
             shape.onDot = { x, y, near -> if (player?.playing == true) setPlaying(false) else subjects.tapped(x, y, near) }
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
@@ -373,7 +384,7 @@ class MainActivity : Activity() {
         }
 
         scopes = listOf(ScopeView(this, "Parade", "Waveform", "Histogram"), ScopeView(this, "Vectorscope"))
-        tabs = listOf("Nodes", "Wheels", "Adjust", "Curves", "Warper", "Effects", "Masks", "Look", "Gallery").mapIndexed { i, s ->
+        tabs = listOf("Nodes", "Wheels", "Adjust", "Curves", "Warper", "Effects", "Masks", "Look", "Stabilize", "Gallery").mapIndexed { i, s ->
             words(s, 13f).apply {
                 gravity = Gravity.CENTER; maxLines = 1; setPadding(dp(12), 0, dp(12), 0)
                 background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, shape(-1, 0))
@@ -507,6 +518,7 @@ class MainActivity : Activity() {
             ScrollView(this).apply { addView(extras.effectsPage) },
             ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(maskBar); addView(maskPage) }) },
             ScrollView(this).apply { addView(lookPage) },
+            ScrollView(this).apply { addView(steady.page) },
             ScrollView(this).apply { addView(grading.galleryPage) },
         )
         tabPages.forEach { panel.addView(it, MATCH_PARENT, MATCH_PARENT) }
@@ -968,7 +980,7 @@ class MainActivity : Activity() {
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
         placeShape()
         shape.dots = if (l?.shape == Shape.SUBJECT) subjects.taps else emptyList()
-        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else null)
+        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else if (l != null && l.shape != Shape.NONE) tracking.key() else null)
         if (key == maskShown) return
         maskShown = key
         maskBar.removeAllViews()
@@ -980,13 +992,16 @@ class MainActivity : Activity() {
         }
         // Tapping and tracking come first, so that nothing has to be scrolled to while working on a subject.
         if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar) }
+        else if (l.shape != Shape.NONE) { section("Follow motion", maskBar); tracking.fill(maskBar) }
         section("Area", maskBar)
         options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().map { s -> Triple(s.label, l.shape == s) {
             // Seeing the mask is half the work with a subject, so it shows from the start.
             if (s == Shape.SUBJECT) showMask = true
             grading.mask(layerAt) { o -> o.shaped(s).let { if (s == Shape.SUBJECT && it.subject == 0) it.copy(subject = app.frame.Subject.newId()) else it } }
-        } }, maskBar, 3)
+        } }, maskBar, 4)
         if (l.shape.free) maskBar.addView(words("Drag corners in the picture. Double-tap the line to add one, or a corner to remove it." + if (l.shape == Shape.CURVE) " Tap a corner to see the handles that bend the line." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
+        val hint = if (l.shape != Shape.NONE && l.shape != Shape.SUBJECT) tracking.hint else null
+        if (hint != null) maskBar.addView(words(hint, 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
         section("Color key", maskBar)
         options(KeyKind.entries.map { k -> Triple(k.label, l.kind == k) { grading.mask(layerAt) { it.copy(kind = k) } } }, maskBar, 3)
         if (l.kind == KeyKind.COLORS) options(listOf(Triple("Leave out", leaveOut) { leaveOut = !leaveOut; show() }, Triple("Forget last (${l.colors.size})", false) { grading.mask(layerAt) { it.copy(colors = it.colors.dropLast(1)) } }), maskBar)
@@ -999,11 +1014,22 @@ class MainActivity : Activity() {
         ), maskBar)
     }
 
+    internal fun toTop() { (maskPage.parent.parent as ScrollView).smoothScrollTo(0, 0) }
+
     private fun placeShape() {
         val m = media ?: return
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize())
         val b = Compositor.place(m.shape, viewSize(), seg!!.fill)
-        shape.picture = android.graphics.RectF(f.left + b.x * f.width(), f.top + b.y * f.height(), f.left + (b.x + b.w) * f.width(), f.top + (b.y + b.h) * f.height())
+        val r = android.graphics.RectF(f.left + b.x * f.width(), f.top + b.y * f.height(), f.left + (b.x + b.w) * f.width(), f.top + (b.y + b.h) * f.height())
+        shape.picture = r
+        if (page != Page.COLOR || r.isEmpty) return
+        // A steadied picture is moved on the screen, and a tracked window along with what it follows.
+        val us = shownUs(); val w = shapeOf()
+        val back = project.steadied(seg!!, m)?.at(us)?.inverse() ?: Warp.NONE
+        val l = shape.layer; val along = if (l == null || l.shape == Shape.SUBJECT || tracking.motion == null) Warp.NONE else l.middle(w).let { (x, y) -> tracking.motion!!.at(us, l.use, x, y) }
+        fun onScreen(q: Warp) = Matrix().apply { setValues((Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)) * q *
+            Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)).inverse()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }) }
+        shape.place(onScreen(back), onScreen(back * along))
     }
 
     private fun zoomBy(by: Float, x: Float, y: Float, dx: Float, dy: Float) {
@@ -1086,9 +1112,19 @@ class MainActivity : Activity() {
         change(grade.copy(temp = b.first.toFloat(), tint = b.second.toFloat()), true)
     }
 
-    private fun layer(done: Boolean, f: (Layer) -> Layer) {
+    private fun layer(done: Boolean, moved: Boolean = false, f: (Layer) -> Layer) {
         val at = layerAt
-        if (at in grade.layers.indices) change(grade.copy(layers = grade.layers.mapIndexed { i, l -> if (i == at) f(l) else l }), done)
+        val old = grade.layers.getOrNull(at) ?: return
+        val new = f(old)
+        fun place(l: Layer) = listOf(l.cx, l.cy, l.rx, l.ry, l.angle, l.corners)
+        // Only the place of a tracked window has keys. Its other settings are the same all the time, unless the whole node has keys.
+        if (tracking.motion != null && grading.placesOnly) {
+            if (!moved && place(new) == place(old)) return grading.mask(at, done, f)
+            if (tracking.here) return grading.pin(at, new, tracking.anchor(), done)
+            return grading.mask(at, done) { l -> l.copy(cx = l.cx + new.cx - old.cx, cy = l.cy + new.cy - old.cy, rx = l.rx * new.rx / old.rx, ry = l.ry * new.ry / old.ry, angle = l.angle + new.angle - old.angle,
+                corners = if (l.corners.size != new.corners.size) l.corners else l.corners.mapIndexed { i, c -> val n = new.corners[i]; val o = old.corners[i]; Corner(c.x + n.x - o.x, c.y + n.y - o.y, c.hx + n.hx - o.hx, c.hy + n.hy - o.hy) }) }
+        }
+        change(grade.copy(layers = grade.layers.mapIndexed { i, l -> if (i == at) new else l }), done)
     }
 
     // ---- Grade ----
@@ -1134,10 +1170,11 @@ class MainActivity : Activity() {
             val m = project.of(s) ?: continue
             val i = m.info ?: continue
             // Fixed here, because the drawing thread reads them later.
+            val steady = project.steadied(s, m)
             val t = line; val plain = comparing || !gradeOn; val log = !transformOn
             pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
-                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }) { at ->
-                t.recipe(s, m, at, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (log) Output(Look.LOG) else r.out) }
+                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { us -> steady?.at(us) }) { at, us ->
+                t.recipe(s, m, at, project.motions::get, us, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (log) Output(Look.LOG) else r.out) }
             }
         }
         arrange()
@@ -1147,6 +1184,7 @@ class MainActivity : Activity() {
         fillControls()
         fillLook()
         fillMasks()
+        if (page == Page.COLOR && tab == STABILIZE) steady.fill()
         chosen = chosen.filterTo(LinkedHashSet()) { line[it] != null }
         sounds().firstOrNull()?.let { if (volume.value != it.volume) volume.value = it.volume }
         pictures().firstOrNull()?.let { if (opacity.value != it.opacity) opacity.value = it.opacity }
@@ -1297,6 +1335,8 @@ class MainActivity : Activity() {
         exportButton.alpha = if (e != null || canExport()) 1f else .4f
         fillDeliver()
         if (page == Page.COLOR && tab == MASKS && grade.layers.getOrNull(layerAt)?.shape == Shape.SUBJECT) { fillMasks(); subjects.tick(); preview.requestRender() }
+        if (page == Page.COLOR && tab == MASKS) { fillMasks(); tracking.tick() }
+        if (page == Page.COLOR && tab == STABILIZE) { steady.fill(); steady.tick() }
         if (page == Page.MEDIA) mediaPage.refresh()
         Jobs.message?.let { if (!isFinishing && hasWindowFocus()) { Jobs.message = null; say(it) } }
     }
@@ -1446,5 +1486,5 @@ class MainActivity : Activity() {
 
     private val CLIPS = arrayOf("video/*", "audio/*")
 
-    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7 }
+    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7; const val STABILIZE = 8 }
 }

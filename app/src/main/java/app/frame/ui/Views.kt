@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -430,6 +431,16 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     /** Where the picture is inside this view. */
     var picture = RectF()
         set(v) { field = v; invalidate() }
+    /** Where the camera's picture is on the screen when it is steadied, and where the window is that goes along with something. */
+    private var still = Matrix(); private var along = Matrix()
+    private var scale = 1f
+    fun place(picture: Matrix, window: Matrix) { if (picture == still && window == along) return; still = picture; along = window; scale = along.mapRadius(1f).coerceIn(.05f, 20f); invalidate() }
+    /** From the screen back to where the window was put, as it was when the finger came down. */
+    private val back = Matrix()
+    private fun map(m: Matrix, e: MotionEvent) = floatArrayOf(e.x, e.y).also { m.mapPoints(it) }.let { it[0] to it[1] }
+    private fun inverse(m: Matrix) = Matrix().also { m.invert(it) }
+    /** A length on the screen in the window's own size. */
+    private val s1 get() = d / scale
     var picking = false
         set(v) { field = v; invalidate() }
     /** The taps that mark a subject in this frame, and what a new one does. It gets the place and how near a dot a finger still touches it, all in shares of the picture. */
@@ -446,12 +457,13 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDoubleTap(e: MotionEvent): Boolean {
             val l = layer?.takeIf { it.shape.free } ?: return false
-            val i = near(l, e.x, e.y)
+            val i = near(l, map(back, e).first, map(back, e).second)
             grab = 0; corner = -1
+            val (ex, ey) = map(back, e)
             if (i >= 0) onCorners { it.cut(i) } else {
                 // Between the two corners whose line is closest.
                 val o = l.outline().map { place(l, it.first * l.rx, it.second * l.ry) }; val each = o.size / l.corners.size
-                val k = o.indices.minBy { k -> val a = o[k]; val b = o[(k + 1) % o.size]; val vx = b.first - a.first; val vy = b.second - a.second; val t = (((e.x - a.first) * vx + (e.y - a.second) * vy) / (vx * vx + vy * vy).coerceAtLeast(1f)).coerceIn(0f, 1f); hypot(a.first + t * vx - e.x, a.second + t * vy - e.y) }
+                val k = o.indices.minBy { k -> val a = o[k]; val b = o[(k + 1) % o.size]; val vx = b.first - a.first; val vy = b.second - a.second; val t = (((ex - a.first) * vx + (ey - a.second) * vy) / (vx * vx + vy * vy).coerceAtLeast(1f)).coerceIn(0f, 1f); hypot(a.first + t * vx - ex, a.second + t * vy - ey) }
                 onCorners { it.split(k / each) }
             }
             return true
@@ -459,7 +471,7 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     })
 
     private fun spot(l: Layer, i: Int, hand: Int = 0): Pair<Float, Float> = l.corners[i].let { place(l, (it.x + hand * it.hx) * l.rx, (it.y + hand * it.hy) * l.ry) }
-    private fun near(l: Layer, x: Float, y: Float): Int = l.corners.indices.minByOrNull { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } }?.takeIf { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } < 22 * d } ?: -1
+    private fun near(l: Layer, x: Float, y: Float): Int = l.corners.indices.minByOrNull { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } }?.takeIf { spot(l, it).let { p -> hypot(p.first - x, p.second - y) } < 22 * s1 } ?: -1
     private var from = Layer()
     private var downX = 0f; private var downY = 0f
 
@@ -478,6 +490,8 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         val l = layer ?: return
         if (l.shape == Shape.NONE || picture.isEmpty) return
         c.save(); c.clipRect(0, 0, width, height)
+        c.concat(if (l.shape == Shape.SUBJECT) still else along)
+        val d = if (l.shape == Shape.SUBJECT) d else s1
         if (l.shape == Shape.SUBJECT) {
             for (t in dots) {
                 val x = picture.left + t.x * picture.width(); val y = picture.top + t.y * picture.height()
@@ -516,28 +530,31 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (picking) {
-            if (e.actionMasked == MotionEvent.ACTION_UP && picture.contains(e.x, e.y)) onPick((e.x - picture.left) / picture.width(), (e.y - picture.top) / picture.height())
+            val (x, y) = map(inverse(still), e)
+            if (e.actionMasked == MotionEvent.ACTION_UP && picture.contains(x, y)) onPick((x - picture.left) / picture.width(), (y - picture.top) / picture.height())
             return true
         }
         val l = layer ?: return false
         if (l.shape == Shape.NONE || picture.isEmpty) return false
         if (l.shape == Shape.SUBJECT) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN) { downX = e.x; downY = e.y }
-            if (e.actionMasked == MotionEvent.ACTION_UP && hypot(e.x - downX, e.y - downY) < 14 * d && picture.contains(e.x, e.y)) onDot((e.x - picture.left) / picture.width(), (e.y - picture.top) / picture.height(), 18 * d / picture.width() to 18 * d / picture.height())
+            if (e.actionMasked == MotionEvent.ACTION_UP && hypot(e.x - downX, e.y - downY) < 14 * d) { val (x, y) = map(inverse(still), e); if (picture.contains(x, y)) onDot((x - picture.left) / picture.width(), (y - picture.top) / picture.height(), 18 * d / picture.width() to 18 * d / picture.height()) }
             return true
         }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) back.set(inverse(along))
+        val (ex, ey) = map(back, e); val d = s1
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downX = e.x; downY = e.y; from = l
+                downX = ex; downY = ey; from = l
                 if (l.shape.free) {
                     // Handles lie on top of corners, and only one corner shows them.
-                    val hand = if (l.shape == Shape.CURVE && corner in l.corners.indices) listOf(1, -1).firstOrNull { h -> spot(l, corner, h).let { p -> hypot(p.first - e.x, p.second - e.y) } < 20 * d } else null
-                    if (hand != null) grab = 10 * hand else { val i = near(l, e.x, e.y); grab = if (i >= 0) 5 else 1; corner = i }
+                    val hand = if (l.shape == Shape.CURVE && corner in l.corners.indices) listOf(1, -1).firstOrNull { h -> spot(l, corner, h).let { p -> hypot(p.first - ex, p.second - ey) } < 20 * d } else null
+                    if (hand != null) grab = 10 * hand else { val i = near(l, ex, ey); grab = if (i >= 0) 5 else 1; corner = i }
                     invalidate(); taps.onTouchEvent(e); return true
                 }
                 val hs = handles(l)
-                val i = hs.indices.minByOrNull { k -> place(l, hs[k].first, hs[k].second).let { hypot(it.first - e.x, it.second - e.y) } }!!
-                val near = place(l, hs[i].first, hs[i].second).let { hypot(it.first - e.x, it.second - e.y) } < 26 * d
+                val i = hs.indices.minByOrNull { k -> place(l, hs[k].first, hs[k].second).let { hypot(it.first - ex, it.second - ey) } }!!
+                val near = place(l, hs[i].first, hs[i].second).let { hypot(it.first - ex, it.second - ey) } < 26 * d
                 grab = if (!near) 1 else if (hs[i].first != 0f) 2 else 3
             }
             // A second finger arrived to zoom: take back what the first one moved.
@@ -545,7 +562,7 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                 if (l.shape.free) { taps.onTouchEvent(e); if (grab == 0) return true }
                 val h = picture.height()
-                val dx = (e.x - downX) / h; val dy = (e.y - downY) / h
+                val dx = (ex - downX) / h; val dy = (ey - downY) / h
                 val s = sin(from.angle * 2 * PI.toFloat()); val k = cos(from.angle * 2 * PI.toFloat())
                 val n = when (grab) {
                     1 -> from.copy(cx = (from.cx + dx * h / picture.width()).coerceIn(-.2f, 1.2f), cy = (from.cy + dy).coerceIn(-.2f, 1.2f))

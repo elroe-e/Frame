@@ -81,8 +81,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(8, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 9)) }
+        val j = d.toJson(); assertEquals(9, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 10)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -160,6 +160,29 @@ class DocumentTest {
         val n = d.segments[0].nodes[0]; assertEquals(want, n.gradeAt(0).layers); assertEquals(.2f, n.grade.more.boost); assertTrue(d.media.single().subjects.isEmpty() && d.media.single().rating == 3)
         val half = n.gradeAt(500_000).layers; assertEquals(.65f, half[0].cx, 1e-5f); assertEquals(.6f, half[1].cx, 1e-5f); assertEquals(want[1].colors, half[1].colors); assertEquals(6, half[1].corners.size); assertEquals(0 to 1f, half[1].subject to half[1].refine)
         assertEquals(listOf(Borrow("1", Join.CUT)), d.segments[0].nodes[1].areas); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A project that version 0.8 itself wrote. Windows could not follow anything yet. */
+    @Test fun opensVersion08Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-8.json")!!.readText())); check(d, "0.8")
+        val n = d.segments[0].nodes[0]; val a = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, exposure = 1f)
+        val b = Layer(key = true, kind = KeyKind.COLORS, colors = listOf(Tapped(.1f, .2f, .3f))).shaped(Shape.POLYGON); assertEquals(listOf(a, b, Layer(cx = .3f)), n.gradeAt(0).layers)
+        val half = n.gradeAt(500_000).layers; assertEquals(.4f, half[0].soften, 1e-5f); assertEquals(1234567, half[0].subject); assertEquals(.6f, half[1].cx, 1e-5f); assertEquals(6, half[1].corners.size); assertEquals(b.colors, half[1].colors); assertEquals(.4f, half[2].cx, 1e-5f)
+        assertTrue(half.all { it.track == 0 && it.use == app.frame.motion.Motion.FLAT }); assertNull(d.segments[0].steady); assertEquals("base-x", d.media.single().subjects.single().marks.single().base); assertEquals(setOf(0), d.tracks())
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun tracksSurviveSaving() {
+        val s = start.segments[0]; val x = app.frame.motion.Steady(77, app.frame.motion.Calm.LEAN, 2f, .5f, 1.1f, true, false); val big = 0xfffffe
+        for (corners in 0..5) for (colors in 0..3) { val l = Layer(track = big, use = 21, corners = List(corners) { Corner(it.toFloat(), 1f) }, colors = List(colors) { Tapped(.1f, .2f, .3f) }); assertEquals(l, Layer.of(l.numbers())) }
+        val l = Layer(track = big, use = 5); val n = Node("1", Grade(layers = listOf(Layer(), l))).pinned(1, l.copy(cx = .9f), 100_000, 0); assertEquals(setOf("mask1"), n.keys.keys)
+        val half = n.gradeAt(50_000).layers[1]; assertEquals(.7f, half.cx, 1e-5f); assertEquals(big, half.track); assertEquals(5, half.use); assertEquals(.5f, n.gradeAt(0).layers[1].cx); assertEquals(.9f, n.gradeAt(900_000).layers[1].cx)
+        val d = start.withTimeline(start.timeline.change(s.id) { it.copy(nodes = listOf(n), steady = x) }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(setOf(0, 77, big), d.tracks())
+        assertEquals("the track stays wherever the clip's grade is kept", setOf(0, big), d.newVersion(s.id, "x", true, "v").let { it.withTimeline(it.timeline.change(s.id) { q -> q.copy(nodes = emptyList(), steady = null) }) }.tracks())
+        // A window goes along with its clip's movement only.
+        val m = start[s.media]!!; val w = m.shape.let { (a, b) -> a / b.toDouble() }; val t = d.timeline.change(s.id) { it.copy(nodes = listOf(Node("1", Grade(layers = listOf(Layer(track = 5)))))) }; val q = t[s.id]!!
+        fun at(id: String) = t.recipe(q, m, 0, { k -> if (k == 5) app.frame.motion.Motion(id, longArrayOf(0, 40_000), listOf(app.frame.motion.Warp.NONE, app.frame.motion.Warp.of(.1, .2))) else null }, 40_000) { null }.nodes[0].grade.layers[0]
+        assertEquals(.7f, at(m.id).cy, 1e-5f); assertEquals(.5 + .1 / w, at(m.id).cx.toDouble(), 1e-5); assertEquals(.5f, at("other").cy)
     }
 
     @Test fun subjectsSurviveSaving() {

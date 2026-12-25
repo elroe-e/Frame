@@ -4,7 +4,9 @@ import app.frame.ai.Tap
 import app.frame.color.Footage
 import app.frame.color.Grade
 import app.frame.color.Levels
+import app.frame.color.Layer
 import app.frame.color.Look
+import app.frame.color.Shape
 import app.frame.color.Log
 import app.frame.color.Cube
 import app.frame.color.Management
@@ -13,6 +15,11 @@ import app.frame.color.Output
 import app.frame.color.Recipe
 import app.frame.color.chain
 import app.frame.media.VideoInfo
+import app.frame.motion.Calm
+import app.frame.motion.Motion
+import app.frame.motion.Steady
+import app.frame.motion.middle
+import app.frame.motion.moved
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -96,6 +103,8 @@ data class Segment(
     val shared: Boolean = false,
     /** The timeline's [Group] this piece is in. */
     val group: String? = null,
+    /** Takes the shaking out of the picture. */
+    val steady: Steady? = null,
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
@@ -168,13 +177,19 @@ data class Timeline(
     fun map(f: (Segment) -> Segment) = copy(lanes = lanes.map { l -> l.copy(items = l.items.map(f)) })
     fun change(id: String?, f: (Segment) -> Segment) = map { if (it.id == id) f(it) else it }
 
-    /** Everything that makes the picture of a piece at one moment of the timeline. */
-    fun recipe(s: Segment, m: Media, us: Long, cube: (String) -> Cube?): Recipe {
+    /**
+     * Everything that makes the picture of a piece at one moment of the timeline. [shown] is the time in the file of the frame
+     * that is there, where windows find their place in a [motion].
+     */
+    fun recipe(s: Segment, m: Media, us: Long, motion: (Int) -> Motion? = { null }, shown: Long = s.mediaTime(us), cube: (String) -> Cube?): Recipe {
         val g = groups.firstOrNull { it.id == s.group }
         val t = s.mediaTime(us)
         val out = s.out ?: color.output
-        val nodes = if (g == null && nodes.isEmpty()) s.nodes.map { it.at(t) }
-            else chain("pre" to (g?.pre ?: emptyList()), "" to s.nodes.map { it.at(t) }, "post" to (g?.post ?: emptyList()), "all" to nodes.map { it.at(us) })
+        val aspect = m.shape.let { (w, h) -> w / h.toDouble() }
+        fun follow(l: Layer): Layer = motion(l.track)?.takeIf { it.media == m.id && l.shape != Shape.SUBJECT }?.let { x -> l.middle(aspect).let { (u, v) -> l.moved(x.at(shown, l.use, u, v), aspect) } } ?: l
+        val own = s.nodes.map { it.at(t) }.map { n -> if (n.grade.layers.none { it.track != 0 }) n else n.copy(grade = n.grade.copy(layers = n.grade.layers.map(::follow))) }
+        val nodes = if (g == null && nodes.isEmpty()) own
+            else chain("pre" to (g?.pre ?: emptyList()), "" to own, "post" to (g?.post ?: emptyList()), "all" to nodes.map { it.at(us) })
         return Recipe(nodes, m.footage, out, if (out.look == Look.LUT) cube(out.lut) else null, color.working)
     }
 
@@ -252,6 +267,11 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             if (it.shared && it.media == s.media && it.version == version) it.copy(shared = false, version = null, versions = emptyList()) else it } })
     }
     fun without(id: String) = copy(media = media.filter { it.id != id })
+    /** The movements that anything here still goes by. */
+    fun tracks(): Set<Int> {
+        val nodes = timelines.flatMap { t -> t.nodes + t.groups.flatMap { it.pre + it.post } + t.items.flatMap { s -> s.nodes + s.versions.flatMap { it.nodes } } } + media.flatMap { m -> m.grades.flatMap { it.nodes } } + stills.flatMap { it.nodes }
+        return (nodes.flatMap { n -> n.layers().map { it.track } } + timelines.flatMap { t -> t.items.mapNotNull { it.steady?.track } }).toSet()
+    }
     fun used() = timelines.flatMap { t -> t.items.map { it.media } }.toSet()
 
     /** Clips waiting for a place get it once their length is known. Whatever points to a forgotten file or bin goes. */
@@ -292,11 +312,12 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     JSONObject().put("id", it.id).put("media", it.media).put("start", it.startUs).put("in", it.inUs).put("out", it.outUs).put("volume", it.volume.toDouble())
                         .put("link", it.link).put("on", it.on).put("opacity", it.opacity.toDouble()).put("blend", it.blend.name).put("fill", it.fill)
                         .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group)
+                        .put("steady", it.steady?.let { x -> JSONObject().put("track", x.track).put("how", x.how.name).put("smooth", x.smooth.toDouble()).put("strength", x.strength.toDouble()).put("zoom", x.zoom.toDouble()).put("lock", x.lock).put("on", x.on) })
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 8
+        const val VERSION = 9
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -336,7 +357,8 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     if (version >= 6) graph(nodes) else nodes.map { n -> n }.let { l -> l.mapIndexed { i, n -> Node(n.getString("id"), Grade.fromJson(n.getJSONObject("grade")), listOf(if (i == 0) Node.START else l[i - 1].getString("id"))) } }, it.getDouble("volume").toFloat(),
                     it.optLong("start"), it.optString("link").ifEmpty { null }, it.optBoolean("on", true), it.optDouble("opacity", 1.0).toFloat(), Blend.valueOf(it.optString("blend", "NORMAL")), it.optBoolean("fill"),
                     if (version >= 6) it.optJSONObject("output")?.let(Output::fromJson) else output(nodes.getJSONObject(nodes.length() - 1).getJSONObject("grade"), version),
-                    versions(it.optJSONArray("versions")), it.optString("version").ifEmpty { null }, it.optBoolean("shared"), it.optString("group").ifEmpty { null })
+                    versions(it.optJSONArray("versions")), it.optString("version").ifEmpty { null }, it.optBoolean("shared"), it.optString("group").ifEmpty { null },
+                    it.optJSONObject("steady")?.let { x -> Steady(x.getInt("track"), Calm.valueOf(x.getString("how")), x.getDouble("smooth").toFloat(), x.getDouble("strength").toFloat(), x.getDouble("zoom").toFloat(), x.getBoolean("lock"), x.getBoolean("on")) })
             }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),

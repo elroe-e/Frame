@@ -64,7 +64,7 @@ val FLAT = Curve(List(6) { (it / 6f + 1 / 24f) to .5f })
 
 /** What happens after the last node. [FILMIC] is the Rec.709 output of versions before 0.5.2. The order is the shader's. */
 enum class Look { FILMIC, LOG, LUT, REC709 }
-enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve"),
+enum class Shape(val label: String) { NONE("Everything"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve"),
     /** A person or thing that the mask follows. */
     SUBJECT("Subject");
     /** Drawn from points instead of a formula. */
@@ -98,13 +98,15 @@ data class Layer(
     val reach: Float = .3f, val colors: List<Tapped> = emptyList(), val corners: List<Corner> = emptyList(),
     /** Which of the clip's subjects a mask of that kind follows, how closely it keeps to the edges in the picture, growing or shrinking, softening, and how much of a flicker is taken away. */
     val subject: Int = 0, val refine: Float = 1f, val swell: Float = 0f, val soften: Float = 0f, val steady: Float = 0f,
+    /** The movement that the window goes along with, or 0, and which parts of it. The window's place is then the one it had where that started. */
+    val track: Int = 0, val use: Int = app.frame.motion.Motion.FLAT,
 ) {
     /** The key needs passes of its own. */
     val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
 
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
         angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
-        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady,
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(),
         *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
 
     /** The outline of a free shape as short straight lines, in the shape's own units. */
@@ -144,10 +146,11 @@ data class Layer(
             val l = Layer(n[0] > 0, n[1], n[2], n[3], n[4], n[5], n[6], n[7], Shape.entries[n[8].toInt()], n[9], n[10], n[11], n[12],
                 n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
             if (n.size < 38) return l
-            // From project format 8 there are five more numbers in front of the colors and corners, which are four each.
-            val new = n.size % 4 == 3
-            val rest = n.drop(if (new) 43 else 38); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
-            return (if (new) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+            // Colors and corners are four numbers each, so what is left over tells how many come in front of them: 38 in
+            // project format 7, 43 in format 8 and 45 since.
+            val front = when (n.size % 4) { 2 -> 38; 3 -> 43; else -> 45 }
+            val rest = n.drop(front); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
+            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
                 colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
         }
     }

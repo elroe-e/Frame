@@ -50,7 +50,16 @@ internal class Grading(private val a: MainActivity) {
     fun change(g: Grade, done: Boolean) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.changed(g, timeUs, canKey && it.keys.isNotEmpty()) }, done) else a.toast("Choose a grade node first. This one is a ${node.tool.label.lowercase()} node.") }
 
     /** Changes one of the node's masks at all of its keyframes. */
-    fun mask(i: Int, f: (Layer) -> Layer) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.mask(i, f) }) }
+    fun mask(i: Int, done: Boolean = true, f: (Layer) -> Layer) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.mask(i, f) }, done) }
+
+    /** Puts a mask that goes along with something right in this frame. */
+    fun pin(i: Int, l: Layer, from: Long, done: Boolean) = put(nodes.change(node.id) { it.pinned(i, l, timeUs, from) }, done)
+
+    /** Makes a mask the same at all times. */
+    fun free(i: Int, l: Layer) = put(nodes.change(node.id) { n -> n.copy(grade = n.grade.copy(layers = n.gradeAt(timeUs).layers.mapIndexed { k, o -> if (k == i) l else o }), keys = n.keys - "mask$i") })
+
+    /** Nothing in this node has keys but the places of its masks. */
+    val placesOnly get() = node.keys.keys.all { it.startsWith("mask") }
 
     private fun display(l: List<Node>) = l.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY }
 

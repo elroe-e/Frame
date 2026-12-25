@@ -8,6 +8,8 @@ import app.frame.ai.Mattes
 import app.frame.color.Cube
 import app.frame.color.Shape
 import app.frame.media.cameraYuv
+import app.frame.motion.Motions
+import app.frame.motion.Steadied
 import app.frame.media.FfmpegAudio
 import app.frame.media.Playable
 import org.json.JSONObject
@@ -17,6 +19,8 @@ import java.util.concurrent.Executors
 /** The one open project. Every change is saved at once, on its own thread. */
 class Project private constructor(private val dir: File, private val app: Context) {
     val mattes = Mattes(File(dir, "mattes"))
+    /** How windows and cameras move. */
+    val motions = Motions(File(dir, "motions"))
     private val file = AtomicFile(File(dir, "project.json"))
     private val backup = File(dir, "project-backup.json")
     private val listeners = LinkedHashSet<() -> Unit>()
@@ -41,6 +45,7 @@ class Project private constructor(private val dir: File, private val app: Contex
             dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used || it.name.endsWith(".strip.jpg")) it.delete() } // .strip.jpg is from 0.4
             File(dir, "stills").listFiles { f -> d.stills.none { it.id == f.name.substringBefore('.') } }?.forEach { it.delete() }
             mattes.tidy(d.media)
+            motions.tidy(d.tracks())
             // A proxy that is gone, for example after going back to a backup, is made again.
             history.now = d.copy(media = d.media.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
             doc = history.now
@@ -123,6 +128,27 @@ class Project private constructor(private val dir: File, private val app: Contex
 
     /** Where the clip's subjects are in the frame at [us] of its file. */
     fun matte(m: Media, subject: Int, us: Long): Mattes.Three? { val s = m.subjects.firstOrNull { it.id == subject } ?: return null; return mattes.three(s, us, m.info?.fps ?: return null) }
+
+    private val calm = object : LinkedHashMap<Any, Steadied>(16, .75f, true) { override fun removeEldestEntry(e: Map.Entry<Any, Steadied>) = size > 24 }
+    private val working = HashSet<Any>()
+    private val latest = HashMap<String, Steadied>()
+    private val helper = Executors.newSingleThreadExecutor()
+
+    /**
+     * How the picture of a piece is steadied, or null if it is not. That takes a moment to work out for a long piece: with [wait]
+     * this returns once it is done, and otherwise it gives what was there before and tells the listeners later.
+     */
+    fun steadied(s: Segment, m: Media, wait: Boolean = false): Steadied? {
+        val x = s.steady?.takeIf { it.on && it.track != 0 } ?: return null
+        val key = listOf(x, s.inUs, s.outUs, m.shape)
+        synchronized(calm) { calm[key]?.let { latest[s.id] = it; return it } }
+        fun make(): Steadied? = motions[x.track]?.takeIf { it.media == m.id && it.move.isNotEmpty() }?.let { motion -> Steadied.of(motion, x, s.inUs, s.outUs, m.shape.let { (w, h) -> w / h.toDouble() }).also { r -> synchronized(calm) { calm[key] = r; latest[s.id] = r; working.remove(key) } } }
+        if (wait) return make()
+        synchronized(calm) {
+            if (working.add(key)) helper.execute { runCatching { make() }; main.post { listeners.toList().forEach { it() } } }
+            return latest[s.id]
+        }
+    }
 
     /** What masks on a timeline follow but nobody followed yet, or only in part: the piece and the subject. */
     fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = t.video.filter { it.on }.flatMap { l -> l.items }.filter { it.on }.flatMap { s ->

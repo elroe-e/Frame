@@ -315,7 +315,7 @@ fun Timeline.near(us: Long, reach: Long, without: Set<String>, playhead: Long): 
 
 /** Whether a piece hides everything under it. */
 fun Document.covers(s: Segment, t: Timeline = timeline): Boolean {
-    if (s.opacity < 1f || s.blend != Blend.NORMAL) return false
+    if (s.opacity < 1f || s.blend != Blend.NORMAL || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
     val (w, h) = get(s.media)?.shape ?: return false
     return s.fill || kotlin.math.abs(w.toDouble() * t.height / h / t.width - 1) < .002
 }

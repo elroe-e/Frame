@@ -50,6 +50,9 @@ data class Node(
     /** Nodes whose areas this one needs. */
     val needs get() = listOfNotNull(outside) + areas.map { it.id }
 
+    /** Its masks, also as they are at each key. */
+    fun layers() = grade.layers + keys.filterKeys { it.startsWith("mask") }.values.flatMap { a -> a.keys.map { Layer.of(it.value.toFloatArray()) } }
+
     /** The settings at one moment. */
     fun gradeAt(us: Long) = keys.entries.fold(grade) { g, (n, a) -> Param[n]?.set?.invoke(g, a.at(us)) ?: g }
     fun at(us: Long) = if (keys.isEmpty()) this else copy(grade = gradeAt(us), keys = emptyMap())
@@ -83,6 +86,13 @@ data class Node(
     /** Changes the mask [i] at all times, for what cannot change gradually such as its kind or the number of its corners. */
     fun mask(i: Int, f: (Layer) -> Layer) = copy(grade = grade.copy(layers = grade.layers.mapIndexed { k, l -> if (k == i) f(l) else l }),
         keys = keys.mapValues { (n, a) -> if (n == "mask$i") a.each { v -> f(Layer.of(v.toFloatArray())).numbers().toList() } else a })
+
+    /** Puts the mask [i] right at [us], while at [from] it stays as it was. In between it goes gradually from one to the other. */
+    fun pinned(i: Int, l: Layer, us: Long, from: Long): Node {
+        val g = gradeAt(us); val was = g.layers.getOrNull(i) ?: return this
+        val n = if ("mask$i" in keys || us == from) this else copy(keys = keys + ("mask$i" to Anim(listOf(Key(from, was.numbers().toList())))))
+        return n.changed(g.copy(layers = g.layers.mapIndexed { k, o -> if (k == i) l else o }), us)
+    }
 
     /** A key at [us] for every setting as it is there. */
     fun keyed(us: Long, ease: Ease? = null): Node { val g = gradeAt(us)

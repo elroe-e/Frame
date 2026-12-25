@@ -25,14 +25,16 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
- * How to draw one piece of the timeline. [recipe] gives its colors at a time of the timeline, and [timeOf] says which time a
+ * How to draw one piece of the timeline. [recipe] gives its colors at a time of the timeline, for the frame at a time of the file, and [timeOf] says which time a
  * moment of its file stands for.
  */
 class PieceView(
     val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
     val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long,
     /** Where a subject is in the frame at a time of the file. */
-    val matte: (Int, Long) -> app.frame.ai.Mattes.Three?, val recipe: (Long) -> Recipe,
+    val matte: (Int, Long) -> app.frame.ai.Mattes.Three?,
+    /** How the frame at a time of the file is steadied. */
+    val warp: (Long) -> app.frame.motion.Warp?, val recipe: (Long, Long) -> Recipe,
 )
 
 enum class Wipe(val label: String) { SIDE("Wipe sideways"), DOWN("Wipe down"), SPLIT("Side by side") }
@@ -161,7 +163,7 @@ class Preview(
     /** The moment of the file whose frame is on the screen for a piece. */
     fun shownUs(piece: String): Long? = slotOf(piece)?.mediaUs
 
-    private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs))
+    private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs), s.mediaUs)
 
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
     fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
@@ -258,7 +260,7 @@ class Preview(
         if (!take(s, p, close)) return@mapNotNull null
         s.r!!.mattes = { p.matte(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
-        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null)
+        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs))
     }
 
     /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */

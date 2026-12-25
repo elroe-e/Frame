@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9
+- Windows that follow motion: on the Color page, open Masks, put an oval, box, polygon or curve around something and tap Track. The window goes along with it, forward and back from that frame.
+- Choose what it goes along with: left and right, up and down, zoom, turn and perspective. This can be changed after tracking.
+- Where a track ends because the thing was covered or gone, go there, move the window back onto its place and track on. Moving the window changes the whole track, or only from there on.
+- A gradient follows the movement of the whole picture.
+- New Stabilize tab on the Color page: takes the shaking out of a handheld shot, by position, also zoom and turn, or also tilt. Smoothness, strength and the most the picture may be enlarged have sliders, and Hold the camera still locks the view.
+- With the usual settings no black edges show. Frame enlarges the picture only as much as a clip needs, up to 25%, and says how much that is.
+- Masks and tracks stay on their subject in a steadied picture, and exports match the preview.
+- The areas of a mask take two rows instead of three, and Whole picture is now called Everything.
+- Not in this version: the phone's own motion sensor data for steadying Samsung clips, and an AI fallback when a window is lost. For people who turn around or are often covered, a Subject mask holds better.
+- Project format 9. Older projects open with the same picture.
+
 ## 0.8
 - Subject masks: on the Color page, open Masks, add a mask and choose Subject. Tap a person or thing, and the mask follows it through the clip, forward and back from the frame you tapped.
 - Up to eight taps on one frame: add what is still missing, such as hair or hands, or switch to Not this and tap what does not belong. Tap a dot to take it away.

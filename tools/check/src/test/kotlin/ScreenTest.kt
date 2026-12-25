@@ -4,6 +4,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import app.frame.covers
 import app.frame.Document
 import app.frame.Media
 import app.frame.Segment
@@ -575,5 +576,57 @@ class ScreenTest {
             service.destroy(); app.frame.ai.Subjects.release()
         }
         @Suppress("UNCHECKED_CAST") app.frame.ai.Subjects.run { known = was[0] as () -> Boolean; ready = was[1] as (android.content.Context) -> Boolean; open = was[2] as (android.content.Context) -> app.frame.ai.Subjects.Brain; look = was[3] as (Project, Media) -> app.frame.ai.Walk }
+    }
+
+    /** The disc of [MotionTest] wanders to the right and is hidden from frame 50 on. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun windowsThatFollowAndSteadyClips() {
+        val was = app.frame.motion.Watch.look
+        fun front(n: Int) = app.frame.motion.Warp.of(.004 * n, 0.0)
+        fun hand(n: Int) = app.frame.motion.Warp.of(.01 * sin(n * 1.7), .008 * sin(n * 2.3))
+        var shaky = false; var gone = 50
+        app.frame.motion.Watch.look = { _, _ -> MotionTest.Film(75) { n -> if (shaky) MotionTest.frame(hand(n), null, n) else MotionTest.frame(app.frame.motion.Warp.NONE, if (n < gone) front(n) else null, n) } }
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a)
+            fun words() = all(a.window.decorView).filterIsInstance<TextView>().filter { it.isShown }.joinToString("\n") { it.text }
+            fun until(what: String, f: () -> Boolean) { val t = System.currentTimeMillis(); while (!f() && System.currentTimeMillis() - t < 20_000) { Thread.sleep(10); idle() }; assertTrue(what + "\n" + words(), f()) }
+            fun press(s: String) { all(a.window.decorView).first { it is TextView && it.isShown && it.text == s }.performClick(); idle() }
+            fun go(us: Long) { MainActivity::class.java.getDeclaredMethod(MainActivity::class.java.declaredMethods.first { it.name.startsWith("seekTo") }.name, Long::class.java).apply { isAccessible = true }.invoke(a, us); idle() }
+            fun layer() = p.segments[0].nodes[0].gradeAt(0).layers[0]
+            val v = all(a.window.decorView).filterIsInstance<ShapeView>().single()
+            fun window(us: Long) = p.document.timeline.recipe(p.segments[0], p.media[0], us, p.motions::get) { null }.nodes[0].grade.layers[0]
+            fun shownAt(l: Layer) = v.picture.left + l.cx * v.picture.width() to v.picture.top + l.cy * v.picture.height()
+            press("Masks"); press("+ Mask")
+            p.change { d -> d.withTimeline(d.timeline.change(p.segments[0].id) { q -> q.copy(nodes = q.nodes.map { n -> n.mask(0) { it.copy(rx = .17f, ry = .17f) } }) }) }; idle()
+            // Onto the disc, which is at .8 of the height from the left,.
+            val r = v.picture; drag(v, r.centerX(), r.centerY(), r.left + .8f * r.height(), r.centerY()); idle(); assertEquals(.45f, layer().cx, .01f)
+            shot(a, "track-new"); press("Track"); val service = Robolectric.buildService(JobService::class.java).create(); assertTrue(words(), "Waiting for other work" in words() && "Stop" in words()); shot(a, "track-waiting")
+            service.get().onStartCommand(null, 0, 1); until("progress") { Regex("Tracking, [1-9]").containsMatchIn(words()) }; until("tracked") { "Not tracked after" in words() }; shot(a, "track-lost")
+            assertTrue(words(), "after 2.0 s" in words()); assertEquals(layer().cx + .004f * 25 * 9 / 16, window(1_000_000).cx, .003f)
+            // The outline goes along, and a drag moves the whole track.
+            go(1_000_000); val before = layer(); val (x, y) = shownAt(window(1_000_000)); drag(v, x, y, x, y + 20); idle(); assertEquals(before.cy + 20 / r.height(), layer().cy, .002f); assertEquals(before.cx, layer().cx, .002f); assertTrue(p.segments[0].nodes[0].keys.isEmpty())
+            find(a, "Undo").performClick(); idle(); assertEquals(before, layer())
+            // Where it ends, the window is put back in place, which leaves the tracked part alone, and tracked on.
+            press("Go to where it ends"); assertTrue(a.window.decorView.let { "From here on" in words() }); shot(a, "track-end"); val end = window(2_000_000); val (ex, ey) = shownAt(end); drag(v, ex, ey, ex + r.height() * .03f, ey); idle()
+            assertEquals(end.cx + .03f * 9 / 16, window(2_000_000).cx, .003f); assertEquals(before.cx + .004f * 25 * 9 / 16, window(1_000_000).cx, .003f); assertEquals(setOf("mask0"), p.segments[0].nodes[0].keys.keys)
+            // Its other settings stay the same all the time.
+            all(a.window.decorView).filterIsInstance<Slider>().first { it.isShown && it.contentDescription.startsWith("Exposure") }.let { q -> drag(q, q.width * .5f, q.height * .7f, q.width * .7f, q.height * .7f) }; idle(); val e = window(0).exposure; assertTrue("$e", e > .3f); assertEquals(e, window(2_900_000).exposure)
+            gone = 99; tab(a, "Track on from here"); idle(); service.get().onStartCommand(null, 0, 2); until("tracked on") { "Goes along through the whole clip." in words() }; shot(a, "track-whole")
+            assertEquals("along with the disc again", window(2_000_000).cx + .004f * 22 * 9 / 16, window(2_900_000).cx, .004f); assertEquals(before.cx + .004f * 25 * 9 / 16, window(1_000_000).cx, .003f)
+            press("Left, right"); assertEquals(app.frame.motion.Motion.FLAT and 1.inv(), layer().use); assertEquals(window(0).cx, window(1_000_000).cx, .001f); press("Perspective"); assertTrue(window(1_000_000).shape in listOf(Shape.ELLIPSE, Shape.CURVE)); press("Perspective"); press("Left, right")
+            val here = window(2_000_000); go(2_000_000); press("Stop following"); assertEquals(0, layer().track); assertEquals(here.cx, window(0).cx, .002f); find(a, "Undo").performClick(); idle(); assertTrue(layer().track != 0)
+            val saved = p.document; assertEquals(saved, Document.fromJson(org.json.JSONObject(saved.toJson().toString())))
+            // The stabilizer.
+            shaky = true; press("Stabilize"); shot(a, "steady-new"); press("Stabilize this clip"); service.get().onStartCommand(null, 0, 3); until("steadied") { "Enlarged by" in words() }; shot(a, "steady-done")
+            val s = p.segments[0]; val w = p.steadied(s, p.media[0], true)!!; assertTrue("${w.zoom}", w.zoom in 1.01..1.1); assertTrue(p.document.covers(s))
+            press("Hold the camera still"); until("still") { "Smoothness" !in all(a.window.decorView).filterIsInstance<Slider>().filter { it.isShown }.joinToString { it.contentDescription } }; press("Hold the camera still"); press("Also tilt"); assertEquals(app.frame.motion.Calm.LEAN, p.segments[0].steady!!.how)
+            press("Stabilizer on"); shot(a, "steady-off"); assertNull(p.steadied(p.segments[0], p.media[0], true)); press("Stabilizer off")
+            // Picking and dragging still mean the place under the finger, although the picture is moved on the screen.
+            until("ready") { p.steadied(p.segments[0], p.media[0]) != null }; go(1_000_000); press("Masks"); val z = window(1_000_000); val q = p.steadied(p.segments[0], p.media[0])!!.at(1_000_000).inverse(); val k = 16 / 9.0
+            val sx = v.picture.left + (q.x(z.cx * k, z.cy.toDouble()) * v.picture.height()).toFloat(); val sy = v.picture.top + (q.y(z.cx * k, z.cy.toDouble()) * v.picture.height()).toFloat(); shot(a, "steady-mask")
+            // A drag of the handle on the right makes it wider.
+            press("The whole track"); val rx = layer().rx; val hx = (q.x(z.cx * k + z.rx, z.cy.toDouble()) * v.picture.height()).toFloat() + v.picture.left; drag(v, hx, sy, hx + 40, sy); idle(); assertEquals(rx + 40 / v.picture.height() / q.scaleAt(k / 2, .5).toFloat(), layer().rx, .004f); assertTrue(sx > 0)
+            service.destroy()
+        }
+        app.frame.motion.Watch.look = was
     }
 }

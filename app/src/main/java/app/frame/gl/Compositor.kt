@@ -3,6 +3,7 @@ package app.frame.gl
 import android.opengl.GLES30 as GL
 import app.frame.Blend
 import app.frame.color.Recipe
+import app.frame.motion.Warp
 
 /** A rectangle by its left top corner and size. */
 data class Box(val x: Float, val y: Float, val w: Float, val h: Float)
@@ -11,13 +12,18 @@ data class Box(val x: Float, val y: Float, val w: Float, val h: Float)
 class Picture(
     val renderer: Renderer, val recipe: Recipe, val rotation: Int,
     val width: Int, val height: Int, val fill: Boolean = false, val opacity: Float = 1f, val blend: Blend = Blend.NORMAL, val matte: Pair<String, Int>? = null,
+    /** Where in the graded picture each place of the one that is shown comes from, in heights of the picture. */
+    val warp: Warp? = null,
 )
 
 /** Stacks the tracks' pictures into one frame. The preview and the exporter share it, so both look the same. */
 class Compositor {
     private val blend by lazy { Program(Shaders.BLEND) }
     private val copy by lazy { Program(Shaders.COPY) }
+    private val bend by lazy { Program(Shaders.BEND) }
     private var top: Target? = null
+    /** A whole graded picture that is still to be warped. */
+    private var flat: Target? = null
     private val sums = arrayOfNulls<Target>(2)
     private var sum = -1
 
@@ -41,7 +47,7 @@ class Compositor {
         val one = l.singleOrNull()?.takeIf { it.opacity == 1f && it.blend == Blend.NORMAL }
         if (one != null || l.isEmpty()) {
             clear()
-            if (one != null) part(one, canvas, frame, x, y, w, h, toSurface) { crop -> one.renderer.grade(one.recipe, dither, toSurface, one.rotation, one.matte, crop, chain) }
+            if (one != null) part(one, canvas, frame, x, y, w, h, toSurface) { crop -> paint(one, dither, toSurface, crop, chain) }
             back()
             return
         }
@@ -51,7 +57,7 @@ class Compositor {
         sums[at]!!.bind(); GL.glClearColor(0f, 0f, 0f, 1f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
         for (p in l) {
             top!!.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            part(p, canvas, frame, 0, 0, w, h, false) { crop -> p.renderer.grade(p.recipe, 0f, false, p.rotation, p.matte, crop, chain) }
+            part(p, canvas, frame, 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain) }
             sums[1 - at]!!.bind()
             GL.glUseProgram(blend.id)
             for ((i, t) in listOf(top!!, sums[at]!!).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, t.texture) }
@@ -64,10 +70,37 @@ class Compositor {
         show(toSurface, dither)
     }
 
+    /** Grades the part [crop] of a picture into the viewport. */
+    private fun paint(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, chain: Int) {
+        if (p.warp == null) return p.renderer.grade(p.recipe, dither, flip, p.rotation, p.matte, crop, chain)
+        val b = IntArray(4); val f = IntArray(1)
+        GL.glGetIntegerv(GL.GL_VIEWPORT, b, 0); GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, f, 0)
+        // Masks and blurs belong to the camera's picture, so the warp comes last. It needs about as many pixels as will be seen, in steps so that zooming does not make a new texture for each frame.
+        val near = p.warp.scaleAt(p.width / 2.0 / p.height, .5)
+        val k = (kotlin.math.ceil(b[2] / crop[2] / p.width / near * 8 - .05) / 8).coerceIn(.125, 1.0)
+        flat = target(flat, maxOf(2, Math.round(p.width * k).toInt()), maxOf(2, Math.round(p.height * k).toInt()))
+        flat!!.bind()
+        p.renderer.grade(p.recipe, 0f, false, p.rotation, p.matte, Renderer.WHOLE, chain)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, f[0]); GL.glViewport(b[0], b[1], b[2], b[3])
+        bent(p, dither, flip, crop)
+    }
+
+    private fun bent(p: Picture, dither: Float, flip: Boolean, crop: List<Float>) {
+        GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
+        GL.glUseProgram(bend.id)
+        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, flat!!.texture)
+        bend.set("uTex", 0); bend.set("uDither", dither)
+        val (x, y, w, h) = crop
+        bend.mat("uUv", if (flip) floatArrayOf(w, 0f, 0f, 0f, -h, 0f, x, y + h, 1f) else floatArrayOf(w, 0f, 0f, 0f, h, 0f, x, y, 1f))
+        GL.glUniform4f(bend["uView"], box[0].toFloat(), box[1].toFloat(), 1f / box[2], 1f / box[3])
+        bend.mat("uWarp", p.warp!!.shares(p.width / p.height.toDouble()))
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    }
+
     /** Draws the frame made last into another viewport, such as the scopes', where [draw] was given the whole frame. */
     fun again(l: List<Picture>, toSurface: Boolean) {
         val one = l.singleOrNull()
-        if (sum >= 0) show(toSurface, 0f) else one?.renderer?.again(one.recipe, 0f, toSurface)
+        if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
     }
 
     private fun show(flip: Boolean, dither: Float) {

@@ -96,6 +96,33 @@ float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.
 void main() { o = vec4(texture(uTex, uv()).rgb + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0); }
 """
 
+    /** Takes each place from where [uWarp] says, with sharp Catmull-Rom sampling. Outside of the picture nothing is drawn. */
+    const val BEND = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+uniform mat3 uWarp;
+uniform float uDither;
+out vec4 o;
+$UV
+float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+void main() {
+    vec3 q = uWarp * vec3(uv(), 1.0);
+    vec2 size = vec2(textureSize(uTex, 0));
+    vec2 p = q.xy / q.z * size;
+    vec2 d = min(p, size - p);
+    float a = q.z > 0.0 ? clamp(min(d.x, d.y) + 1.0, 0.0, 1.0) : 0.0;
+    // Four by four pixels, read as three by three because the chip blends the two in the middle.
+    vec2 c = floor(p - 0.5) + 0.5; vec2 f = p - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f); vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)); vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w = w1 + w2;
+    vec2 x0 = (c - 1.0) / size; vec2 x1 = (c + w2 / w) / size; vec2 x2 = (c + 2.0) / size;
+    vec3 s = (texture(uTex, x0).rgb * w0.x + texture(uTex, vec2(x1.x, x0.y)).rgb * w.x + texture(uTex, vec2(x2.x, x0.y)).rgb * w3.x) * w0.y
+        + (texture(uTex, vec2(x0.x, x1.y)).rgb * w0.x + texture(uTex, x1).rgb * w.x + texture(uTex, vec2(x2.x, x1.y)).rgb * w3.x) * w.y
+        + (texture(uTex, vec2(x0.x, x2.y)).rgb * w0.x + texture(uTex, vec2(x1.x, x2.y)).rgb * w.x + texture(uTex, x2).rgb * w3.x) * w3.y;
+    o = vec4((clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * a, a);
+}
+"""
+
     /** The modes of [app.frame.Blend]. */
     private const val MIXED = """
 uniform int uMode;

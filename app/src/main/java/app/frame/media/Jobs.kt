@@ -51,6 +51,10 @@ class Strip(media: String) : Job(media)
 class Sync(val clips: List<String>) : Job("")
 /** Follows a subject through a part of a clip, for the masks that use it. */
 class Follow(media: String, val subject: Int, val fromUs: Long, val toUs: Long) : Job(media)
+/** Follows a window from the frame at [us] through a piece, or only [ahead] or [back] from there. [layer] is the window as it is in that frame, and the movement [old] stays for the frames that are not looked at. */
+class Trace(media: String, val piece: String, val node: String, val mask: Int, val layer: app.frame.color.Layer, val us: Long, val fromUs: Long, val toUs: Long, val ahead: Boolean, val back: Boolean, val old: Int = 0) : Job(media)
+/** Finds out how the camera moved during a piece, to steady it. */
+class Survey(media: String, val piece: String, val fromUs: Long, val toUs: Long) : Job(media)
 /** Downloads the mask model. */
 class Fetch : Job("")
 class AddFolder(val tree: String) : Job("")
@@ -226,6 +230,8 @@ class JobService : Service() {
                         is AddFolder -> "Looking through the folder"
                         is Sync -> "Matching sound"
                         is Follow -> "Following the subject in ${clip?.name}"
+                        is Trace -> "Tracking a window in ${clip?.name}"
+                        is Survey -> "Finding the camera's movement in ${clip?.name}"
                         is Fetch -> "Downloading the mask model"
                         is Prepare -> "Making a proxy of ${clip?.name}"
                         is Strip -> "Small pictures of ${clip?.name}"
@@ -243,6 +249,8 @@ class JobService : Service() {
                     is Strip -> try { strip(this, project, clip!!, progress) } catch (e: IOException) { } finally { if (!j.cancelled) Jobs.stripDone(j.media) }
                     is Sync -> Jobs.message = sync(this, project, j.clips, progress)
                     is Follow -> app.frame.ai.Subjects.follow(this, project, clip!!, j.subject, j.fromUs, j.toUs, progress)
+                    is Trace -> app.frame.motion.Watch.trace(project, clip!!, j, progress)?.let { Jobs.message = it }
+                    is Survey -> app.frame.motion.Watch.survey(project, clip!!, j, progress)
                     is Fetch -> app.frame.ai.Subjects.model?.let { m -> m.fetch(this) { n -> progress(n.toFloat() / m.bytes); true } }
                     is AddFolder -> Jobs.message = addFolder(this, project, Uri.parse(j.tree))
                     is CopyCard -> Jobs.message = copy(this, Uri.parse(j.from), Uri.parse(j.to), progress)
@@ -260,6 +268,8 @@ class JobService : Service() {
                     is Prepare -> { Jobs.failed(j.media); Jobs.message = listOfNotNull(Jobs.message, "${clip!!.name}: $why").joinToString("\n\n") }
                     is Export -> Jobs.message = "Export failed: $why"
                     is Follow -> Jobs.message = "The subject could not be followed: $why"
+                    is Trace -> Jobs.message = "The window could not be tracked: $why"
+                    is Survey -> Jobs.message = "The camera's movement could not be found: $why"
                     is Fetch -> Jobs.message = "The mask model did not load: $why"
                     is CopyCard -> Jobs.message = "Copying the card failed: $why\n\nDo not erase the card."
                     is Strip -> {}
@@ -479,7 +489,8 @@ private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: 
     init { r.mattes = { id -> p.matte(m, id, shown) } }
     private var at = Long.MIN_VALUE
     /** The time in the file of the frame that is loaded. */
-    private var shown = 0L
+    var shown = 0L
+        private set
     private fun load(f: Planes) { r.load(f, yuv); shown = f.timeUs }
 
     /** Loads the frame nearest to a timeline time: the same one again if the clip runs slower than the timeline. */
@@ -507,6 +518,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
             // Engines are used again by later pieces, because each one holds a lot of graphics memory.
             val spare = arrayListOf(first)
             val reels = LinkedHashMap<String, Reel>()
+            val steady = HashMap<String, java.util.Optional<app.frame.motion.Steadied>>()
             try {
                 var n = 0L
                 while (line.rate.us(n) < total) {
@@ -515,11 +527,11 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
                     reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
                     val pictures = now.map { s ->
                         val m = d[s.media] ?: throw IOException("A clip is missing from the project.")
-                        val recipe = line.recipe(s, m, t) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
                         // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
                         val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
                         reel.show(t)
-                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend)
+                        val recipe = line.recipe(s, m, t, project.motions::get, reel.shown) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
+                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown))
                     }
                     gl.bind(w, h)
                     mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)

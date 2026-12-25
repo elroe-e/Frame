@@ -24,6 +24,8 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `ai/` holds the subject masks. `Tracker` finds a subject in one frame after another with the EdgeTAM model, and `Lite` runs its networks on the phone's AI chip. `Follower` keeps a close-up around the subject, so that the small masks of the model are sharp. `Mattes` follows a subject between the tapped frames, both ways, and keeps the masks in files named after the taps they came from, so undo finds the old ones again. `Subjects` is the one thread on which all of this runs. `Models.kt` downloads the model when it is first needed, and `MaskTest.kt` is a speed test for it. [MODELS.md](MODELS.md) lists the models and their licenses.
 
+`motion/` holds tracking and stabilization. `Flow.kt` follows points from frame to frame (pyramidal Lucas-Kanade) and fits a movement to them that ignores points going their own way. `Motion` is a finished track, kept as a file that never changes; the project only holds its number, so undo finds old tracks again. `Steady.kt` evens out a camera's path and works out the smallest enlargement that hides the edges, and `Compositor` warps the graded picture with it as the last step. `Watch.kt` runs both over a clip in the background.
+
 ## Checks without a phone or an Android SDK
 
 `tools/check` compiles the app's own code on a computer, runs the decoder and shaders on software OpenGL, and opens the screens in Robolectric.
