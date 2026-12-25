@@ -59,6 +59,10 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
     HLG("HLG (HDR video)", Gamut.REC2020, true,
         { y -> 3.75 * if (y <= .5) y.coerceAtLeast(0.0).pow(2) / 3 else (exp((y - .55991073) / .17883277) + .28466892) / 12 },
         { x -> (x / 3.75).let { if (it <= 1 / 12.0) sqrt(3 * it.coerceAtLeast(0.0)) else .17883277 * ln(12 * it - .28466892) + .55991073 } }),
+    /** Meant for a screen of 1000 nits, whose curve is taken back out, so that the same scene looks alike in both kinds of HDR. */
+    PQ("HDR10 (PQ video)", Gamut.REC2020, true,
+        { y -> y.coerceIn(0.0, 1.2).pow(1 / PQ2).let { ((it - PQ_C1).coerceAtLeast(0.0) / (PQ_C2 - PQ_C3 * it)).pow(1 / PQ1) * 10 }.pow(1 / 1.2) * 3.75 },
+        { x -> ((x.coerceAtLeast(0.0) / 3.75).pow(1.2) / 10).pow(PQ1).let { ((PQ_C1 + PQ_C2 * it) / (1 + PQ_C3 * it)).pow(PQ2) } }),
     REC709("Rec.709 (normal video)", Gamut.REC709, true,
         { y -> Tone.inverse(y.coerceAtLeast(0.0).pow(2.4)) },
         { x -> (Tone.SCALE * (x.coerceAtLeast(0.0) / (x.coerceAtLeast(0.0) + Tone.S)).pow(Tone.POWER)).coerceIn(0.0, 1.0).pow(1 / 2.4) }),
@@ -80,6 +84,11 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
     }
 }
 
+private const val PQ1 = 2610 / 16384.0
+private const val PQ2 = 2523 / 32.0
+private const val PQ_C1 = 3424 / 4096.0
+private const val PQ_C2 = 2413 / 128.0
+private const val PQ_C3 = 2392 / 128.0
 private const val C4A = (262144.0 - 16) / 117.45
 private const val C4B = (1023.0 - 95) / 1023
 private const val C4C = 95.0 / 1023

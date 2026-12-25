@@ -75,6 +75,18 @@ class ScreenTest {
 
     private fun thumbs(p: Project) { for ((id, c) in listOf("a" to 0xff8a6a4a.toInt(), "b" to 0xff4a6a8a.toInt())) { val b = Bitmap.createBitmap(200, 112, Bitmap.Config.ARGB_8888); b.eraseColor(c); p.thumbFile(id).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } } }
 
+    @Test fun readsHowClipsWereRecorded() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); p.change { d -> d.copy(media = d.media.map { if (it.id == "a") it.copy(uri = "file:///tmp/clips/tags-pq.mp4") else it }) }; idle()
+            assertEquals(Look.LOG, a.recorded(p.media[0]).look); assertEquals(Look.REC709, a.recorded(p.media[0].copy(log = Log.REC709)).look)
+            press(a, "Look"); idle(); press(a, "S-Log3 / S-Gamut3.Cine  ▾"); idle()
+            org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getButton(android.content.DialogInterface.BUTTON_NEUTRAL).performClick()
+            for (i in 0 until 100) { if (p.media[0].log != Log.SLOG3_CINE) break; Thread.sleep(50); idle() }
+            assertEquals(Log.PQ, p.media[0].log); assertEquals("others stay", Log.SAMSUNG, p.media[1].log); shot(a, "recorded")
+            find(a, "Undo").performClick(); idle(); assertEquals(Log.SLOG3_CINE, p.media[0].log)
+        }
+    }
+
     @Test fun portrait() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); shot(a, "empty")

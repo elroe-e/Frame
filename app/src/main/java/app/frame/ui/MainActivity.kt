@@ -884,7 +884,7 @@ class MainActivity : Activity() {
         if (m != null) {
             section("Recorded as")
             wide("${m.log.label}  ▾") { chooseLog(m) }
-            note("Frame makes a first guess from the file. Change it if the picture looks far too flat or too harsh.")
+            note("Frame reads this from the file when it can. Change it if the picture looks far too flat or too harsh.")
         }
         fun name(o: Output) = if (o.on) o.title() else "Off"
         fun own(l: Look) = s?.out?.let { it.on && it.look == l } == true
@@ -958,7 +958,18 @@ class MainActivity : Activity() {
 
     private fun chooseLog(m: Media) = AlertDialog.Builder(this).setTitle("Recorded as")
         .setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), m.log.ordinal) { d, i -> describe(m) { it.copy(log = Log.choices[i]) }; d.dismiss() }
+        .setNeutralButton("Read from the file") { _, _ -> readLogs(listOf(m)) }
         .setNegativeButton("Cancel", null).show()
+
+    /** Sets each clip to what its file says, as one step to undo. */
+    internal fun readLogs(clips: List<Media>) = reader.execute {
+        val found = clips.mapNotNull { m -> runCatching { m.id to app.frame.media.recordedAs(this, m) }.getOrNull() }.toMap()
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            if (project.change { d -> d.copy(media = d.media.map { m -> found[m.id]?.let { m.copy(log = it) } ?: m }) }) show()
+            toast(if (found.size < clips.size) "${clips.size - found.size} of ${clips.size} files could not be read." else found.values.distinct().singleOrNull()?.let { "Recorded as ${it.label}" } ?: "${found.size} clips set")
+        }
+    }
 
     /** A change to how a file is read, which holds for every piece of it. */
     private fun describe(m: Media, f: (Media) -> Media) { if (project.change { it.withMedia(m.id, f) }) show() }
@@ -1163,6 +1174,9 @@ class MainActivity : Activity() {
         return s?.takeIf { !it.fill && it.opacity == 1f && it.blend == Blend.NORMAL }?.let { project.of(it)?.shape } ?: frameSize()
     }
 
+    /** What is left when every transform is off. Ordinary video is a finished picture already, and would turn flat as a log. */
+    internal fun recorded(m: Media) = if (m.log == Log.REC709) Output() else Output(Look.LOG)
+
     /** Puts the current grade on the picture and on every control. */
     internal fun show() {
         val pieces = HashMap<String, PieceView>()
@@ -1174,7 +1188,7 @@ class MainActivity : Activity() {
             val t = line; val plain = comparing || !gradeOn; val log = !transformOn
             pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
                 { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { us -> steady?.at(us) }) { at, us ->
-                t.recipe(s, m, at, project.motions::get, us, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (log) Output(Look.LOG) else r.out) }
+                t.recipe(s, m, at, project.motions::get, us, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log) r.out else recorded(m)) }
             }
         }
         arrange()

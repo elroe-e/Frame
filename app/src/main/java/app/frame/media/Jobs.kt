@@ -363,6 +363,9 @@ private fun cameraNotes(c: Context, uri: String): String = open(c, uri).use { fd
     }
 }
 
+/** What a clip's file says about how it was recorded. */
+internal fun recordedAs(c: Context, m: Media): app.frame.color.Log = runCatching { cameraNotes(c, m.uri) }.getOrDefault("").let { xml -> open(c, m.uri).use { fd -> FfmpegSource("", fd.fd).use { it.findLog(xml) } } }
+
 private fun look(c: Context, project: Project, m: Media) {
     if (m.soundOnly) {
         val (length, format) = open(c, m.uri).use { fd -> FfmpegAudio("", fd.fd).use { it.durationUs to it.format } }
@@ -372,7 +375,7 @@ private fun look(c: Context, project: Project, m: Media) {
     val xml = runCatching { cameraNotes(c, m.uri) }.getOrDefault("")
     reading(c, m) { s ->
         val fresh = m.info == null
-        val log = if (fresh) s.guessLog(xml) else m.log
+        val log = if (fresh) s.findLog(xml) else m.log
         val direct = open(c, m.uri).use { Player.canPlayDirectly(it.fileDescriptor, s.info) }
         val notes = s.notes(xml)
         if (fresh || !project.thumbFile(m.id).exists()) GlContext(null, false).use {

@@ -1,6 +1,6 @@
 # Frame
 
-Android color grading and editing for log footage: 16 recording types from Sony, Samsung, Apple, Canon and others, a multi-track timeline with sound, wheels, curves, hue curves, masks, LUTs, scopes, and 10-bit export from the original files.
+Android color grading and editing for log footage: 17 recording types from Sony, Samsung, Apple, Canon and others, a multi-track timeline with sound, wheels, curves, hue curves, masks, LUTs, scopes, and 10-bit export from the original files.
 
 Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Studio to build it.
 

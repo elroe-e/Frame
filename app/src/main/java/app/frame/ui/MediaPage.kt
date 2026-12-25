@@ -455,7 +455,7 @@ class MediaPage(
         if (clips.isNotEmpty()) menu.item("Recorded as…") {
             AlertDialog.Builder(a).setTitle("Recorded as").setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), clips.map { it.log }.distinct().singleOrNull()?.ordinal ?: -1) { d, i ->
                 edit { if (it.soundOnly) it else it.copy(log = Log.choices[i]) }; d.dismiss()
-            }.setNegativeButton("Cancel", null).show()
+            }.setNeutralButton("Read from the files") { _, _ -> a.readLogs(clips) }.setNegativeButton("Cancel", null).show()
         }
         val places = project.document.bins.filter { it.filter == null }
         if (places.isNotEmpty()) menu.addSubMenu("Move to bin").apply {

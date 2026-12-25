@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1
+- Fixed: 10-bit videos were taken for S-Log3 when nothing in the file said otherwise. Frame now sets Recorded as from what the file says: Sony's own data first, then the color tags, then the marks that phones leave. A file that says nothing is taken for normal video.
+- HDR10 and HDR10+ videos, which Galaxy phones record, are recognized and have their own setting, HDR10 (PQ video). Before, they were taken for S-Log3 or Samsung Log.
+- Recorded as has a new button, Read from the file, on the Look tab and for several clips at once on the Media page. Clips that are already in a project keep their setting until you use it.
+- Normal video keeps its look with the Transform switch off, instead of turning flat and grey.
+
 ## 0.9
 - Windows that follow motion: on the Color page, open Masks, put an oval, box, polygon or curve around something and tap Track. The window goes along with it, forward and back from that frame.
 - Choose what it goes along with: left and right, up and down, zoom, turn and perspective. This can be changed after tracking.

@@ -274,6 +274,25 @@ class PipelineTest {
         for (l in Log.entries) { assertEquals(l.label, FLAT, FLAT); for (i in 26..95) assertEquals("${l.label} round trip at $i", i / 100.0, l.encode(l.decode(i / 100.0)), 2e-4) }
     }
 
+    /** A clip is what its file says it is. Ten bits alone do not make it a log. */
+    @Test fun findsHowAClipWasRecorded() {
+        fun find(n: String, xml: String = "") = FfmpegSource("/tmp/clips/tags-$n.mp4").use { it.findLog(xml) }
+        fun sony(g: String, c: String) = """<Item name="CaptureGammaEquation" value="$g"/><Item name="CaptureColorPrimaries" value="$c"/>"""
+        for ((n, l) in listOf("plain" to Log.REC709, "sdr" to Log.REC709, "old" to Log.REC709, "pq" to Log.PQ, "phone-pq" to Log.PQ, "phone-hlg" to Log.HLG, "phone-log" to Log.SAMSUNG,
+            "phone-sdr" to Log.REC709, "iphone-log" to Log.APPLE, "sony" to Log.SLOG3_CINE)) assertEquals(n, l, find(n))
+        // Sony's own description comes before everything else.
+        assertEquals(Log.SLOG3_CINE, find("sony", sony("s-log3-cine", "s-gamut3-cine"))); assertEquals(Log.SLOG3_CINE, find("sdr", sony("s-log3-cine", "s-gamut3-cine")))
+        assertEquals(Log.SLOG3, find("sony", sony("s-log3", "s-gamut3"))); assertEquals(Log.SLOG2, find("sony", sony("s-log2", "s-gamut")))
+        assertEquals(Log.REC709, find("sony", sony("rec709", "rec709"))); assertEquals(Log.REC709, find("sony", sony("s-cinetone", "rec709"))); assertEquals(Log.HLG, find("sony", sony("rec2100-hlg", "rec2020")))
+    }
+
+    /** White on paper is 203 nits in both kinds of HDR, at 58% of one signal and 75% of the other. */
+    @Test fun bothKindsOfHdrLookAlike() {
+        assertEquals(1.0, Log.PQ.decode(.5807), .01)
+        for ((pq, hlg) in listOf(.5807 to .75, .7518 to 1.0)) assertEquals(Log.HLG.decode(hlg), Log.PQ.decode(pq), Log.HLG.decode(hlg) * .02)
+        assertEquals(0.0, Log.PQ.decode(0.0), 1e-9)
+    }
+
     private fun shot(x: Recipe, w: Int = 64, matte: Pair<String, Int>? = null) = draw(w, w) { r.grade(x, 0f, false, 0, matte) }
     private fun codes(n: List<Node>, f: Footage = Footage()) = shot(Recipe(n, f, Output(Look.LOG)))
     private fun far(a: FloatArray, b: FloatArray) = a.indices.filter { it % 4 != 3 }.maxOf { abs(a[it] - b[it]) } * 1023

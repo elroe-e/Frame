@@ -24,3 +24,16 @@ ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=2,format=yuv420p10l
 # Two discs over a shaded picture, for the masks. The red one moves 6 pixels a frame and is gone in frames 60 to 69; the blue one stands still.
 ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=3.2,format=gbrp,geq=r='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),210,if(lt(hypot(X-500,Y-290),35),40,90+X/16))':g='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),50,if(lt(hypot(X-500,Y-290),35),60,90+Y/12))':b='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),50,if(lt(hypot(X-500,Y-290),35),210,100))'" \
   -c:v libx265 -x265-params qp=4:keyint=20:log-level=error -pix_fmt yuv420p10le -colorspace bt709 -color_range tv -vf scale=out_color_matrix=bt709:out_range=tv -tag:v hvc1 discs.mp4
+# How files say what they hold: tags-<name>.mp4, all 10-bit but the last.
+tagged() { n=$1; f=$2; shift 2; ffmpeg -v error -y -f lavfi -i "color=gray:s=128x72:r=25:d=0.2" -c:v libx265 -x265-params log-level=error -pix_fmt $f -tag:v hvc1 -movflags use_metadata_tags "$@" tags-$n.mp4; }
+WIDE="-colorspace bt2020nc -color_primaries bt2020"; PHONE="-metadata com.android.version=16"
+tagged plain yuv420p10le
+tagged sdr yuv420p10le -colorspace bt709 -color_primaries bt709 -color_trc bt709
+tagged pq yuv420p10le $WIDE -color_trc smpte2084
+tagged phone-pq yuv420p10le $WIDE -color_trc smpte2084 $PHONE
+tagged phone-hlg yuv420p10le $WIDE -color_trc arib-std-b67 $PHONE
+tagged phone-log yuv420p10le $WIDE $PHONE
+tagged phone-sdr yuv420p10le -colorspace bt709 -color_primaries bt709 -color_trc bt709 $PHONE
+tagged iphone-log yuv422p10le $WIDE -metadata com.apple.quicktime.make=Apple
+tagged sony yuv422p10le -brand XAVC
+tagged old yuv420p

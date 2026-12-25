@@ -189,21 +189,28 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
         return "range ${if (info.fullRange) "full" else if (c.color_range() == AVCOL_RANGE_MPEG) "video" else "not given"}, matrix ${name(av_color_space_name(c.colorspace()))}, primaries ${name(av_color_primaries_name(c.color_primaries()))}, transfer ${name(av_color_transfer_name(c.color_trc()))}"
     }
 
-    /** A first guess at how the clip was recorded, from what the camera wrote into the file. */
-    fun guessLog(xml: String): Log {
+    /**
+     * How the clip was recorded, from what the camera wrote into the file: [xml], Sony's own description, then the color tags,
+     * then the maker's habits. Being 10-bit says nothing, because finished and HDR videos are too. What nothing speaks for is ordinary video.
+     */
+    fun findLog(xml: String): Log {
         fun tag(k: String) = av_dict_get(d.fmt.metadata(), k, null, 0)?.value()?.string
-        val gamma = Regex("CaptureGammaEquation\"\\s+value=\"([^\"]+)").find(xml)?.groupValues?.get(1)?.lowercase()
-        val primaries = Regex("CaptureColorPrimaries\"\\s+value=\"([^\"]+)").find(xml)?.groupValues?.get(1)?.lowercase() ?: ""
-        val trc = d.codec.color_trc()
+        fun sony(k: String) = Regex("$k\"\\s+value=\"([^\"]+)").find(xml)?.groupValues?.get(1)?.lowercase() ?: ""
+        val par = d.stream.codecpar()
+        val transfer = d.codec.color_trc().let { if (it == AVCOL_TRC_UNSPECIFIED) par.color_trc() else it }
+        val wide = info.depth > 8 && (info.bt2020 || par.color_primaries() == AVCOL_PRI_BT2020 || d.codec.color_primaries() == AVCOL_PRI_BT2020)
+        val gamma = sony("CaptureGammaEquation")
         return when {
-            trc == AVCOL_TRC_ARIB_STD_B67 -> Log.HLG
-            gamma != null && "log3" in gamma -> if ("cine" in gamma || "cine" in primaries) Log.SLOG3_CINE else Log.SLOG3
-            gamma != null && "log2" in gamma -> Log.SLOG2
-            gamma != null && "709" in gamma -> Log.REC709
-            tag("major_brand")?.startsWith("XAVC") == true -> Log.SLOG3_CINE
-            tag("com.android.version") != null -> if (info.bt2020 && info.depth > 8) Log.SAMSUNG else Log.REC709
-            tag("com.apple.quicktime.make") != null -> if (info.bt2020 && info.depth > 8) Log.APPLE else Log.REC709
-            info.depth > 8 -> Log.SLOG3_CINE
+            "log3" in gamma -> if ("cine" in gamma || "cine" in sony("CaptureColorPrimaries")) Log.SLOG3_CINE else Log.SLOG3
+            "log2" in gamma -> Log.SLOG2
+            transfer == AVCOL_TRC_ARIB_STD_B67 || "hlg" in gamma -> Log.HLG
+            transfer == AVCOL_TRC_SMPTE2084 || "pq" in gamma || "2084" in gamma -> Log.PQ
+            gamma.isNotEmpty() -> Log.REC709
+            // Phones mark their logs with wide colors and no HDR transfer.
+            wide && tag("com.apple.quicktime.make") != null -> Log.APPLE
+            wide && tag("com.android.version") != null -> Log.SAMSUNG
+            // Sony leaves the tags out in S-Log, and other programs do not write this brand.
+            transfer == AVCOL_TRC_UNSPECIFIED && tag("major_brand")?.startsWith("XAVC") == true -> Log.SLOG3_CINE
             else -> Log.REC709
         }
     }
