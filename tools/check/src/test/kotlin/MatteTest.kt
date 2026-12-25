@@ -171,6 +171,22 @@ class MatteTest {
         r.mattes = { null }
     }
 
+    /** Half-sure places as large as an arm are pointed out, and the narrow band along the outline is not. More of them come in with the slider. */
+    @Test fun halfSurePlaces() {
+        val n = Tracker.MASK; val a = Area(.1f, .2f, .5f, .5f)
+        // A body on the left half, and an arm beside it that the model gives [arm].
+        fun matte(arm: Float) = Matte(0, a, ByteArray(n * n) { i -> val x = i % n; val y = i / n; val v = if (x in 80..95 && y in 30..99) arm else ((64 - x) * 1.5f).coerceIn(-8f, 8f); (v * Matte.STEP + 128).toInt().coerceIn(0, 255).toByte() }, 9f)
+        assertTrue(matte(6f).unsure().isEmpty()); assertTrue(matte(-6f).unsure().isEmpty())
+        val u = matte(-.5f).unsure(); assertTrue("${u.size}", u.size in 1..3); for (t in u) assertTrue("$t", (t.x - .1f) / .5f * n in 80f..96f && (t.y - .2f) / .5f * n in 30f..100f)
+        val r = PipelineTest.r; fun plane() = java.nio.ByteBuffer.allocateDirect(256 * 256).also { b -> repeat(256 * 256) { b.put(128.toByte()) }; b.rewind() }
+        r.load(Planes(256, 256, 8, 1, 1, arrayOf(plane(), plane(), plane()), intArrayOf(256, 256, 256), 0), app.frame.color.YuvToCode(true, false, 8, false))
+        r.mattes = { Mattes.Three(null, matte(-.5f).let { Matte(0, Area.WHOLE, it.mask, 9f) }, null) }
+        fun arm(more: Float): Float { fun go(g: Grade) = PipelineTest.draw(256, 256) { r.grade(Recipe(serial(g), media.footage, Output(Look.LOG)), 0f, false) }[(128 * 256 + 176) * 4 + 1]
+            return (go(Grade(layers = listOf(Layer(shape = Shape.SUBJECT, subject = 1, more = more, push = Wheel(master = 1 / 3f))))) - go(Grade())) * 10 }
+        assertEquals(0f, arm(-.5f), .02f); assertTrue("${arm(0f)}", arm(0f) < .2f); assertTrue("${arm(.25f)}", arm(.25f) > .8f); assertEquals(1f, arm(.6f), .02f)
+        r.mattes = { null }
+    }
+
     /** A clip that was held upright: taps and masks count in the picture as it is seen. */
     @Test fun turnedClips() {
         val t = media.copy(info = src.info.copy(rotation = 90)); FfmpegSource(File(PipelineTest.clips, "discs.mp4").path).let { Frames(it, t, {}) }.use { f ->

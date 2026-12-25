@@ -7,6 +7,7 @@ import app.frame.Mark
 import app.frame.Media
 import app.frame.Segment
 import app.frame.Subject
+import app.frame.ai.Matte
 import app.frame.ai.Subjects
 import app.frame.ai.Tap
 import app.frame.ai.Tracker
@@ -35,11 +36,22 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
     /** The taps on the frame in view. */
     val taps: List<Tap> get() { val (s, _, fps) = here ?: return emptyList(); return markAt(now(s), fps)?.taps ?: emptyList() }
 
+    /** Where the model would like to know whether that belongs to the subject. Only on a tapped frame, and not where a tap already says so. */
+    val asked: List<Tap> get() {
+        val (s, _, fps) = here ?: return emptyList(); val x = subject ?: return emptyList(); val m = markAt(now(s), fps) ?: return emptyList()
+        if (looking > 0 || m.taps.size >= Tracker.TAPS - 1) return emptyList()
+        val at = a.project.mattes.at(x, m.us, fps) ?: return emptyList()
+        if (at !== seen?.first) seen = at to at.unsure()
+        val near = Math.max(at.area.w, at.area.h) * .06f
+        return seen!!.second.filter { p -> m.taps.none { Math.abs(it.x - p.x) < near && Math.abs(it.y - p.y) < near } }
+    }
+    private var seen: Pair<Matte, List<Tap>>? = null
+
     /** What the panel shows depends on this. */
     fun key(): Any {
         val (s, m, fps) = here ?: return 0
         val x = subject
-        return listOf(Subjects.known(), Subjects.ready(a), fetch != null, leave, looking > 0, m.subjects.map { it.id }, x, taps.size, job() != null,
+        return listOf(Subjects.known(), Subjects.ready(a), fetch != null, leave, looking > 0, m.subjects.map { it.id }, x, taps.size, asked.size, job() != null,
             x?.let { a.project.mattes.missing(it, s.inUs, s.outUs, fps).size }, x?.let { lost(it, s).size })
     }
 
@@ -63,7 +75,8 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
                 Triple("New subject", x == null) { leave = false; change { it.copy(subject = Subject.newId()) } }, to, 3)
         }
         say(when {
-            x == null -> "Tap the person or thing in the picture. Then tap whatever is still missing, such as hair or hands."
+            x == null -> "Tap the person or thing in the picture. Then tap whatever is still missing, such as hair, arms or hands."
+            n > 0 && asked.isNotEmpty() -> "The model is not sure at the question marks. Tap those that belong to the subject. $n of ${Tracker.TAPS} taps here."
             n > 0 -> "$n of ${Tracker.TAPS} taps here. Tap a dot to take it away."
             a.project.mattes.at(x, at, fps) != null -> "Mask wrong here? Tap to correct it, then track again."
             else -> "The subject was not tracked in this frame yet."

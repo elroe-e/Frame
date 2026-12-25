@@ -430,6 +430,7 @@ class MainActivity : Activity() {
         val following = { l: Layer -> l.shape == Shape.SUBJECT }
         val always = { _: Layer -> true }
         maskSliders = listOf(
+            mask("Take in unsure places", -1f, 1f, .25f, { "%+.0f".format(it * 100) }, { it.more }, following) { copy(more = it) },
             mask("Keep to the picture's edges", 0f, 1f, 1f, percent, { it.refine }, following) { copy(refine = it) },
             mask("Loose hair", 0f, 1f, .5f, percent, { it.hair }, { it.shape == Shape.SUBJECT && it.refine > 0 }) { copy(hair = it) },
             mask("Shrink or grow the mask", -1f, 1f, 0f, { "%+.0f".format(it * 100) }, { it.swell }, following) { copy(swell = it) },
@@ -893,7 +894,8 @@ class MainActivity : Activity() {
         section("Color space transform of this clip, the last step on the Nodes tab")
         options(listOf(
             Triple("As the timeline", s?.out == null) { output(null, true) },
-            Triple("Rec.709", own(Look.REC709)) { output(Output(), true) },
+            Triple("Rec.709", own(Look.SCREEN)) { output(Output(), true) },
+            Triple("Rec.709, before 0.9.5", own(Look.REC709)) { output(Output(Look.REC709), true) },
             Triple("Rec.709, before 0.5.2", own(Look.FILMIC)) { output(Output(Look.FILMIC), true) },
             Triple("Off", s?.out?.converts == false) { output(Output(Look.LOG), true) },
         ) + luts.map { n -> Triple(n, own(Look.LUT) && s?.out?.lut == n) { output(o.copy(look = Look.LUT, lut = n, on = true), true) } }
@@ -916,7 +918,7 @@ class MainActivity : Activity() {
             }.setNegativeButton("Cancel", null).show()
         }
         wide("Usual transform: to ${name(line.color.output)}  ▾") {
-            val all = listOf(Output(), Output(Look.FILMIC), Output(Look.LOG)) + luts.map { Output(Look.LUT, it) }
+            val all = listOf(Output(), Output(Look.REC709), Output(Look.FILMIC), Output(Look.LOG)) + luts.map { Output(Look.LUT, it) }
             AlertDialog.Builder(this).setTitle("Usual color space transform to").setSingleChoiceItems(all.map(::name).toTypedArray(), all.indexOfFirst { (if (line.color.output.on) it.look == line.color.output.look else it.look == Look.LOG) && it.lut == line.color.output.lut }) { d, i -> apply(line.copy(color = line.color.copy(output = all[i])), true); d.dismiss() }.setNegativeButton("Cancel", null).show()
         }
         note("Every clip is converted to the space the nodes work in. Changing it changes what existing grades look like.")
@@ -992,6 +994,7 @@ class MainActivity : Activity() {
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
         placeShape()
         shape.dots = if (l?.shape == Shape.SUBJECT) subjects.taps else emptyList()
+        shape.asked = if (l?.shape == Shape.SUBJECT) subjects.asked else emptyList()
         val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else if (l != null && l.shape != Shape.NONE) tracking.key() else null)
         if (key == maskShown) return
         maskShown = key

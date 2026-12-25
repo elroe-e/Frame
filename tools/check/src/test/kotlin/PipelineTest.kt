@@ -42,9 +42,9 @@ class PipelineTest {
     }
 
     /** Nodes one after another and then an output, the way most of these tests need them. */
-    private fun Renderer.grade(l: List<Grade>, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, matte: Int = -1, crop: List<Float> = Renderer.WHOLE, look: Look = Look.REC709) =
+    private fun Renderer.grade(l: List<Grade>, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, matte: Int = -1, crop: List<Float> = Renderer.WHOLE, look: Look = Look.SCREEN) =
         grade(Recipe(serial(*l.toTypedArray()), ft, Output(look), cube), dither, toSurface, rotation, if (matte < 0) null else "${l.size}" to matte, crop)
-    private fun Renderer.grade(g: Grade, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, look: Look = Look.REC709) = grade(listOf(g), ft, cube, dither, toSurface, rotation, look = look)
+    private fun Renderer.grade(g: Grade, ft: Footage, cube: Cube?, dither: Float, toSurface: Boolean, rotation: Int = 0, look: Look = Look.SCREEN) = grade(listOf(g), ft, cube, dither, toSurface, rotation, look = look)
 
     private fun smooth(a: Double, b: Double, x: Double) = ((x - a) / (b - a)).coerceIn(0.0, 1.0).let { it * it * (3 - 2 * it) }
 
@@ -54,9 +54,9 @@ class PipelineTest {
     private fun hue(s: DoubleArray) = ((atan2(s[2], s[1]) / 2 / PI) + 1) % 1.0
     private fun turn(x: Double, y: Double, a: Double) = (a * 2 * PI).let { doubleArrayOf(cos(it) * x - sin(it) * y, sin(it) * x + cos(it) * y) }
 
-    private fun reference(g: Grade, code: DoubleArray, ft: Footage = Footage(), px: Double = .5, py: Double = .5, look: Look = Look.REC709): DoubleArray {
+    private fun reference(g: Grade, code: DoubleArray, ft: Footage = Footage(), px: Double = .5, py: Double = .5, look: Look = Look.SCREEN): DoubleArray {
         val ft = Recipe(footage = ft, out = Output(look)).seen; val p = GradeParams(g); val b = 95 / 1023.0; val w = doubleArrayOf(.2126, .7152, .0722)
-        var c = (p.lin * ft.log.gamut.to(Gamut.S_GAMUT3_CINE) * DoubleArray(3) { ft.log.decode((if (ft.expanded) (code[it] * 1023 - 64) / 876 else code[it]).coerceIn(-.1, 1.1)) }).map { SLog3.encode(it) }.toDoubleArray()
+        var c = (p.lin * ft.log.gamut.to(Gamut.S_GAMUT3_CINE) * DoubleArray(3) { (if (ft.expanded) (code[it] * 1023 - 64) / 876 else code[it]).coerceIn(-.1, 1.1) }.let { v -> if (ft.log == Log.REC709_SCREEN) Gamut.S_GAMUT3_CINE.to(Gamut.REC709) * Display.scene(v) else DoubleArray(3) { ft.log.decode(v[it]) } }).map { SLog3.encode(it) }.toDoubleArray()
         c = DoubleArray(3) {
             var n = (c[it] - b) / (1 - b) * p.gain[it]
             n += p.lift[it] * (1 - n.coerceIn(0.0, 1.0))
@@ -93,6 +93,7 @@ class PipelineTest {
             val h = turn(a[1], a[2], l.hueShift.toDouble()); val z = join(doubleArrayOf(a[0], h[0] * l.saturation, h[1] * l.saturation))
             c = DoubleArray(3) { c[it] + (z[it] - c[it]) * m }
         }
+        if (look == Look.SCREEN) c = Display.screen(DoubleArray(3) { SLog3.decode(min(c[it], 1.1)) })
         if (look == Look.REC709) {
             val l = Gamut.S_GAMUT3_CINE.to(Gamut.REC709) * DoubleArray(3) { SLog3.decode(min(c[it], 1.1)) }
             val pk = max(l.max(), 1e-6)
@@ -165,7 +166,7 @@ class PipelineTest {
                 listOf(c, Curve(), c, Curve()),
                 if (n % 2 == 0) List(3) { Curve(List(6) { i -> (i / 6f + .04f) to .5f + f(.3f) }) } else List(3) { FLAT },
                 List(n % 5) { i -> Layer(i % 2 == 0, rnd.nextFloat(), .1f, .05f, .7f, .2f, .7f, .5f, Shape.entries[(n + i) % 4], .5f + f(.3f), .5f + f(.3f), .3f, .2f, f(.2f), .3f, i == 1, f(1f), 1 + f(.3f), 1 + f(.5f), f(.1f), Wheel(f(.5f), f(.5f), f(.2f))) })
-            val look = if (n % 4 == 0 && n > 0) Look.LOG else if (n % 4 == 1) Look.FILMIC else Look.REC709
+            val look = if (n % 4 == 0 && n > 0) Look.LOG else if (n % 4 == 1) Look.FILMIC else if (n % 4 == 2) Look.REC709 else Look.SCREEN
             val ft = Footage(Log.entries[n % Log.entries.size], if (n % 5 == 0) Levels.EXPAND else Levels.AUTO, n % 2 == 0)
             val o = draw(w, h) { r.grade(g, ft, null, 0f, toSurface = false, look = look) }
             var e = 0.0; var where = 0
@@ -328,12 +329,12 @@ class PipelineTest {
             val auto = shot(Recipe(serial(g), f)); val end = Node("2", inputs = listOf("1"), tool = Tool.SPACE)
             assertEquals("${f.log}", 0f, far(auto, codes(listOf(Node("1", g), end), f)), .2f)
             // With the output left on as well, the picture is not converted twice.
-            for (o in listOf(Output(), Output(Look.FILMIC), Output(on = false))) assertArrayEquals("${f.log} is converted once, with $o", shot(Recipe(listOf(Node("1", g), end), f, Output(Look.LOG))), shot(Recipe(listOf(Node("1", g), end), f, o)), 0f)
+            for (o in listOf(Output(), Output(Look.REC709), Output(Look.FILMIC), Output(on = false))) assertArrayEquals("${f.log} is converted once, with $o", shot(Recipe(listOf(Node("1", g), end), f, Output(Look.LOG))), shot(Recipe(listOf(Node("1", g), end), f, o)), 0f)
             if (f.log != Log.REC709) assertArrayEquals("${f.log} with all off is log", shot(Recipe(serial(g), f, Output(Look.LOG))), shot(Recipe(listOf(Node("1", g), end.copy(on = false)), f, Output(on = false))), 0f)
             if (f.log == Log.SLOG3_CINE) assertEquals(0f, far(codes(serial(g), f), codes(listOf(Node("1", g), end.copy(on = false)), f)), .1f)
         }
         // There and back again, through every space.
-        val src = codes(emptyList()); for (l in Log.spaces - Log.REC709_DISPLAY - Log.SLOG3_CINE) { val o = codes(listOf(Node("1", tool = Tool.SPACE, to = l), Node("2", inputs = listOf("1"), tool = Tool.SPACE, from = l, to = Log.SLOG3_CINE)))
+        val src = codes(emptyList()); for (l in Log.spaces - Log.REC709_SCREEN - Log.SLOG3_CINE) { val o = codes(listOf(Node("1", tool = Tool.SPACE, to = l), Node("2", inputs = listOf("1"), tool = Tool.SPACE, from = l, to = Log.SLOG3_CINE)))
             var e = 0f; for (i in src.indices) if ((0..2).all { src[i - i % 4 + it] in .2f..(if (l == Log.HLG) .6f else .8f) } && i % 4 != 3) // HLG ends 4 stops over grey
                 e = max(e, abs(src[i] - o[i]) * 1023); assertTrue("$l is $e codes off", e < 1.5f) }
     }
@@ -399,7 +400,7 @@ class PipelineTest {
     @Test fun ordinaryVideoAndLutsPassThrough() {
         load(); val src = draw(64, 64) { r.copy(false) }
         // Greys of normal video leave the Rec.709 look as they came in.
-        for (v in listOf(.1, .4, .7, .95)) for (k in listOf(Look.REC709, Look.FILMIC)) assertEquals(v, reference(Grade(), DoubleArray(3) { v }, Footage(Log.REC709), look = k)[1], 3e-3)
+        for (v in listOf(.1, .4, .7, .95)) for (k in listOf(Look.SCREEN, Look.REC709, Look.FILMIC)) assertEquals(v, reference(Grade(), DoubleArray(3) { v }, Footage(Log.REC709), look = k)[1], 3e-3)
         // A do-nothing LUT made for the clip's log must give back the clip's own signal.
         val n = 2; val cube = Cube(n, FloatArray(3), FloatArray(3) { 1f }, FloatArray(24) { val i = it / 3; (if (it % 3 == 0) i % 2 else if (it % 3 == 1) i / 2 % 2 else i / 4).toFloat() })
         for (l in listOf(Log.SAMSUNG, Log.SLOG3, Log.VLOG, Log.APPLE)) {
@@ -461,7 +462,7 @@ class PipelineTest {
         fun plane(n: Int, x: Int) = java.nio.ByteBuffer.allocateDirect(n * 2).order(java.nio.ByteOrder.nativeOrder()).also { b -> for (i in 0 until n) b.putShort(i * 2, x.toShort()) }
         e.load(Planes(w, h, 10, 1, 1, arrayOf(plane(w * h, v), plane(w * h, 512), plane(w * h, 512)), intArrayOf(w * 2, w * 2, w * 2), 0), YuvToCode(true, false, 10, false))
     }
-    private fun pic(e: Renderer, w: Int, h: Int, fill: Boolean = false, o: Float = 1f, b: app.frame.Blend = app.frame.Blend.NORMAL, g: List<Grade>? = null) = Picture(e, Recipe(serial(*(g ?: emptyList()).toTypedArray()), out = Output(if (g == null) Look.LOG else Look.REC709)), 0, w, h, fill, o, b)
+    private fun pic(e: Renderer, w: Int, h: Int, fill: Boolean = false, o: Float = 1f, b: app.frame.Blend = app.frame.Blend.NORMAL, g: List<Grade>? = null) = Picture(e, Recipe(serial(*(g ?: emptyList()).toTypedArray()), out = Output(if (g == null) Look.LOG else Look.SCREEN)), 0, w, h, fill, o, b)
 
     @Test fun stacksTracks() {
         val a = Renderer(r); val b = Renderer(r); val m = Compositor(); flat(a, 64, 36, 700); flat(b, 36, 64, 300)
@@ -568,7 +569,7 @@ class PipelineTest {
     /** A grey in the file has to be the same grey on the screen, whatever the file, the recording type or the look. */
     @Test fun greyStaysNeutral() {
         var worst = 0f
-        for (l in Log.choices) for (look in listOf(Look.REC709, Look.FILMIC)) for (full in listOf(true, false)) for (bt2020 in listOf(true, false)) for (y in 100..900 step 160) {
+        for (l in Log.choices) for (look in listOf(Look.SCREEN, Look.REC709, Look.FILMIC)) for (full in listOf(true, false)) for (bt2020 in listOf(true, false)) for (y in 100..900 step 160) {
             yuv(y, 512, 512, full, YuvToCode(full, bt2020, 10, false)); val o = draw(8, 8) { r.grade(Grade(), Footage(l, videoRange = !full), null, 0f, false, look = look) }
             worst = max(worst, maxOf(abs(o[0] - o[1]), abs(o[2] - o[1])))
         }

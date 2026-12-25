@@ -67,7 +67,12 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
         { y -> Tone.inverse(y.coerceAtLeast(0.0).pow(2.4)) },
         { x -> (Tone.SCALE * (x.coerceAtLeast(0.0) / (x.coerceAtLeast(0.0) + Tone.S)).pow(Tone.POWER)).coerceIn(0.0, 1.0).pow(1 / 2.4) }),
     /** The picture that [Display] makes for a screen, and so also ordinary video on its way through it. Not a choice for a clip. */
-    REC709_DISPLAY("Rec.709 (screen)", Gamut.REC709, true, Display::decode, Display::encode);
+    REC709_DISPLAY("Rec.709 (screen), before 0.9.5", Gamut.REC709, true, Display::decode, Display::encode),
+    /** The same with the highlights rolled off in S-Gamut3.Cine. For anything but greys that takes [Display.screen], since the channels then depend on each other. */
+    REC709_SCREEN("Rec.709 (screen)", Gamut.REC709, true, Display::decode, Display::encode);
+
+    /** A finished picture. */
+    val shown get() = this == REC709_DISPLAY || this == REC709_SCREEN
 
     /** [decode] over signals -0.1..1.1. */
     val decodeTable by lazy { FloatArray(TABLE) { decode(-.1 + 1.2 * it / (TABLE - 1)).toFloat() } }
@@ -78,9 +83,9 @@ enum class Log(val label: String, val gamut: Gamut, val expand: Boolean, val dec
     companion object {
         const val TABLE = 4096
         /** What a clip can be marked as. */
-        val choices = entries - REC709_DISPLAY
+        val choices = entries.filter { !it.shown }
         /** What a node can read or make. */
-        val spaces = listOf(REC709_DISPLAY) + (choices - REC709)
+        val spaces = listOf(REC709_SCREEN) + (choices - REC709)
     }
 }
 

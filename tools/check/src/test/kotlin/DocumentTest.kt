@@ -79,10 +79,10 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(old.toString()))
         assertEquals(Media("a", "content://1", "C1.MP4", info(9), true, true, null, Log.SAMSUNG, Levels.EXPAND), d.media.single())
         assertEquals(grades.size, d.segments.size)
-        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
+        d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(10, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 11)) }
+        val j = d.toJson(); assertEquals(11, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 12)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -136,7 +136,7 @@ class DocumentTest {
     @Test fun opensVersion05Projects() {
         val j = JSONObject(javaClass.getResource("/project-format-5.json")!!.readText())
         val d = Document.fromJson(j); check(d, "0.5.2")
-        assertEquals(listOf(null, Output(Look.FILMIC), Output(Look.LOG), Output(Look.LUT, "x", .5f, true), null), d.segments.map { it.out })
+        assertEquals(listOf(null, Output(Look.FILMIC), Output(Look.LOG), Output(Look.LUT, "x", .5f, true), Output(Look.REC709)), d.segments.map { it.out })
         assertEquals(listOf(Grade(), Grade(exposure = .5f, gain = Wheel(.2f, .1f, .1f)), Grade(contrast = 1.2f), Grade(saturation = 1.3f, layers = listOf(Layer(exposure = 1f))), Grade(temp = -20f)), d.segments.map { it.grade })
         assertEquals(serial(Grade(temp = -20f), Grade(exposure = 1f)), d.segments[4].nodes); assertEquals(Management(), d.timeline.color)
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
@@ -165,17 +165,25 @@ class DocumentTest {
     /** A project that version 0.8 itself wrote. Windows could not follow anything yet. */
     @Test fun opensVersion08Projects() {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-8.json")!!.readText())); check(d, "0.8")
-        val n = d.segments[0].nodes[0]; val a = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, exposure = 1f)
+        val n = d.segments[0].nodes[0]; val a = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, exposure = 1f, more = 0f)
         val b = Layer(key = true, kind = KeyKind.COLORS, colors = listOf(Tapped(.1f, .2f, .3f))).shaped(Shape.POLYGON); assertEquals(listOf(a, b, Layer(cx = .3f)), n.gradeAt(0).layers)
         val half = n.gradeAt(500_000).layers; assertEquals(.4f, half[0].soften, 1e-5f); assertEquals(1234567, half[0].subject); assertEquals(.6f, half[1].cx, 1e-5f); assertEquals(6, half[1].corners.size); assertEquals(b.colors, half[1].colors); assertEquals(.4f, half[2].cx, 1e-5f)
         assertTrue(half.all { it.track == 0 && it.use == app.frame.motion.Motion.FLAT }); assertNull(d.segments[0].steady); assertEquals("base-x", d.media.single().subjects.single().marks.single().base); assertEquals(setOf(0), d.tracks())
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
     }
 
+    /** A project that version 0.9.4 itself wrote. Clips graded with the Rec.709 output of then keep it, and the others get the new one. */
+    @Test fun opensVersion094Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-10.json")!!.readText())); check(d, "0.9.4"); val s = d.segments; val old = Output(Look.REC709)
+        assertEquals(Management(), d.timeline.color); assertEquals(listOf(null, old, Output(), old, Output(Look.FILMIC), old.copy(on = false)), s.map { it.out })
+        assertEquals("a node that made the picture goes on as before", Log.REC709_DISPLAY, s[5].nodes[0].to); assertEquals(listOf(old, null), s[0].versions.map { it.out }); assertEquals(Layer(shape = Shape.SUBJECT, subject = 9, hair = .8f, more = 0f), s[1].grade.layers[0])
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
     /** A project that version 0.9.1 itself wrote. Subjects had no setting for loose hair. */
     @Test fun opensVersion09Projects() {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-9.json")!!.readText())); check(d, "0.9.1"); val n = d.segments[0].nodes[0]
-        val l = Layer(cx = .3f, track = 0xabcdef, use = 5); val c = Layer(track = 77, colors = listOf(Tapped(.1f, .2f, .3f))).shaped(Shape.POLYGON); val f = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f)
+        val l = Layer(cx = .3f, track = 0xabcdef, use = 5); val c = Layer(track = 77, colors = listOf(Tapped(.1f, .2f, .3f))).shaped(Shape.POLYGON); val f = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f, more = 0f)
         assertEquals(listOf(l, c, f), n.gradeAt(0).layers); assertEquals(l.copy(cx = .7f), n.gradeAt(100_000).layers[0]); assertEquals(.5f, n.gradeAt(0).layers[2].hair)
         assertEquals(app.frame.motion.Steady(55, app.frame.motion.Calm.LEAN, 2f, .5f, 1.1f, true, true), d.segments[0].steady); assertEquals(Log.HLG, d.media.single().log)
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
@@ -198,7 +206,7 @@ class DocumentTest {
         val id = Subject.newId(); val big = 0xfffffe; assertEquals(big, Layer.of(Layer(subject = big).numbers()).subject)
         val a = Mark(80_000, listOf(Tap(.1f, .2f), Tap(.3f, .4f, false))); val b = Mark(40_000, listOf(Tap(.5f, .5f)), "base-x")
         val m = start.media[0].id; var d = start.withSubject(m, id) { it.with(a) }.withSubject(m, id) { it.with(b) }; assertEquals(listOf(b, a), d[m]!!.subjects.single().marks)
-        val l = Layer(shape = Shape.SUBJECT, subject = id, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, colors = listOf(Tapped(.1f, .2f, .3f)), corners = listOf(Corner(1f, 2f), Corner(1f, 3f), Corner(4f, 5f)))
+        val l = Layer(shape = Shape.SUBJECT, subject = id, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, more = -.3f, colors = listOf(Tapped(.1f, .2f, .3f)), corners = listOf(Corner(1f, 2f), Corner(1f, 3f), Corner(4f, 5f)))
         val g = Node("1", Grade(layers = listOf(l))).keyed(0).let { it.changed(it.grade.copy(layers = listOf(l.copy(soften = .5f))), 100_000) }; assertEquals(l.copy(soften = .4f), g.gradeAt(50_000).layers[0])
         d = d.withTimeline(d.timeline.change(d.segments[0].id) { it.copy(nodes = listOf(g)) }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
         assertTrue("a subject without marks is gone", d.withSubject(m, id) { it.without(80_000).without(40_000) }[m]!!.subjects.isEmpty())

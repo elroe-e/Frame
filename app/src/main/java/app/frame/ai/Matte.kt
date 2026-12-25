@@ -29,6 +29,22 @@ class Matte(val us: Long, val area: Area, val mask: ByteArray, val score: Float)
         val i = minOf(a.toInt(), n - 2); val j = minOf(b.toInt(), n - 2); val s = a - i; val t = b - j; val o = j * n + i
         return (at(o) * (1 - s) + at(o + 1) * s) * (1 - t) + (at(o + n) * (1 - s) + at(o + n + 1) * s) * t
     }
+    /** Places as large as a hand or an arm where the model is not sure, the largest first, at most three. Nothing of the narrow band along every outline. */
+    fun unsure(): List<Tap> {
+        val n = Tracker.MASK
+        // How many pixels away the nearest sure one is, across corners too.
+        val far = IntArray(n * n) { if (at(it) > -2.5f && at(it) < 2f) n else 0 }
+        for (i in far.indices) if (far[i] > 0) { val x = i % n; far[i] = minOf(far[i], 1 + minOf(if (x > 0) far[i - 1] else 0, if (i >= n) far[i - n] else 0, minOf(if (i >= n && x > 0) far[i - n - 1] else 0, if (i >= n && x < n - 1) far[i - n + 1] else 0))) }
+        for (i in far.indices.reversed()) if (far[i] > 0) { val x = i % n; val end = i >= n * (n - 1); far[i] = minOf(far[i], 1 + minOf(if (x < n - 1) far[i + 1] else 0, if (!end) far[i + n] else 0, minOf(if (!end && x < n - 1) far[i + n + 1] else 0, if (!end && x > 0) far[i + n - 1] else 0))) }
+        val out = ArrayList<Tap>()
+        while (out.size < 3) {
+            val k = far.indices.maxBy { far[it] }
+            if (far[k] < THICK) break
+            out += Tap(area.x + (k % n + .5f) / n * area.w, area.y + (k / n + .5f) / n * area.h)
+            for (i in far.indices) if (maxOf(Math.abs(i % n - k % n), Math.abs(i / n - k / n)) < APART) far[i] = 0
+        }
+        return out
+    }
     /** Nothing of the subject is in this frame. */
     val empty get() = mask.none { it.toInt() and 255 > 128 }
 
@@ -43,6 +59,8 @@ class Matte(val us: Long, val area: Area, val mask: ByteArray, val score: Float)
         const val STEP = 127 / 8f
         const val NOTHING = -8f
         private const val GRID = 192
+        private const val THICK = 4
+        private const val APART = 14
         /** A subject that is gone leaves nothing, whatever the model draws then. */
         fun of(us: Long, area: Area, s: Seen) = Matte(us, area, ByteArray(s.mask.size) { if (s.score < 0) 1 else Math.round(s.mask[it].coerceIn(-8f, 8f) * STEP + 128).toByte() }, s.score)
     }

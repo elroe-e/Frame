@@ -334,9 +334,9 @@ class Renderer(with: Renderer? = null) {
                 GL.glUseProgram(p.id)
                 transfer(from, 3); transfer(to, 1); texture(0, GL.GL_TEXTURE_2D, b.texture)
                 p.set("uTex", 0); p.set("uTransfer", 3); p.set("uInto", 1); p.set("uCode", scale, add)
-                val out = if (from == to || to == home) 0 else if (to == Log.REC709_DISPLAY) 2 else 1
-                p.set("uFrom", if (from == to) (if (to == home) 1 else 0) else if (from != home) 1 else if (out == 1) 2 else 0); p.set("uTo", out)
-                p.mat("uLin", from.gamut.to(if (out == 1) to.gamut else home.gamut).gl())
+                val out = if (from == to || to == home) 0 else if (to == Log.REC709_DISPLAY) 2 else if (to == Log.REC709_SCREEN) 3 else 1
+                p.set("uFrom", if (from == to) (if (to == home) 1 else 0) else if (from == Log.REC709_SCREEN) 3 else if (from != home) 1 else if (out == 1) 2 else 0); p.set("uTo", out)
+                p.mat("uLin", (if (from == Log.REC709_SCREEN) home.gamut else from.gamut).to(if (out == 1) to.gamut else home.gamut).gl())
                 draw(p, uv(b))
             }
         }
@@ -376,7 +376,7 @@ class Renderer(with: Renderer? = null) {
         /** The mask of a subject at the size of the picture, or some times smaller when it is soft. */
         private fun subject(l: Layer, m: Mattes.Three): Stage {
             val name = "subject ${l.subject}"
-            val now = listOf(l.steady, l.refine, l.swell, l.soften, l.hair)
+            val now = listOf(l.steady, l.refine, l.swell, l.soften, l.hair, l.more)
             // How large one pixel of the model is here, and how much smaller a picture may be to look that far around each place.
             val one = m.now.area.w * (w / crop[2]) / Tracker.MASK
             fun Float.div(): Int { var d = 1; while (this / d > 1.6f && d < 64) d *= 2; return d }
@@ -576,7 +576,7 @@ class Renderer(with: Renderer? = null) {
         all.forEachIndexed { i, x -> if (i == 1 || steady > 0) { texture(i, GL.GL_TEXTURE_2D, st.nets[i]); GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, n, n, GL.GL_RED, GL.GL_UNSIGNED_BYTE, ByteBuffer.allocateDirect(n * n).put(x.mask).apply { position(0) }) } }
         val p = shared.found
         GL.glUseProgram(p.id)
-        p.set("uBefore", 0); p.set("uNow", 1); p.set("uAfter", 2); p.set("uSteady", steady); p.set("uWide", 1 + 2 * l.hair); p.set("uDiv", div.toFloat()); p.set("uSize", w.toFloat(), h.toFloat())
+        p.set("uBefore", 0); p.set("uNow", 1); p.set("uAfter", 2); p.set("uSteady", steady); p.set("uWide", 1 + 2 * l.hair); p.set("uMore", l.more * 4); p.set("uDiv", div.toFloat()); p.set("uSize", w.toFloat(), h.toFloat())
         GL.glUniform4fv(p["uAreas"], 3, all.flatMap { listOf(it.area.x, it.area.y, it.area.w, it.area.h) }.toFloatArray(), 0)
         GL.glUniform4f(p["uCrop"], crop[0], crop[1], crop[2], crop[3])
         draw(p)
@@ -700,7 +700,7 @@ class Renderer(with: Renderer? = null) {
     fun again(recipe: Recipe, dither: Float, toSurface: Boolean) {
         val s = graded ?: return
         val out = recipe.out; val cube = recipe.cube; val log = recipe.seen.log
-        val look = if (recipe.look == Look.LUT && cube == null) Look.REC709 else recipe.look
+        val look = if (recipe.look == Look.LUT && cube == null) Look.SCREEN else recipe.look
         transfer(log, 3); lut(cube, 2); texture(0, GL.GL_TEXTURE_2D, s.texture)
         masked?.let { texture(1, GL.GL_TEXTURE_2D, it.texture) }
         GL.glUseProgram(output.id)

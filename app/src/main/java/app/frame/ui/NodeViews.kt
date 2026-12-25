@@ -25,7 +25,7 @@ fun Node.title() = label.ifEmpty { when (tool) { Tool.SPACE -> to.label; Tool.GR
 fun List<Node>.number(id: String) = filter { !it.mixer }.indexOfFirst { it.id == id } + 1
 
 /** What an output is called. */
-fun Output.title() = when (look) { Look.REC709 -> "Rec.709"; Look.FILMIC -> "Rec.709, before 0.5.2"; Look.LOG -> "No conversion"; Look.LUT -> lut }
+fun Output.title() = when (look) { Look.SCREEN -> "Rec.709"; Look.REC709 -> "Rec.709, before 0.9.5"; Look.FILMIC -> "Rec.709, before 0.5.2"; Look.LOG -> "No conversion"; Look.LUT -> lut }
 
 /** The graph of a grade. The picture runs from left to right. Tap a node to choose it, tap it twice to switch it on or off, and hold it for more. The color space transform at the end switches with one tap. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")

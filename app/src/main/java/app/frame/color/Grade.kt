@@ -62,8 +62,8 @@ fun Curve.sampleAround(n: Int): FloatArray {
 
 val FLAT = Curve(List(6) { (it / 6f + 1 / 24f) to .5f })
 
-/** What happens after the last node. [FILMIC] is the Rec.709 output of versions before 0.5.2. The order is the shader's. */
-enum class Look { FILMIC, LOG, LUT, REC709 }
+/** What happens after the last node. [SCREEN] is the usual one, [REC709] that of versions 0.5.2 to 0.9.4 and [FILMIC] the one before. The order is the shader's. */
+enum class Look { FILMIC, LOG, LUT, REC709, SCREEN }
 enum class Shape(val label: String) { NONE("Everything"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve"),
     /** A person or thing that the mask follows. */
     SUBJECT("Subject");
@@ -102,13 +102,15 @@ data class Layer(
     val track: Int = 0, val use: Int = app.frame.motion.Motion.FLAT,
     /** How far from the outline of a subject to look for loose strands of hair. */
     val hair: Float = .5f,
+    /** Takes in places where the model is not quite sure of the subject, or leaves out some where it is, from -1 to 1. Until 0.9.4 this was 0. */
+    val more: Float = .25f,
 ) {
     /** The key needs passes of its own. */
     val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
 
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
         angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
-        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(), hair, 0f, 0f, // two to spare, which keeps the lengths of all formats apart
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(), hair, more, 0f, // one to spare, which keeps the lengths of all formats apart
         *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
 
     /** The outline of a free shape as short straight lines, in the shape's own units. */
@@ -152,7 +154,7 @@ data class Layer(
             // project format 7, 43 in format 8, 45 in format 9 and 48 since.
             val front = when (n.size % 4) { 2 -> 38; 3 -> 43; 1 -> 45; else -> 48 }
             val rest = n.drop(front); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
-            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.let { if (front > 45) it.copy(hair = n[45]) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.let { if (front > 45) it.copy(hair = n[45], more = n[46]) else if (it.shape == Shape.SUBJECT) it.copy(more = 0f) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
                 colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
         }
     }

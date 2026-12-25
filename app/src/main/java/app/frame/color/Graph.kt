@@ -37,7 +37,7 @@ data class Node(
     /** How a layer mixer lays its inputs over each other. */
     val blend: Blend = Blend.NORMAL,
     /** What a color space node reads and makes. */
-    val from: Log = Log.SLOG3_CINE, val to: Log = Log.REC709_DISPLAY,
+    val from: Log = Log.SLOG3_CINE, val to: Log = Log.REC709_SCREEN,
     /** Settings that change over time, by the name of their [Param]. They win over [grade]. */
     val keys: Map<String, Anim> = emptyMap(),
 ) {
@@ -163,7 +163,7 @@ class Param(val name: String, val get: (Grade) -> List<Float>, val set: (Grade, 
 
 /** What happens after the last node. */
 data class Output(
-    val look: Look = Look.REC709, val lut: String = "", val lutMix: Float = 1f,
+    val look: Look = Look.SCREEN, val lut: String = "", val lutMix: Float = 1f,
     /** True when the LUT was made for S-Log3 / S-Gamut3.Cine rather than for the clip's own log. */
     val lutSLog3: Boolean = false,
     /** Switched off, the picture stays as the nodes leave it. */
@@ -186,7 +186,10 @@ data class Management(val working: Log? = Log.SLOG3_CINE, val output: Output = O
 /** Everything that turns one frame of a clip into its finished picture. The nodes' settings are those of one moment. */
 data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE) {
     /** Ordinary video comes out as it went in, whichever way the picture leaves. */
-    val seen = if (footage.log == Log.REC709 && (out.on && out.look == Look.REC709 || nodes.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY })) footage.copy(log = Log.REC709_DISPLAY) else footage
+    val seen = if (footage.log != Log.REC709) footage else {
+        fun ends(l: Look, s: Log) = out.on && out.look == l || nodes.any { it.tool == Tool.SPACE && it.to == s }
+        if (ends(Look.SCREEN, Log.REC709_SCREEN)) footage.copy(log = Log.REC709_SCREEN) else if (ends(Look.REC709, Log.REC709_DISPLAY)) footage.copy(log = Log.REC709_DISPLAY) else footage
+    }
     val start get() = working ?: seen.log
 
     /** The color space in which each node gets its picture. */
@@ -198,7 +201,7 @@ data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Fo
     /** The space the last node leaves the picture in. */
     val end get() = spaces.getValue(Node.START)
     /** The nodes have made the finished picture already. Converting it again would spoil it, so the output does nothing. */
-    val finished get() = end == Log.REC709_DISPLAY
+    val finished get() = end.shown
     /** The look that is really used. */
     val look get() = if (finished || !out.on) Look.LOG else out.look
 }

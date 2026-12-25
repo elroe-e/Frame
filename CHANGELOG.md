@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.5
+- Subject masks: skin in front of a wall of nearly the same color no longer drops out so easily. The model was only half sure there, and Frame left out everything below the half. New masks now take in places that are nearly half sure.
+- New slider, Take in unsure places: higher fills in missing shoulders, faces and fingers, lower keeps more of the background out. It works at once, without tracking again. Masks from before start at 0, which is how they looked.
+- After a tap, question marks show larger places where the model is not sure. Tap those that belong to the subject before tracking.
+- Rec.709 output: strong, bright colors keep more of their color, as with a color space transform in other grading programs. Greys are the same as before.
+- Clips that were already graded keep their look, as "Rec.709, before 0.9.5" in the list of outputs. Choose Rec.709 there for the new one. Clips without a grade change over by themselves.
+- Not in this version: loose hair and a hair clip far from the head can still be left out.
+- Project format 11. Older projects open as before.
+
 ## 0.9.4
 - Subject masks: many taps no longer make the mask worse. With 8 taps on a frame the model missed about twice as much of the person. Frame now gives it at most 7, and a "Not this" tap only while the mask covers its place.
 - Masks that were tracked with 8 taps or with "Not this" taps stay as they are until "Track again for a better mask" is pressed on the Masks tab.

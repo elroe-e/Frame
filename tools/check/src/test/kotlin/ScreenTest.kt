@@ -78,7 +78,7 @@ class ScreenTest {
     @Test fun readsHowClipsWereRecorded() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); p.change { d -> d.copy(media = d.media.map { if (it.id == "a") it.copy(uri = "file:///tmp/clips/tags-pq.mp4") else it }) }; idle()
-            assertEquals(Look.LOG, a.recorded(p.media[0]).look); assertEquals(Look.REC709, a.recorded(p.media[0].copy(log = Log.REC709)).look)
+            assertEquals(Look.LOG, a.recorded(p.media[0]).look); assertEquals(Look.SCREEN, a.recorded(p.media[0].copy(log = Log.REC709)).look)
             press(a, "Look"); idle(); press(a, "S-Log3 / S-Gamut3.Cine  ▾"); idle()
             org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getButton(android.content.DialogInterface.BUTTON_NEUTRAL).performClick()
             for (i in 0 until 100) { if (p.media[0].log != Log.SLOG3_CINE) break; Thread.sleep(50); idle() }
@@ -191,10 +191,10 @@ class ScreenTest {
     @Test fun everythingOffShowsLog() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a); val s = { p.segments[0] }; val look = { a.recipe()!!.look }
-            press(a, "Nodes"); idle(); shot(a, "out-on"); assertEquals(Look.REC709, look()); find(a, "Color space transform on").performClick(); idle(); assertEquals(Look.LOG, look()); assertTrue(has(a, "Off. The picture is")); shot(a, "out-off")
-            find(a, "Color space transform off").performClick(); idle(); assertNull(s().out); assertEquals(Look.REC709, look())
+            press(a, "Nodes"); idle(); shot(a, "out-on"); assertEquals(Look.SCREEN, look()); find(a, "Color space transform on").performClick(); idle(); assertEquals(Look.LOG, look()); assertTrue(has(a, "Off. The picture is")); shot(a, "out-off")
+            find(a, "Color space transform off").performClick(); idle(); assertNull(s().out); assertEquals(Look.SCREEN, look())
             // The step, its list and the Look tab are one setting.
-            find(a, "Color space transform").performClick(); idle(); pickItem(1); assertEquals(Output(Look.FILMIC), s().out); press(a, "Look"); idle(); press(a, "Off"); idle(); press(a, "Nodes"); idle(); assertEquals(Look.LOG, look()); find(a, "Color space transform off").performClick(); idle(); assertEquals(Look.REC709, look())
+            find(a, "Color space transform").performClick(); idle(); pickItem(2); assertEquals(Output(Look.FILMIC), s().out); press(a, "Look"); idle(); press(a, "Off"); idle(); press(a, "Nodes"); idle(); assertEquals(Look.LOG, look()); find(a, "Color space transform off").performClick(); idle(); assertEquals(Look.SCREEN, look())
             // The end of the graph is the same switch.
             val g = all(a.window.decorView).filterIsInstance<GraphView>().first { it.isShown }; for ((i, act) in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).withIndex()) g.dispatchTouchEvent(MotionEvent.obtain(0L, i * 10L, act, g.end().centerX(), g.end().centerY(), 0)); idle(); assertEquals(Look.LOG, look()); find(a, "Undo").performClick(); idle()
             // A grade from before 0.5.2 has an output of its own, which waits while a node of the timeline does the work.
@@ -559,8 +559,8 @@ class ScreenTest {
 
     /** Tapping, tracking and mending a subject on the Color page. A stand-in for the model finds a disc around the first tap that wanders to the right. */
     @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun masksThatFollowASubject() {
-        val at = ArrayList<List<app.frame.ai.Tap>>(); var slow = 0L
-        val find = object : app.frame.ai.Finder { override fun step(rgb: FloatArray, taps: List<app.frame.ai.Tap>?, rough: FloatArray?): app.frame.ai.Seen { if (taps != null) at += taps; Thread.sleep(slow); return app.frame.ai.Seen(FloatArray(128 * 128) { 30f - hypot(it % 128 - 64f, it / 128 - 64f) }, 5f, .9f) } }
+        val at = ArrayList<List<app.frame.ai.Tap>>(); var slow = 0L; var arm = false
+        val find = object : app.frame.ai.Finder { override fun step(rgb: FloatArray, taps: List<app.frame.ai.Tap>?, rough: FloatArray?): app.frame.ai.Seen { if (taps != null) at += taps; Thread.sleep(slow); return app.frame.ai.Seen(FloatArray(128 * 128) { if (arm && it % 128 in 104..116 && it / 128 in 58..70) 0f else 30f - hypot(it % 128 - 64f, it / 128 - 64f) }, 5f, .9f) } }
         class Clip : app.frame.ai.Walk {
             override fun goTo(us: Long) = true; override val aspect = 16 / 9f; override fun cut(a: app.frame.ai.Area) = FloatArray(3); override fun close() {}
             override fun walk(fromUs: Long, toUs: Long, each: (Long) -> Boolean): Boolean { var t = fromUs; val d = if (toUs < fromUs) -40_000 else 40_000; while (if (d > 0) t <= toUs + 20_000 else t >= toUs - 20_000) { if (t !in 0 until 3_000_000) return true; if (!each(t)) return false; t += d }; return false }
@@ -586,6 +586,9 @@ class ScreenTest {
             tap(.8f, .5f); assertEquals(2, subject()!!.marks[0].taps.size); find(a, "Undo").performClick(); idle(); assertEquals(3, subject()!!.marks[0].taps.size)
             // Exporting now would leave the mask empty nearly everywhere.
             assertEquals(1, p.unfollowed(p.document.timeline).size)
+            assertTrue(v.asked.isEmpty()); arm = true; tab(a, "Add to the mask"); idle(); tap(.8f, .5f); tap(.4f, .5f); until("asked") { "question marks" in words() }; assertEquals(1, v.asked.size); shot(a, "subject-asked")
+            val q = v.asked[0]; tap(q.x, q.y); until("answered") { v.asked.isEmpty() && "Looking at" !in words() }; assertTrue(subject()!!.marks[0].taps.last().on)
+            tab(a, "Not this"); idle(); arm = false; repeat(3) { find(a, "Undo").performClick(); idle() }; assertEquals(3, subject()!!.marks[0].taps.size)
             slow = 5; tab(a, "Track through the clip"); idle(); assertEquals(1, Jobs.all().filterIsInstance<app.frame.media.Follow>().size); assertTrue(words(), "Stop" in words())
             val service = Robolectric.buildService(app.frame.media.JobService::class.java).create(); service.get().onStartCommand(null, 0, 1); until("progress") { Regex("Tracking, [1-9]").containsMatchIn(words()) }; shot(a, "subject-tracking"); until("tracked") { "Tracked through this whole clip." in words() }; shot(a, "subject-tracked")
             assertEquals("the model needs only the taps on the subject, because its mask leaves out the third by itself", listOf(2, 2), at.takeLast(2).map { it.size }); assertNotNull(p.matte(p.media[0], subject()!!.id, 2_900_000)); assertTrue(p.unfollowed(p.document.timeline).isEmpty())

@@ -450,6 +450,10 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     /** The taps that mark a subject in this frame, and what a new one does. It gets the place and how near a dot a finger still touches it, all in shares of the picture. */
     var dots: List<app.frame.ai.Tap> = emptyList()
         set(v) { if (field != v) { field = v; invalidate() } }
+    /** Places where the model is not sure. */
+    var asked: List<app.frame.ai.Tap> = emptyList()
+        set(v) { if (field != v) { field = v; invalidate() } }
+    private val sign = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = 14 * d; typeface = android.graphics.Typeface.DEFAULT_BOLD; color = 0xffffffff.toInt() }
     var onDot: (Float, Float, Pair<Float, Float>) -> Unit = { _, _, _ -> }
     /** What to tap while [picking]. */
     var asks = ""
@@ -497,6 +501,10 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         c.concat(if (l.shape == Shape.SUBJECT) still else along)
         val d = if (l.shape == Shape.SUBJECT) d else s1
         if (l.shape == Shape.SUBJECT) {
+            for (t in asked) {
+                val x = picture.left + t.x * picture.width(); val y = picture.top + t.y * picture.height()
+                fill.color = 0xb0000000.toInt(); c.drawCircle(x, y, 10.5f * d, fill); c.drawText("?", x, y + 5 * d, sign)
+            }
             for (t in dots) {
                 val x = picture.left + t.x * picture.width(); val y = picture.top + t.y * picture.height()
                 fill.color = 0xff000000.toInt(); c.drawCircle(x, y, 10.5f * d, fill)

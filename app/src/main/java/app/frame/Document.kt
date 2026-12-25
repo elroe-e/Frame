@@ -12,6 +12,7 @@ import app.frame.color.Cube
 import app.frame.color.Management
 import app.frame.color.Node
 import app.frame.color.Output
+import app.frame.color.Tool
 import app.frame.color.Recipe
 import app.frame.color.chain
 import app.frame.media.VideoInfo
@@ -317,7 +318,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             })) }))
 
     companion object {
-        const val VERSION = 10
+        const val VERSION = 11
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -339,7 +340,9 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
 
         /** Reads any version Frame has ever written. App versions 0.1 and 0.2 did not number their files; format 2
          *  (0.3) had no media pool, and format 3 (0.4) one lane of pieces without places of their own. */
-        fun fromJson(j: JSONObject): Document = when {
+        fun fromJson(j: JSONObject): Document = read(j).let { if (j.optInt("version") < 11) it.screened(j.optInt("version") >= 6) else it }
+
+        private fun read(j: JSONObject): Document = when {
             j.optInt("version") > VERSION -> throw IllegalArgumentException("This project was saved by a newer version of Frame.")
             j.has("clips") -> version01(j.getJSONArray("clips"))
             j.has("segments") -> Document(j.getJSONArray("media").map { media(it) }).waiting(j.getJSONArray("segments").map {
@@ -362,7 +365,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),
-            if (version >= 6) Management(t.optString("working").ifEmpty { null }?.let(Log::valueOf), Output.fromJson(t.getJSONObject("output"))) else Management(),
+            if (version >= 6) Management(t.optString("working").ifEmpty { null }?.let(Log::valueOf), Output.fromJson(t.getJSONObject("output"))) else Management(output = Output(Look.REC709)),
             t.optJSONArray("groups")?.map { Group(it.getString("id"), it.getString("name"), graph(it.getJSONArray("pre")), graph(it.getJSONArray("post"))) } ?: emptyList(), graph(t.optJSONArray("nodes")))
 
         /**
@@ -370,7 +373,21 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
          * Until format 4 (0.5.1), REC709 meant today's FILMIC: grades made with it keep it, and clips nobody graded get the new one.
          */
         private fun output(grade: JSONObject, version: Int) = Output.fromJson(grade)
-            .let { if (version < 5 && it.look == Look.REC709 && !Grade.fromJson(grade).neutral) it.copy(look = Look.FILMIC) else it }.takeIf { it != Output() }
+            .let { if (version < 5 && it.look == Look.REC709 && !Grade.fromJson(grade).neutral) it.copy(look = Look.FILMIC) else it }.takeIf { it != Output(Look.REC709) }
+
+        /** Until format 10 (0.9.4) the usual output was [Look.REC709]. What was graded with it keeps it, and everything else gets the new one. */
+        private fun Document.screened(own: Boolean): Document {
+            fun List<Node>.plain() = all { it.tool == Tool.GRADE && it.grade.neutral && it.keys.isEmpty() }
+            fun Output.now(plain: Boolean) = if (plain && look == Look.REC709) copy(look = Look.SCREEN) else this
+            fun Version.now(usual: Output) = if (out == null && !nodes.plain()) copy(out = usual.takeIf { it.look == Look.REC709 }) else this
+            return copy(media = media.map { m -> m.copy(grades = m.grades.map { it.now(timeline.color.output) }) }, timelines = timelines.map { t ->
+                val old = t.color.output; val new = old.now(true); val over = t.nodes.plain()
+                t.copy(color = t.color.copy(output = new), lanes = t.lanes.map { l -> l.copy(items = l.items.map { s ->
+                    val out = (s.out ?: old).now(s.nodes.plain() && over && s.group == null)
+                    s.copy(out = if (out == new && (s.out == null || !own)) null else out, versions = s.versions.map { it.now(old) })
+                }) })
+            })
+        }
 
         /** Older timelines: pieces end to end, and perhaps some whose file had not been read yet. */
         private fun Document.waiting(l: List<Segment>): Document {

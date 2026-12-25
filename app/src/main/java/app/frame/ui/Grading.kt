@@ -61,7 +61,7 @@ internal class Grading(private val a: MainActivity) {
     /** Nothing in this node has keys but the places of its masks. */
     val placesOnly get() = node.keys.keys.all { it.startsWith("mask") }
 
-    private fun display(l: List<Node>) = l.any { it.tool == Tool.SPACE && it.to == Log.REC709_DISPLAY }
+    private fun display(l: List<Node>) = l.any { it.tool == Tool.SPACE && it.to.shown }
 
     fun put(l: List<Node>, done: Boolean = true) {
         val s = seg ?: return
@@ -90,7 +90,7 @@ internal class Grading(private val a: MainActivity) {
         if (scope == Scope.ALL && s.out == null) a.apply(a.line.copy(color = a.line.color.copy(output = o)), true) else a.apply(a.line.change(s.id) { it.copy(out = own(o)) }, true, s.id) }
 
     private fun chooseOutput() {
-        val all = listOf(Output(), Output(Look.FILMIC)) + a.project.luts().map { Output(Look.LUT, it) }
+        val all = listOf(Output(), Output(Look.REC709), Output(Look.FILMIC)) + a.project.luts().map { Output(Look.LUT, it) }
         AlertDialog.Builder(a).setTitle("Color space transform to").setSingleChoiceItems(all.map { it.title() }.toTypedArray(), all.indexOfFirst { it.look == out.look && it.lut == out.lut }) { d, i ->
             set(if (all[i].look == Look.LUT) out.copy(look = Look.LUT, lut = all[i].lut, on = true) else all[i]); d.dismiss() }.setNegativeButton("Cancel", null).show()
     }
@@ -257,7 +257,7 @@ internal class Grading(private val a: MainActivity) {
                 AlertDialog.Builder(a).setTitle(title).setSingleChoiceItems(Log.spaces.map { it.label }.toTypedArray(), Log.spaces.indexOf(now)) { d, i -> edit { it.f(Log.spaces[i]) }; d.dismiss() }.setNegativeButton("Cancel", null).show()
             }.also { rows.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }) }
             pick("From", n.from) { copy(from = it) }; pick("To", n.to) { copy(to = it) }
-            rows.addView(a.words(if (n.to == Log.REC709_DISPLAY) "Makes the finished picture, with highlights rolled off, so the color space transform at the end is not used while this node is on." else "Nodes after this one work in ${n.to.label}. The color space transform at the end, if it is on, still makes the finished picture.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), dp(4)) })
+            rows.addView(a.words(if (n.to.shown) "Makes the finished picture, with highlights rolled off, so the color space transform at the end is not used while this node is on." else "Nodes after this one work in ${n.to.label}. The color space transform at the end, if it is on, still makes the finished picture.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), dp(4)) })
         }
         a.options(listOfNotNull(Triple(if (n.on) "Turn off" else "Turn on", false) { toggle(n.id) }, Triple("Name…", false) { rename(n) },
             Triple("Only in its masks", n.limit) { if (n.grade.layers.isEmpty()) a.toast("Add a mask on the Masks tab first.") else edit { it.copy(limit = !it.limit) } }.takeIf { n.tool == Tool.GRADE },

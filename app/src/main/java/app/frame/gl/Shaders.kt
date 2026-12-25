@@ -192,6 +192,8 @@ $UV
     /** S-Log3 / S-Gamut3.Cine as a picture for a Rec.709 screen. */
     private val DISPLAY = """
 const mat3 TO_709 = ${mat(Gamut.S_GAMUT3_CINE, Gamut.REC709)};
+const mat3 TO_CINE = ${mat(Gamut.REC709, Gamut.S_GAMUT3_CINE)};
+vec3 curve(vec3 l) { return mix(1.099296826809 * pow(l, vec3(0.45)) - 0.099296826809, 4.5 * l, lessThan(l, vec3(0.018053968511))); }
 vec3 display(vec3 c) {
     vec3 l = TO_709 * toLinear(min(c, 1.1)); // the camera clips below 1.0
     // Colours inside Rec.709 stay as they are. The few outside meet the edge softly.
@@ -200,8 +202,18 @@ vec3 display(vec3 c) {
     vec3 over = max(d - 0.95, 0.0);
     l = peak - peak * (min(d, 0.95) + over / (1.0 + over / 0.05));
     l = clamp(l, 0.0, ${glsl(Display.PEAK)});
-    l = ${glsl(Display.A)} * l / (l + ${glsl(Display.B)});
-    return mix(1.099296826809 * pow(l, vec3(0.45)) - 0.099296826809, 4.5 * l, lessThan(l, vec3(0.018053968511)));
+    return curve(${glsl(Display.A)} * l / (l + ${glsl(Display.B)}));
+}
+/** See [Display.screen] and [Display.scene]. */
+vec3 screen(vec3 c) {
+    vec3 l = min(toLinear(min(c, 1.1)), ${glsl(Display.PEAK)});
+    l = mix(${glsl(Display.A)} * l / (l + ${glsl(Display.B)}), l * ${glsl(Display.A / Display.B)}, lessThan(l, vec3(0.0)));
+    return curve(clamp(TO_709 * l, 0.0, 1.0));
+}
+vec3 scene(vec3 v) {
+    v = clamp(v, 0.0, 1.0);
+    vec3 l = TO_CINE * mix(pow((v + 0.099296826809) / 1.099296826809, vec3(1.0 / 0.45)), v / 4.5, lessThan(v, vec3(4.5 * 0.018053968511)));
+    return ${glsl(Display.B)} * l / (${glsl(Display.A)} - l);
 }
 """
 
@@ -222,8 +234,10 @@ void main() {
     // First to S-Log3 / S-Gamut3.Cine, unless it is that or only the levels change.
     if (uFrom == 1) v = toLog(uLin * vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0)));
     if (uFrom == 2) v = toLog(uLin * toLinear(v));
+    if (uFrom == 3) v = toLog(uLin * scene(v));
     if (uTo == 1) v = vec3(into(v.r), into(v.g), into(v.b));
     if (uTo == 2) v = display(v);
+    if (uTo == 3) v = screen(v);
     o = vec4(v, 1.0);
 }
 """
@@ -485,13 +499,13 @@ precision highp float;
 uniform highp sampler2D uBefore, uNow, uAfter;
 uniform vec4 uAreas[3], uCrop;
 uniform vec2 uSize;
-uniform float uDiv, uSteady, uWide;
+uniform float uDiv, uSteady, uWide, uMore;
 out vec4 o;
 // The model is unsure for some way on both sides of the edge, which would leave the subject grey there.
 vec3 at(sampler2D t, vec4 a, vec2 p) {
     vec2 q = (p - a.xy) / a.zw;
     if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return vec3(0.0);
-    float sure = (texture(t, q).r * 255.0 - 128.0) / 15.875; // from -8 to 8, and 0 at the edge
+    float sure = (texture(t, q).r * 255.0 - 128.0) / 15.875 + uMore; // from -8 to 8, and 0 at the edge
     return vec3(1.0 / (1.0 + exp(-5.0 * sure)), smoothstep(0.5, 1.5, sure), smoothstep(-uWide - 1.0, -uWide, sure));
 }
 void main() {
@@ -754,6 +768,7 @@ void main() {
     vec3 s = c;
     if (uLook == 0) s = filmic(c);
     if (uLook == 3) s = display(c);
+    if (uLook == 4) s = screen(c);
     if (uLook == 2) {
         vec3 l = c;
         if (uLutOwn) {

@@ -107,17 +107,21 @@ object Display {
     val B = PEAK * (1 - ADAPTED) / (PEAK - 1)
     val A = (PEAK + B) / PEAK
 
-    fun encode(scene: Double): Double {
-        val t = scene.coerceIn(0.0, PEAK).let { A * it / (it + B) }
-        return if (t < .018053968511) 4.5 * t else 1.099296826809 * t.pow(.45) - .099296826809
-    }
+    fun encode(scene: Double) = curve(scene.coerceIn(0.0, PEAK).let { A * it / (it + B) })
+
+    private fun curve(t: Double) = if (t < .018053968511) 4.5 * t else 1.099296826809 * t.pow(.45) - .099296826809
 
     /** Scene light that [encode] turns into this signal, so ordinary video passes through unchanged. */
     fun decode(signal: Double): Double {
-        val y = signal.coerceIn(0.0, 1.0)
-        val t = if (y < 4.5 * .018053968511) y / 4.5 else ((y + .099296826809) / 1.099296826809).pow(1 / .45)
+        val t = light(signal)
         return B * t / (A - t)
     }
+    private fun light(signal: Double) = signal.coerceIn(0.0, 1.0).let { y -> if (y < 4.5 * .018053968511) y / 4.5 else ((y + .099296826809) / 1.099296826809).pow(1 / .45) }
+
+    /** Scene light in S-Gamut3.Cine to the picture for the screen. The roll-off comes before the change to Rec.709, so bright colors keep more of their color. What the screen cannot show is cut off. */
+    fun screen(scene: DoubleArray) = (Gamut.S_GAMUT3_CINE.to(Gamut.REC709) * DoubleArray(3) { i -> minOf(scene[i], PEAK).let { if (it > 0) A * it / (it + B) else it * A / B } }).let { t -> DoubleArray(3) { curve(t[it].coerceIn(0.0, 1.0)) } }
+    /** The scene that [screen] turns into this picture. */
+    fun scene(picture: DoubleArray) = (Gamut.REC709.to(Gamut.S_GAMUT3_CINE) * DoubleArray(3) { light(picture[it]) }).let { t -> DoubleArray(3) { B * t[it] / (A - t[it]) } }
 }
 
 /**
