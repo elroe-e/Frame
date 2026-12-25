@@ -383,9 +383,9 @@ class Renderer(with: Renderer? = null) {
             val whole = flat(begin)
             fun little(d: Int): Stage = if (d == 1) whole else little(d / 2).let { l -> pass("$name little $d", listOf(l), emptyList(), d) { val p = shared.small; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, l.texture); p.set("uTex", 0); p.set("uStep", 2); draw(p) } }
             // Loose hair is found by looking further, which also lets more of the background in.
-            val reach = Math.pow(2.0, l.hair.toDouble()).toFloat()
-            val first = (one * LOOKS[0] * reach).div()
-            val found = pass("$name found $now", emptyList(), listOf(m.before.takeIf { l.steady > 0 }, m.now, m.after.takeIf { l.steady > 0 }, l.steady, crop), first) { st -> found(st, m, l.steady, first, w, h, crop) }
+            val reach = Math.pow(2.0, l.hair * 2 - .5).toFloat()
+            val first = minOf(one, one * LOOKS[0] * reach).div() // fine enough to hold what the model is sure of
+            val found = pass("$name found $now", emptyList(), listOf(m.before.takeIf { l.steady > 0 }, m.now, m.after.takeIf { l.steady > 0 }, l.steady, crop), first) { st -> found(st, m, l, first, w, h, crop) }
             // From far to near: each look starts from the edge that the one before found, and finds it more finely.
             var s = found; var div = first
             val looks = LOOKS.map { it * reach }.filter { it > 1 || one * it > .6f } // nothing is finer than the picture
@@ -567,7 +567,8 @@ class Renderer(with: Renderer? = null) {
     }
 
     /** Draws what the model found for the frames around this one, [div] times smaller than the picture of [w] by [h]. */
-    private fun found(st: Step, m: Mattes.Three, steady: Float, div: Int, w: Int, h: Int, crop: List<Float>) {
+    private fun found(st: Step, m: Mattes.Three, l: Layer, div: Int, w: Int, h: Int, crop: List<Float>) {
+        val steady = l.steady
         val all = listOf(m.before ?: m.now, m.now, m.after ?: m.now)
         val n = Tracker.MASK
         if (st.nets.isEmpty()) st.nets = IntArray(3) { GL.glActiveTexture(GL.GL_TEXTURE0 + it); newTexture(GL.GL_TEXTURE_2D, GL.GL_LINEAR).also { GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_R8, n, n) } }
@@ -575,7 +576,7 @@ class Renderer(with: Renderer? = null) {
         all.forEachIndexed { i, x -> if (i == 1 || steady > 0) { texture(i, GL.GL_TEXTURE_2D, st.nets[i]); GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, n, n, GL.GL_RED, GL.GL_UNSIGNED_BYTE, ByteBuffer.allocateDirect(n * n).put(x.mask).apply { position(0) }) } }
         val p = shared.found
         GL.glUseProgram(p.id)
-        p.set("uBefore", 0); p.set("uNow", 1); p.set("uAfter", 2); p.set("uSteady", steady); p.set("uDiv", div.toFloat()); p.set("uSize", w.toFloat(), h.toFloat())
+        p.set("uBefore", 0); p.set("uNow", 1); p.set("uAfter", 2); p.set("uSteady", steady); p.set("uWide", 1 + 2 * l.hair); p.set("uDiv", div.toFloat()); p.set("uSize", w.toFloat(), h.toFloat())
         GL.glUniform4fv(p["uAreas"], 3, all.flatMap { listOf(it.area.x, it.area.y, it.area.w, it.area.h) }.toFloatArray(), 0)
         GL.glUniform4f(p["uCrop"], crop[0], crop[1], crop[2], crop[3])
         draw(p)
@@ -774,7 +775,7 @@ class Renderer(with: Renderer? = null) {
 
     companion object {
         val WHOLE = listOf(0f, 0f, 1f, 1f)
-        /** How far the looks for the edge of a subject reach, in pixels of the model's mask. On 47 portraits with exact masks this took the error near the edge from 12 to 7 percent. */
-        private val LOOKS = floatArrayOf(2f, 1f, .5f, .25f)
+        /** How far the looks for the edge of a subject reach, in pixels of the model's mask. Looking further finds more hair, but on moving clips it dropped parts of people and lit walls of a similar color. */
+        private val LOOKS = floatArrayOf(1f, .5f, .25f)
     }
 }

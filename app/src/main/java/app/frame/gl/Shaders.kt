@@ -477,29 +477,31 @@ void main() {
 
     /**
      * What the mask model found, for the part of the picture in view. Its own picture is small and may cover only an area.
-     * [uSteady] takes away what flickers: the middle one of three frames.
+     * [uSteady] takes away what flickers: the middle one of three frames. With the mask come the least and the most that
+     * [EDGE] may make of it: the model has the last word wherever it is sure.
      */
     const val FOUND = """#version 300 es
 precision highp float;
 uniform highp sampler2D uBefore, uNow, uAfter;
 uniform vec4 uAreas[3], uCrop;
 uniform vec2 uSize;
-uniform float uDiv, uSteady;
+uniform float uDiv, uSteady, uWide;
 out vec4 o;
 // The model is unsure for some way on both sides of the edge, which would leave the subject grey there.
-float at(sampler2D t, vec4 a, vec2 p) {
+vec3 at(sampler2D t, vec4 a, vec2 p) {
     vec2 q = (p - a.xy) / a.zw;
-    if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return 0.0;
-    return 1.0 / (1.0 + exp(-5.0 * (texture(t, q).r * 255.0 - 128.0) / 15.875));
+    if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return vec3(0.0);
+    float sure = (texture(t, q).r * 255.0 - 128.0) / 15.875; // from -8 to 8, and 0 at the edge
+    return vec3(1.0 / (1.0 + exp(-5.0 * sure)), smoothstep(0.5, 1.5, sure), smoothstep(-uWide - 1.0, -uWide, sure));
 }
 void main() {
     vec2 p = uCrop.xy + gl_FragCoord.xy * uDiv / uSize * uCrop.zw;
-    float m = at(uNow, uAreas[1], p);
+    vec3 m = at(uNow, uAreas[1], p);
     if (uSteady > 0.0) {
-        float a = at(uBefore, uAreas[0], p), b = at(uAfter, uAreas[2], p);
+        vec3 a = at(uBefore, uAreas[0], p), b = at(uAfter, uAreas[2], p);
         m = mix(m, max(min(a, b), min(max(a, b), m)), uSteady);
     }
-    o = vec4(m, 0.0, 0.0, 1.0);
+    o = vec4(m, 1.0);
 }
 """
     /**
@@ -550,8 +552,9 @@ out vec4 o;
 $LARGER
 void main() {
     vec4 a = larger(uGuide, uDiv);
-    float m = larger(uMask, uFirst).r, g = dot(a.rgb, texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb) + a.a;
-    o = vec4(mix(m, clamp((g - uCut) / (1.0 - 2.0 * uCut), 0.0, 1.0), uRefine), 0.0, 0.0, 1.0);
+    vec3 m = larger(uMask, uFirst).rgb;
+    float g = dot(a.rgb, texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb) + a.a;
+    o = vec4(mix(m.r, clamp((g - uCut) / (1.0 - 2.0 * uCut), m.g, max(m.g, m.b)), uRefine), 0.0, 0.0, 1.0);
 }
 """
     /** The masks of a node's subjects side by side in one picture. */

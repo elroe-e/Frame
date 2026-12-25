@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.3
+- Subject masks: part of a shoulder or hand could drop out, and a patch of wall could be lit, where the two had a similar color. This came with the new edge of 0.9.2, which looked too far around itself. It now looks half as far, and where the mask model is sure, its mask stands.
+- Loose hair at 50% now looks as far as 0% did before, and 100% as far as 50% did.
+- Color wheels: only the wheel and its bar react to touch. Beside the wheel the page scrolls, also at the end of the Masks tab. The empty parts of the warper no longer hold on to a touch either.
+- Not in this version: where the mask model itself loses part of the subject, that frame still needs a tap.
+
 ## 0.9.2
 - Sharper subject masks: the subject is now fully inside its mask up to the edge, where it used to turn grey, and less of the background glows around it. This also holds for masks that were tracked before, without tracking again.
 - Finer edges around hair, with a new slider, Loose hair: higher finds strands further from the head, lower keeps the background cleaner.

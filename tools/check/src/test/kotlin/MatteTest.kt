@@ -114,7 +114,7 @@ class MatteTest {
         fun off(a: FloatArray, from: Float) = a.indices.filter { abs(disc(it % 640, it / 640)) > from }.maxOf { abs(a[it] - if (disc(it % 640, it / 640) > 0) 1f else 0f) }
         val sharp = mask(l, 20); val raw = mask(l.copy(refine = 0f), 20)
         fun wrong(a: FloatArray) = a.indices.sumOf { abs(a[it] - (disc(it % 640, it / 640) + .5f).coerceIn(0f, 1f)).toDouble() }
-        println("wrong pixels: ${wrong(sharp).toInt()} with the edges of the picture, ${wrong(raw).toInt()} without, of ${(PI * 1600).toInt()}"); assertTrue("half a pixel along the edge", wrong(sharp) < 2 * PI * 40 * .55 && wrong(sharp) < wrong(raw) * .85); assertTrue("${off(sharp, 3f)}", off(sharp, 3f) < .1f)
+        println("wrong pixels: ${wrong(sharp).toInt()} with the edges of the picture, ${wrong(raw).toInt()} without, of ${(PI * 1600).toInt()}"); assertTrue("half a pixel along the edge", wrong(sharp) < 2 * PI * 40 * .55 && wrong(sharp) < wrong(raw) * .95); assertTrue("${off(sharp, 3f)}", off(sharp, 3f) < .1f)
         for (x in listOf(0f, 1f)) { val o = mask(l.copy(hair = x), 20); assertTrue("hair $x: ${wrong(o)}", wrong(o) < 180); assertTrue(off(o, 5f) < .1f) }
         val turnedOut = mask(l.copy(invert = true), 20); assertEquals(1f, turnedOut[0], .02f); assertEquals(0f, turnedOut[180 * 640 + 200], .02f)
         val more = mask(l.copy(swell = .5f), 20).sum(); val less = mask(l.copy(swell = -.5f), 20).sum(); assertTrue("$less ${sharp.sum()} $more", less < sharp.sum() * .85 && more > sharp.sum() * 1.15)
@@ -125,6 +125,27 @@ class MatteTest {
         // Together with a key and a second mask that shares the subject.
         val g = listOf(l.copy(push = Wheel(master = 1 / 3f)), l.copy(invert = true, push = Wheel(master = -1 / 3f))); val a = PipelineTest.draw(640, 360) { r.grade(Recipe(serial(Grade(layers = g)), media.footage, Output(Look.LOG)), 0f, false) }; val z = PipelineTest.draw(640, 360) { r.grade(Recipe(serial(Grade()), media.footage, Output(Look.LOG)), 0f, false) }
         assertEquals(.1f, a[(180 * 640 + 200) * 4] - z[(180 * 640 + 200) * 4], .005f); assertEquals(-.1f, a[4] - z[4], .005f)
+        r.mattes = { null }
+    }
+
+    /**
+     * Skin and wall that look alike, with dark hair beside them: no single rule from color to mask fits there, and the edge of
+     * 0.9.2 dropped the shoulder and lit the wall. Where the model is sure, its mask has to stand.
+     */
+    @Test fun aShoulderBesideAWallOfItsColorStays() {
+        val w = 640; val h = 640; val n = Tracker.MASK; val r = PipelineTest.r; val one = w / n
+        fun plane(k: Int, f: (Int, Int) -> Int) = java.nio.ByteBuffer.allocateDirect((w / k) * (h / k)).also { b -> for (y in 0 until h / k) for (x in 0 until w / k) b.put(f(x * k, y * k).toByte()); b.rewind() }
+        // The person is on the left. Dark hair hangs along the edge, with skin only a little lighter than the wall under it.
+        fun edge(y: Int) = 320 + 60 * kotlin.math.sin(y / 90.0)
+        fun light(x: Int, y: Int) = if (x >= edge(y)) 128 else if (y % 160 < 90 && x > edge(y) - 45) 50 else 136
+        r.load(Planes(w, h, 8, 1, 1, arrayOf(plane(1, ::light), plane(1) { _, _ -> 128 }, plane(1) { _, _ -> 128 }), intArrayOf(w, w, w), 0), app.frame.color.YuvToCode(true, false, 8, false))
+        val m = ByteArray(n * n) { i -> val x = (i % n + .5) * one; val y = (i / n + .5) * one; (128 + ((edge(y.toInt()) - x) / one * 1.5).coerceIn(-8.0, 8.0) * 15.875).toInt().coerceIn(0, 255).toByte() }
+        r.mattes = { Mattes.Three(null, Matte(0, Area.WHOLE, m, 9f), null) }
+        fun go(g: Grade) = PipelineTest.draw(w, h) { r.grade(Recipe(serial(g), media.footage, Output(Look.LOG)), 0f, false) }
+        val a = go(Grade())
+        for (hair in listOf(0f, .5f, 1f)) { val b = go(Grade(layers = listOf(Layer(shape = Shape.SUBJECT, subject = 1, hair = hair, push = Wheel(master = 1 / 3f)))))
+            var lost = 0; var lit = 0; for (i in 0 until w * h) { val far = (edge(i / w) - i % w) / one; val v = (b[i * 4 + 1] - a[i * 4 + 1]) * 10; if (far > 1.5 && v < .8f) lost++; if (far < -1.5 - 2 * hair && v > .2f) lit++ }
+            println("hair $hair: $lost lost, $lit lit"); assertTrue("lost at $hair: $lost", lost < 20); assertTrue("lit at $hair: $lit", lit < 20) }
         r.mattes = { null }
     }
 

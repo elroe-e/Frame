@@ -163,9 +163,10 @@ class WarpView(c: Context, private val onChange: (More, Boolean) -> Unit) : Cont
         val x = (e.x - cx) / r; val y = (cy - e.y) / r
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                parent.requestDisallowInterceptTouchEvent(true)
                 held = near(e.x, e.y); from = value; downX = e.x; downY = e.y; fresh = held < 0 && kind == Kind.STROKES && value.strokes.size < MOST && hypot(x, y) <= 1f
                 invalidate()
+                if (held < 0 && !fresh) return false
+                parent.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> if (hypot(e.x - downX, e.y - downY) > slop / 2 && (held >= 0 || fresh)) {
                 val dx = (e.x - downX) / r; val dy = (downY - e.y) / r

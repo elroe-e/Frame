@@ -58,7 +58,7 @@ abstract class Control(c: Context) : View(c) {
     }
 }
 
-/** Colour wheel with a master slider under it. Drags are relative, so a touch never makes the picture jump. */
+/** Colour wheel with a master slider under it. Drags are relative, so a touch never makes the picture jump. Touches beside the wheel are left to the page. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean) -> Unit) : Control(c) {
     var name = name
@@ -69,7 +69,7 @@ class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean)
         set(v) { field = v; contentDescription = "$name wheel, master ${"%.2f".format(v.master)}"; invalidate() }
     private var cx = 0f; private var cy = 0f; private var r = 0f; private var barY = 0f
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 5 * d }
-    private var onBar = false
+    private var onBar = false; private var dragging = false
     private var from = Wheel()
     private var downX = 0f; private var downY = 0f
     private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
@@ -117,10 +117,14 @@ class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean)
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                parent.requestDisallowInterceptTouchEvent(true)
-                downX = e.x; downY = e.y; from = value; onBar = e.y > barY - 14 * d
+                // Around the wheel the page can be scrolled.
+                onBar = e.y > barY - 14 * d; val onWheel = !onBar && hypot(e.x - cx, e.y - cy) < r + 8 * d
+                if (!onBar && !onWheel) return false
+                if (onWheel) parent.requestDisallowInterceptTouchEvent(true)
+                downX = e.x; downY = e.y; from = value; dragging = false
             }
-            MotionEvent.ACTION_MOVE -> if (hypot(e.x - downX, e.y - downY) > slop / 2) {
+            MotionEvent.ACTION_MOVE -> if (dragging || (if (onBar) abs(e.x - downX) > slop && abs(e.x - downX) > abs(e.y - downY) else hypot(e.x - downX, e.y - downY) > slop / 2)) {
+                if (!dragging) { dragging = true; parent.requestDisallowInterceptTouchEvent(true) }
                 value = if (onBar) from.copy(master = (from.master + (e.x - downX) / width).coerceIn(-1f, 1f)) else {
                     val x = from.x + (e.x - downX) / r * .5f
                     val y = from.y - (e.y - downY) / r * .5f

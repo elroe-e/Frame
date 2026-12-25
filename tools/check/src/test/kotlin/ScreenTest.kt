@@ -235,7 +235,18 @@ class ScreenTest {
             press(a, "Light"); idle(); shot(a, "t-warplight"); press(a, "Strokes"); idle(); drag(n, x(.3f), y(.3f), x(.6f), y(.1f)); idle(); assertEquals(1, m().strokes.size); assertEquals(.3f, m().strokes[0].x, .02f); assertEquals(.6f, m().strokes[0].toX, .03f); shot(a, "t-strokes")
             press(a, "Find a color"); idle(); assertTrue(a.warping); press(a, "Tap the picture…"); idle(); assertFalse(a.warping)
             press(a, "Effects"); idle(); slide("Blur", 200f); assertTrue(m().blur > 0); shot(a, "t-effects")
-            press(a, "Masks"); press(a, "+ Mask"); idle(); press(a, "Curve"); idle(); assertEquals(6, g().layers[0].corners.size); shot(a, "t-curve")
+            press(a, "Masks"); press(a, "+ Mask"); idle()
+            // At the end of the masks, a swipe beside the wheel or up from its bar scrolls the page and leaves the color alone. On the wheel it sets the color.
+            run {
+                val page = all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }; val c = page.getChildAt(0)
+                fun over(x: Float, y: Float): Int { page.scrollTo(0, c.height); idle(); val was = page.scrollY; val v = all(page).filterIsInstance<WheelView>().single(); val at = android.graphics.Rect(0, 0, v.width, v.height).also { page.offsetDescendantRectToMyCoords(v, it) }
+                    // It rests before it lifts, so that the page does not run on.
+                    for (i in 0..16) { page.dispatchTouchEvent(MotionEvent.obtain(0L, i * 16L + maxOf(0, i - 11) * 200L, if (i == 0) MotionEvent.ACTION_DOWN else if (i == 16) MotionEvent.ACTION_UP else MotionEvent.ACTION_MOVE, x * v.width, at.top - was + y * v.height + min(i, 11) * 12f, 0)) }; idle(); return was - page.scrollY }
+                val layer = { g().layers[0] }; val was = layer().push
+                for ((x, y) in listOf(.06f to .4f, .94f to .4f, .5f to .93f)) { val by = over(x, y); assertTrue("$x $y scrolled $by", by > 60); assertEquals(was, layer().push) }
+                assertEquals(0, over(.5f, .4f)); assertTrue("${layer().push}", layer().push != was); find(a, "Undo").performClick(); idle(); assertEquals(was, layer().push)
+            }
+            press(a, "Curve"); idle(); assertEquals(6, g().layers[0].corners.size); shot(a, "t-curve")
             val h = all(a.window.decorView).filterIsInstance<ShapeView>().single(); val k = g().layers[0]; val f = h.picture; drag(h, f.left + k.cx * f.width() + k.rx * f.height(), f.centerY(), f.left + k.cx * f.width() + k.rx * f.height() + 60, f.centerY() + 30); idle(); assertTrue(g().layers[0].corners[0].x > 1.1f); assertEquals(k.corners[1], g().layers[0].corners[1]); assertEquals(0, h.corner); shot(a, "t-curve2")
             press(a, "Red, green, blue"); idle(); press(a, "Use the key"); idle(); val seen = { q: String -> all(a.window.decorView).any { it is Slider && it.isShown && it.contentDescription.startsWith(q) } }; assertTrue(seen("Red from")); assertFalse(seen("Brightness from")); press(a, "Tapped colors"); idle(); val t = all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }; t.scrollTo(0, 700); idle(); shot(a, "t-keys")
             press(a, "Nodes"); plus(a, "After"); press(a, "Areas of nodes…"); idle(); pickItem(0); assertEquals(listOf(Borrow("1")), p.segments[0].nodes[1].areas); assertTrue(has(a, "Area of node 1")); shot(a, "t-areas")
