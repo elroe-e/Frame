@@ -30,7 +30,9 @@ import javax.microedition.khronos.opengles.GL10
  */
 class PieceView(
     val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
-    val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long, val recipe: (Long) -> Recipe,
+    val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long,
+    /** Where a subject is in the frame at a time of the file. */
+    val matte: (Int, Long) -> app.frame.ai.Mattes.Three?, val recipe: (Long) -> Recipe,
 )
 
 enum class Wipe(val label: String) { SIDE("Wipe sideways"), DOWN("Wipe down"), SPLIT("Side by side") }
@@ -71,9 +73,9 @@ class Preview(
 ) : GLSurfaceView(c), GLSurfaceView.Renderer {
     private class Slot { var tex = 0; var st: SurfaceTexture? = null; @Volatile var fresh = false; @Volatile var piece: String? = null
         /** The color engine of this slot, and whether it holds a frame, read in full or at 1080p. */
-        var r: Engine? = null; var has = false; var loaded = false; var fine = false
+        var r: Engine? = null; var has = false; @Volatile var loaded = false; var fine = false
         /** The moment of the file that this frame shows. */
-        var mediaUs = 0L }
+        @Volatile var mediaUs = 0L }
 
     /** Keeps the compiled programs for the slots. */
     private var r: Engine? = null
@@ -133,7 +135,7 @@ class Preview(
         s.has = false
         // Half of 4K is plenty for the screen; a paused close-up reads the frame in full.
         (s.r ?: Engine(r).also { s.r = it }).load(f, yuv, maxOf(1, minOf(f.width, f.height) / 1080))
-        s.loaded = true; s.fine = true; s.piece = piece; s.mediaUs = f.timeUs
+        s.loaded = true; s.fine = true; s.piece = piece; s.mediaUs = f.timeUs; landed()
         if (slot in shown) requestRender()
     }
 
@@ -150,6 +152,14 @@ class Preview(
 
     /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. Waits like [frame]. */
     fun still(piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() } }
+
+    /** Called on the main thread once another frame is on the screen, which can be a while after a jump. */
+    var onFrame: () -> Unit = {}
+    private val tell = Runnable { onFrame() }
+    private fun landed() { removeCallbacks(tell); post(tell) }
+
+    /** The moment of the file whose frame is on the screen for a piece. */
+    fun shownUs(piece: String): Long? = slotOf(piece)?.mediaUs
 
     private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs))
 
@@ -203,7 +213,7 @@ class Preview(
             s.fresh = false
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             s.st!!.updateTexImage()
-            s.mediaUs = s.st!!.timestamp / 1000
+            s.mediaUs = s.st!!.timestamp / 1000; landed()
             s.has = true
         }
         if (s.has && (fresh || !s.loaded || (close && !s.fine))) {
@@ -246,6 +256,7 @@ class Preview(
         val s = slots[i]
         val p = pieces[s.piece] ?: return@mapNotNull null
         if (!take(s, p, close)) return@mapNotNull null
+        s.r!!.mattes = { p.matte(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
         Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null)
     }

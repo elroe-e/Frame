@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8
+- Subject masks: on the Color page, open Masks, add a mask and choose Subject. Tap a person or thing, and the mask follows it through the clip, forward and back from the frame you tapped.
+- Up to eight taps on one frame: add what is still missing, such as hair or hands, or switch to Not this and tap what does not belong. Tap a dot to take it away.
+- Where the mask goes wrong, tap that frame to correct it and track again. Only the stretch around the correction is redone.
+- Tracking runs in the background with its progress and a Stop button. Finished masks are kept as files, so playing, undoing and exporting use them without tracking again.
+- The mask's edge follows the edges in the picture, with sliders to shrink or grow it, soften it and calm flicker. Subject masks can be inverted, combined with other masks and a color key, and used by several nodes.
+- Export asks first when a subject was not tracked all the way.
+- This needs the Snapdragon 8 Gen 3 (as in the Galaxy S24 Ultra) for now, and the mask model, 77 MB, downloaded once. The ⋮ menu can delete the model.
+- Not in this version: painting a mask with a brush, picking only the face, hair or skin, subject masks on the Edit page, and other phones' AI chips.
+- The time beside the play button shows the timeline's length again on narrow screens.
+- Fixed: jumping to a frame just before a keyframe could land after it in some recordings.
+- Project format 8. Older projects open with the same picture.
+
 ## 0.8-test3
 - Fixed: the speed test stopped after downloading 40 MB with "Entry at offset zero has invalid LFH signature". The download was fine, but Android's own zip reader refuses these model files. Frame now reads them itself.
 - If one model does not load, the test goes on with the others.

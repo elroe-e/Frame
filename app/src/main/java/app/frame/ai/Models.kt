@@ -22,6 +22,9 @@ class Model(val name: String, val bytes: Long, val sha256: String, val url: Stri
         /** EdgeTAM made for one phone chip's AI part. Frame carries Qualcomm's library for these chips only. */
         private val NPU = mapOf("SM8650" to Model("edgetam-512-sm8650", 40_164_391, "18f2618f8c6a5db412adb079b339f13160c771506503c59e427f16e3f72a9e7e", FROM + "edgetam_S512_m2_npu_sm8650.task"))
         val npu get() = NPU[soc]
+        /** Every model on this phone, whatever it is for. */
+        fun delete(c: Context) { File(c.filesDir, "models").deleteRecursively() }
+        fun size(c: Context) = File(c.filesDir, "models").walk().filter { it.isFile }.sumOf { it.length() }
     }
 
     /** Downloads, checks and unpacks the model. [progress] gets the bytes so far and returns false to stop. */
@@ -58,5 +61,5 @@ class Model(val name: String, val bytes: Long, val sha256: String, val url: Stri
 /** The tracker with a model's networks on one chip. */
 fun tracker(c: Context, m: Model, l: Lite, nets: MutableList<LiteNet> = ArrayList()): Tracker {
     fun net(name: String, on: Chip? = null) = File(m.dir(c), "$name.tflite").let { if (on == null) l.load(it) else l.load(it, on) }.also { nets += it }
-    return Tracker(net("image_encoder"), net("mask_decoder"), net("memory_encoder"), net("prompt_encoder_sparse", Chip.CPU), Constants(m.dir(c)))
+    return Tracker(net("image_encoder"), net("mask_decoder"), net("memory_encoder"), net("prompt_encoder_sparse", Chip.CPU), net("prompt_encoder_dense", Chip.CPU), Constants(m.dir(c)))
 }

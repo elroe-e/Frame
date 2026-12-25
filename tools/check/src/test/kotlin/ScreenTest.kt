@@ -298,7 +298,7 @@ class ScreenTest {
         }
     }
 
-    private fun open(dir: File) = Project::class.java.getDeclaredConstructor(File::class.java).also { it.isAccessible = true }.newInstance(dir)
+    private fun open(dir: File) = Project::class.java.getDeclaredConstructor(File::class.java, android.content.Context::class.java).also { it.isAccessible = true }.newInstance(dir, org.robolectric.RuntimeEnvironment.getApplication())
 
     @Test fun nothingIsLostWhenTheAppDies() {
         val dir = File(org.robolectric.RuntimeEnvironment.getApplication().filesDir, "p2").apply { mkdirs() }; val file = File(dir, "project.json")
@@ -531,5 +531,49 @@ class ScreenTest {
             assertEquals(0L, at(0)); assertEquals(4_000_000L, at(4_000_000)); val last = at(20_900_000); assertTrue("$last leaves ten seconds", last in 10_700_000..10_900_000)
             val s = Segment("x", "a", 5_000_000, 9_000_000); assertEquals("a short piece from its start", 5_000_000L, MaskSpeed.from(s, s.startUs + 3_000_000, 24.0))
         }
+    }
+
+    /** Tapping, tracking and mending a subject on the Color page. A stand-in for the model finds a disc around the first tap that wanders to the right. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun masksThatFollowASubject() {
+        val at = ArrayList<List<app.frame.ai.Tap>>(); var slow = 0L
+        val find = object : app.frame.ai.Finder { override fun step(rgb: FloatArray, taps: List<app.frame.ai.Tap>?, rough: FloatArray?): app.frame.ai.Seen { if (taps != null) at += taps; Thread.sleep(slow); return app.frame.ai.Seen(FloatArray(128 * 128) { 30f - hypot(it % 128 - 64f, it / 128 - 64f) }, 5f, .9f) } }
+        class Clip : app.frame.ai.Walk {
+            override fun goTo(us: Long) = true; override val aspect = 16 / 9f; override fun cut(a: app.frame.ai.Area) = FloatArray(3); override fun close() {}
+            override fun walk(fromUs: Long, toUs: Long, each: (Long) -> Boolean): Boolean { var t = fromUs; val d = if (toUs < fromUs) -40_000 else 40_000; while (if (d > 0) t <= toUs + 20_000 else t >= toUs - 20_000) { if (t !in 0 until 3_000_000) return true; if (!each(t)) return false; t += d }; return false }
+        }
+        val was = listOf(app.frame.ai.Subjects.known, app.frame.ai.Subjects.ready, app.frame.ai.Subjects.open, app.frame.ai.Subjects.look)
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); fakeScopes(a)
+            fun words() = all(a.window.decorView).filterIsInstance<TextView>().filter { it.isShown }.joinToString("\n") { it.text }
+            fun until(what: String, f: () -> Boolean) { val t = System.currentTimeMillis(); while (!f() && System.currentTimeMillis() - t < 10_000) { Thread.sleep(10); idle() }; assertTrue(what + "\n" + words(), f()) }
+            val v = all(a.window.decorView).filterIsInstance<ShapeView>().single(); val s0 = { p.segments[0] }; fun subject() = p.media[0].subjects.singleOrNull()
+            fun tap(x: Float, y: Float) { val r = v.picture; val u = r.left + x * r.width(); val w = r.top + y * r.height(); v.dispatchTouchEvent(MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, u, w, 0)); v.dispatchTouchEvent(MotionEvent.obtain(0, 9, MotionEvent.ACTION_UP, u, w, 0)); idle() }
+            tab(a, "Masks"); idle(); tab(a, "+ Mask"); idle(); app.frame.ai.Subjects.known = { false }; tab(a, "Subject"); idle()
+            assertTrue(words(), "Snapdragon 8 Gen 3" in words()); tap(.5f, .5f); assertNull(subject())
+            app.frame.ai.Subjects.known = { true }; app.frame.ai.Subjects.ready = { false }; tab(a, "Invert"); tab(a, "Invert"); idle(); assertTrue(words(), "Download the model" in words()); shot(a, "subject-download")
+            app.frame.ai.Subjects.ready = { true }; app.frame.ai.Subjects.open = { app.frame.ai.Subjects.Brain(find) {} }; app.frame.ai.Subjects.look = { _, _ -> Clip() }
+            tab(a, "Invert"); tab(a, "Invert"); idle(); shot(a, "subject-new")
+            tab(a, "Not this"); idle(); tap(.5f, .5f); assertNull("a subject cannot begin with what it is not", subject()); tab(a, "Add to the mask"); idle()
+            // Three taps on one subject and one on something else.
+            tap(.5f, .4f); tap(.5f, .6f); tab(a, "Not this"); idle(); tap(.8f, .5f); until("marked") { "Looking at" !in words() && "Track through the clip" in words() }
+            assertEquals(listOf(true, true, false), subject()!!.marks.single().taps.map { it.on }); assertEquals(.5f, subject()!!.marks[0].taps[0].x, .01f); assertEquals(.4f, subject()!!.marks[0].taps[0].y, .01f); assertEquals(subject()!!.id, s0().nodes[0].grade.layers[0].subject)
+            assertNotNull(p.matte(p.media[0], subject()!!.id, 0)); assertNull(p.matte(p.media[0], subject()!!.id, 1_000_000)); assertEquals(3, v.dots.size); shot(a, "subject-tapped")
+            // Touching a dot takes it away, and undo brings it back.
+            tap(.8f, .5f); assertEquals(2, subject()!!.marks[0].taps.size); find(a, "Undo").performClick(); idle(); assertEquals(3, subject()!!.marks[0].taps.size)
+            // Exporting now would leave the mask empty nearly everywhere.
+            assertEquals(1, p.unfollowed(p.document.timeline).size)
+            slow = 5; tab(a, "Track through the clip"); idle(); assertEquals(1, Jobs.all().filterIsInstance<app.frame.media.Follow>().size); assertTrue(words(), "Stop" in words())
+            val service = Robolectric.buildService(app.frame.media.JobService::class.java).create(); service.get().onStartCommand(null, 0, 1); until("progress") { Regex("Tracking, [1-9]").containsMatchIn(words()) }; shot(a, "subject-tracking"); until("tracked") { "Tracked through this whole clip." in words() }; shot(a, "subject-tracked")
+            assertEquals("what the model was given", listOf(3, 3), at.takeLast(2).map { it.size }); assertNotNull(p.matte(p.media[0], subject()!!.id, 2_900_000)); assertTrue(p.unfollowed(p.document.timeline).isEmpty())
+            // A frame further on is corrected with one tap that starts from the mask that is there.
+            MainActivity::class.java.getDeclaredMethod(MainActivity::class.java.declaredMethods.first { it.name.startsWith("seekTo") }.name, Long::class.java).apply { isAccessible = true }.invoke(a, 2_000_000L); idle(); assertTrue(v.dots.isEmpty()); shot(a, "subject-later")
+            tap(.6f, .5f); until("corrected") { "Track the rest" in words() }; assertEquals(2, subject()!!.marks.size); assertEquals(listOf(false), subject()!!.marks[1].taps.map { it.on }); assertNotNull(subject()!!.marks[1].base); assertNotNull("the old masks stay until then", p.matte(p.media[0], subject()!!.id, 1_000_000)); shot(a, "subject-corrected")
+            tab(a, "Go to the tapped frame"); idle(); assertEquals(3, v.dots.size)
+            // A second mask on the same subject, turned around, needs no tracking of its own.
+            tab(a, "+ Mask"); idle(); tab(a, "Subject"); idle(); tab(a, "Subject 1"); idle(); assertEquals(subject()!!.id, s0().nodes[0].grade.layers[1].subject); shot(a, "subject-second")
+            find(a, "Undo").performClick(); idle(); val saved = p.document; assertEquals(saved, Document.fromJson(org.json.JSONObject(saved.toJson().toString())))
+            service.destroy(); app.frame.ai.Subjects.release()
+        }
+        @Suppress("UNCHECKED_CAST") app.frame.ai.Subjects.run { known = was[0] as () -> Boolean; ready = was[1] as (android.content.Context) -> Boolean; open = was[2] as (android.content.Context) -> app.frame.ai.Subjects.Brain; look = was[3] as (Project, Media) -> app.frame.ai.Walk }
     }
 }

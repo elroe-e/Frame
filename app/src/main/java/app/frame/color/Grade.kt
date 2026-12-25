@@ -64,7 +64,9 @@ val FLAT = Curve(List(6) { (it / 6f + 1 / 24f) to .5f })
 
 /** What happens after the last node. [FILMIC] is the Rec.709 output of versions before 0.5.2. The order is the shader's. */
 enum class Look { FILMIC, LOG, LUT, REC709 }
-enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve");
+enum class Shape(val label: String) { NONE("Whole picture"), ELLIPSE("Oval"), RECT("Box"), GRADIENT("Gradient"), POLYGON("Polygon"), CURVE("Curve"),
+    /** A person or thing that the mask follows. */
+    SUBJECT("Subject");
     /** Drawn from points instead of a formula. */
     val free get() = this == POLYGON || this == CURVE
 }
@@ -94,13 +96,15 @@ data class Layer(
     /** Cleaning of the key: what counts as nothing, what counts as all, softening, growing or shrinking, and taking specks away. */
     val cleanBlack: Float = 0f, val cleanWhite: Float = 0f, val blur: Float = 0f, val grow: Float = 0f, val denoise: Float = 0f,
     val reach: Float = .3f, val colors: List<Tapped> = emptyList(), val corners: List<Corner> = emptyList(),
+    /** Which of the clip's subjects a mask of that kind follows, how closely it keeps to the edges in the picture, growing or shrinking, softening, and how much of a flicker is taken away. */
+    val subject: Int = 0, val refine: Float = 1f, val swell: Float = 0f, val soften: Float = 0f, val steady: Float = 0f,
 ) {
     /** The key needs passes of its own. */
     val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
 
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
         angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
-        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(),
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady,
         *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
 
     /** The outline of a free shape as short straight lines, in the shape's own units. */
@@ -140,8 +144,10 @@ data class Layer(
             val l = Layer(n[0] > 0, n[1], n[2], n[3], n[4], n[5], n[6], n[7], Shape.entries[n[8].toInt()], n[9], n[10], n[11], n[12],
                 n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
             if (n.size < 38) return l
-            val rest = n.drop(38); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
-            return l.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+            // From project format 8 there are five more numbers in front of the colors and corners, which are four each.
+            val new = n.size % 4 == 3
+            val rest = n.drop(if (new) 43 else 38); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
+            return (if (new) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
                 colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
         }
     }
@@ -247,7 +253,7 @@ class GradeParams(g: Grade, val space: Log = Log.SLOG3_CINE) {
     val rgbHi = pack(g) { listOf(it.rgb[1], it.rgb[3], it.rgb[5]) }
     val colors = FloatArray(Layer.MAX * Layer.COLORS * 4).also { a -> g.layers.take(Layer.MAX).forEachIndexed { i, l -> l.colors.take(Layer.COLORS).forEachIndexed { k, c -> listOf(c.light, c.x, c.y, if (c.take) 1f else -1f).forEachIndexed { q, v -> a[(i * Layer.COLORS + k) * 4 + q] = v } } } }
     /** Null when the node uses none of the tools of [More] and only simple masks, which is less work for the phone. */
-    val more = if (g.more != More.NONE || g.layers.any { it.finesse || it.shape.free || it.key && it.kind != KeyKind.HSL }) MoreParams(g.more, space) else null
+    val more = if (g.more != More.NONE || g.layers.any { it.finesse || it.shape.ordinal > Shape.GRADIENT.ordinal || it.key && it.kind != KeyKind.HSL }) MoreParams(g.more, space) else null
     val adjustA = pack(g) { listOf(it.exposure * STOP, it.contrast, it.saturation, it.hueShift) }
     val adjustB = pack(g) { it.push.rgb(.1f, .3f).toList() + 0f }
 

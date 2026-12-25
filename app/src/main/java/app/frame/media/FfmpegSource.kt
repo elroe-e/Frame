@@ -210,8 +210,15 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
 
     fun next(): Planes? {
         val half = (500_000 / info.fps).toLong()
-        do if (!d.next()) return null while (from != Long.MIN_VALUE && d.timeUs() < from - half)
-        from = Long.MIN_VALUE
+        if (!d.next()) return null
+        if (from != Long.MIN_VALUE) {
+            // Files are searched by the time at which frames are decoded. One that stands alone is decoded a little before
+            // its time, so a search for a time just ahead of it can find it and miss the frames in between.
+            var back = from
+            while (d.timeUs() > from + half && back > 0) { back = maxOf(0, back - 1_000_000); d.seek(back); if (!d.next()) return null }
+            while (d.timeUs() < from - half) if (!d.next()) return null
+            from = Long.MIN_VALUE
+        }
         val time = d.timeUs()
         var f = d.frame
         when (f.format()) {

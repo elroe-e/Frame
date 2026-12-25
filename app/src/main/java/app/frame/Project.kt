@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.AtomicFile
+import app.frame.ai.Mattes
 import app.frame.color.Cube
+import app.frame.color.Shape
 import app.frame.media.cameraYuv
 import app.frame.media.FfmpegAudio
 import app.frame.media.Playable
@@ -13,7 +15,8 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /** The one open project. Every change is saved at once, on its own thread. */
-class Project private constructor(private val dir: File) {
+class Project private constructor(private val dir: File, private val app: Context) {
+    val mattes = Mattes(File(dir, "mattes"))
     private val file = AtomicFile(File(dir, "project.json"))
     private val backup = File(dir, "project-backup.json")
     private val listeners = LinkedHashSet<() -> Unit>()
@@ -37,6 +40,7 @@ class Project private constructor(private val dir: File) {
             val used = d.media.mapTo(HashSet()) { it.id }
             dir.listFiles { f -> f.name.endsWith(".mp4") || f.name.endsWith(".jpg") || f.name.endsWith(".part") }?.forEach { if (it.name.substringBefore('.') !in used || it.name.endsWith(".strip.jpg")) it.delete() } // .strip.jpg is from 0.4
             File(dir, "stills").listFiles { f -> d.stills.none { it.id == f.name.substringBefore('.') } }?.forEach { it.delete() }
+            mattes.tidy(d.media)
             // A proxy that is gone, for example after going back to a backup, is made again.
             history.now = d.copy(media = d.media.map { if (it.proxy && !proxyFile(it.id).exists()) it.copy(proxy = false, ready = false) else it }).settled()
             doc = history.now
@@ -102,7 +106,7 @@ class Project private constructor(private val dir: File) {
         val pictures = t.video.withIndex().filter { it.value.on }.flatMap { (i, l) -> l.items.mapNotNull { s ->
             val m = ready(s) ?: return@mapNotNull null
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
-                if (m.proxy) ({ ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) }) else original(m), null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info))
+                { shown(m, app) }, null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info))
         } }
         val sounds = t.heard.flatMap { l -> l.items.mapNotNull { s ->
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
@@ -111,6 +115,20 @@ class Project private constructor(private val dir: File) {
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0)
         } }
         return pictures to sounds
+    }
+
+    /** The file whose pictures are shown: the proxy, or the camera file. */
+    private fun shown(m: Media, app: Context) = if (m.proxy) ParcelFileDescriptor.open(proxyFile(m.id), ParcelFileDescriptor.MODE_READ_ONLY) else app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.")
+    internal fun picture(m: Media) = shown(m, app)
+
+    /** Where the clip's subjects are in the frame at [us] of its file. */
+    fun matte(m: Media, subject: Int, us: Long): Mattes.Three? { val s = m.subjects.firstOrNull { it.id == subject } ?: return null; return mattes.three(s, us, m.info?.fps ?: return null) }
+
+    /** What masks on a timeline follow but nobody followed yet, or only in part: the piece and the subject. */
+    fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = t.video.filter { it.on }.flatMap { l -> l.items }.filter { it.on }.flatMap { s ->
+        val m = doc[s.media]?.takeIf { it.info != null } ?: return@flatMap emptyList()
+        val used = t.recipe(s, m, s.startUs) { null }.nodes.filter { it.on }.flatMap { n -> n.grade.layers.filter { it.shape == Shape.SUBJECT }.map { it.subject } }.toSet()
+        m.subjects.filter { it.id in used && mattes.missing(it, s.inUs, s.outUs, m.info!!.fps).isNotEmpty() }.map { s to it }
     }
 
     fun listen(l: () -> Unit) { listeners += l }
@@ -140,7 +158,7 @@ class Project private constructor(private val dir: File) {
 
     companion object {
         private var one: Project? = null
-        @Synchronized fun get(c: Context) = one ?: Project(File(c.applicationContext.filesDir, "project").apply { mkdirs() }).also { one = it }
+        @Synchronized fun get(c: Context) = one ?: Project(File(c.applicationContext.filesDir, "project").apply { mkdirs() }, c.applicationContext).also { one = it }
 
         fun sound(open: () -> ParcelFileDescriptor): FfmpegAudio {
             val fd = try { open() } catch (e: SecurityException) { throw java.io.IOException(e) }

@@ -30,7 +30,10 @@ class Seen(
 )
 
 /** A place in the picture, from 0 to 1. [on] is false for something that does not belong to the subject. */
-class Tap(val x: Float, val y: Float, val on: Boolean = true)
+data class Tap(val x: Float, val y: Float, val on: Boolean = true)
+
+/** Finds one subject in frame after frame. The first frame is marked. */
+interface Finder { fun step(rgb: FloatArray, taps: List<Tap>? = null, rough: FloatArray? = null): Seen }
 
 /** The constants that come with a model, by name. */
 class Constants(private val dir: File) {
@@ -45,7 +48,7 @@ class Constants(private val dir: File) {
  * Follows one subject through a clip with EdgeTAM. The first frame is marked with taps. After that the model compares each
  * frame with what it remembers: the marked frame, and the last frame it stored.
  */
-class Tracker(private val see: Net, private val follow: Net, private val remember: Net, private val point: Net, c: Constants) {
+class Tracker(private val see: Net, private val follow: Net, private val remember: Net, private val point: Net, private val shade: Net, c: Constants) : Finder {
     private val image = see.input("image")
     private val features = listOf("vision_features", "high_res_feats_0", "high_res_feats_1").associateWith { see.output(it) }
     private val found = listOf("low_res_mask_logits", "iou_predictions", "object_score_logits", "sam_output_token").associateWith { follow.output(it) }
@@ -54,10 +57,12 @@ class Tracker(private val see: Net, private val follow: Net, private val remembe
     private val firstToo = remember.input("is_reference_frame")
     private val fixed = mapOf(
         "vision_pos_enc" to follow.input("vision_pos_enc").apply { write(c["vision_pos_enc", GRID * GRID * 256]) },
-        "dense_embeddings" to follow.input("dense_embeddings").apply { val v = c["no_mask_embed", 256]; write(FloatArray(GRID * GRID * 256) { v[it % 256] }) },
         // The converted model has these positions built in and does not look at this input.
         "memory_position_encoding" to follow.input("memory_position_encoding").apply { write(FloatArray(TOKENS * 64)) },
     )
+    /** What the model gets in place of a mask to start from, and room for a real one. */
+    private val unshaded = follow.input("dense_embeddings").apply { val v = c["no_mask_embed", 256]; write(FloatArray(GRID * GRID * 256) { v[it % 256] }) }
+    private val shaded = follow.input("dense_embeddings")
     private val none = c["not_a_point_embed", 256].let { v -> FloatArray(TAPS * 256) { v[it % 256] } }
 
     private class Memory(val what: Buf, val used: Buf)
@@ -69,8 +74,11 @@ class Tracker(private val see: Net, private val follow: Net, private val remembe
     /** Nanoseconds that the parts of the last [step] took: seeing the frame, finding the subject, storing the frame. */
     val took = LongArray(3)
 
-    /** The next frame, as [SIZE] by [SIZE] pixels of red, green and blue from 0 to 255. [taps] mark the subject and start over. */
-    fun step(rgb: FloatArray, taps: List<Tap>? = null): Seen {
+    /**
+     * The next frame, as [SIZE] by [SIZE] pixels of red, green and blue from 0 to 255. [taps] mark the subject and start
+     * over. With them can come [rough], a mask of [SIZE] by [SIZE] numbers that is nearly right, above zero on the subject.
+     */
+    override fun step(rgb: FloatArray, taps: List<Tap>?, rough: FloatArray?): Seen {
         if (taps != null) {
             n = 0
             now.what.write(FloatArray(TOKENS * 64)); now.used.write(FloatArray(TOKENS))
@@ -84,7 +92,8 @@ class Tracker(private val see: Net, private val follow: Net, private val remembe
             prompt.write(if (taps == null) none else marks(taps))
             floatArrayOf(if (taps == null) 0f else 1f).let { first.write(it); firstToo.write(it) }
         }
-        follow.run(features + fixed + mapOf("sparse_embeddings" to prompt, "is_reference_frame" to first, "memory_features" to now.what, "memory_mask" to now.used), found)
+        if (taps != null && rough != null) shade(rough)
+        follow.run(features + fixed + mapOf("dense_embeddings" to if (taps != null && rough != null) shaded else unshaded, "sparse_embeddings" to prompt, "is_reference_frame" to first, "memory_features" to now.what, "memory_mask" to now.used), found)
         val s = Seen(found.getValue("low_res_mask_logits").read(), found.getValue("object_score_logits").read()[0], found.getValue("iou_predictions").read()[0])
         lap(1)
         // Every second frame is enough to remember, and it is how Google's own tracker uses this model.
@@ -99,8 +108,13 @@ class Tracker(private val see: Net, private val follow: Net, private val remembe
         return s
     }
 
+    private fun shade(rough: FloatArray) {
+        val at = shade.input("masks"); val out = shade.output("dense_embeddings")
+        try { at.write(rough); shade.run(mapOf("masks" to at), mapOf("dense_embeddings" to out)); shaded.write(out.read()) } finally { at.close(); out.close() }
+    }
+
     private fun marks(taps: List<Tap>): FloatArray {
-        require(taps.any { it.on } && taps.size <= TAPS)
+        require(taps.size <= TAPS)
         val at = point.input("points"); val kind = point.input("point_labels"); val out = point.output("sparse_embeddings")
         try {
             at.write(FloatArray(TAPS * 2) { taps.getOrNull(it / 2)?.let { p -> (if (it % 2 == 0) p.x else p.y) * SIZE } ?: 0f })

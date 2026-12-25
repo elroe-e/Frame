@@ -49,6 +49,10 @@ class Prepare(media: String, val side: Int = 1080, /** Someone asked for this on
 class Strip(media: String) : Job(media)
 /** Finds the recording in the pool that belongs to each clip. */
 class Sync(val clips: List<String>) : Job("")
+/** Follows a subject through a part of a clip, for the masks that use it. */
+class Follow(media: String, val subject: Int, val fromUs: Long, val toUs: Long) : Job(media)
+/** Downloads the mask model. */
+class Fetch : Job("")
 class AddFolder(val tree: String) : Job("")
 class CopyCard(val from: String, val to: String) : Job("")
 /** [side] is the shorter side of the finished video. */
@@ -136,7 +140,7 @@ object Jobs {
     /** Frame was swiped away, so nothing new starts until it is opened again. */
     @Volatile var gone = false
     /** Finishes what someone waits for, an export or a card copy, and drops the rest. */
-    fun leave() { gone = true; cancel { it is Prepare || it is Strip || it is Read || it is Sync } }
+    fun leave() { gone = true; cancel { it is Prepare || it is Strip || it is Read || it is Sync || it is Fetch } }
 
     /** The clips whose thumbnails are on the screen. Only those get scrubbing frames. */
     @Volatile private var seen: Set<String> = emptySet()
@@ -221,6 +225,8 @@ class JobService : Service() {
                         is CopyCard -> "Copying the card"
                         is AddFolder -> "Looking through the folder"
                         is Sync -> "Matching sound"
+                        is Follow -> "Following the subject in ${clip?.name}"
+                        is Fetch -> "Downloading the mask model"
                         is Prepare -> "Making a proxy of ${clip?.name}"
                         is Strip -> "Small pictures of ${clip?.name}"
                         else -> "Reading ${clip?.name}"
@@ -236,6 +242,8 @@ class JobService : Service() {
                     is Prepare -> prepare(this, project, clip!!, j.side, progress)
                     is Strip -> try { strip(this, project, clip!!, progress) } catch (e: IOException) { } finally { if (!j.cancelled) Jobs.stripDone(j.media) }
                     is Sync -> Jobs.message = sync(this, project, j.clips, progress)
+                    is Follow -> app.frame.ai.Subjects.follow(this, project, clip!!, j.subject, j.fromUs, j.toUs, progress)
+                    is Fetch -> app.frame.ai.Subjects.model?.let { m -> m.fetch(this) { n -> progress(n.toFloat() / m.bytes); true } }
                     is AddFolder -> Jobs.message = addFolder(this, project, Uri.parse(j.tree))
                     is CopyCard -> Jobs.message = copy(this, Uri.parse(j.from), Uri.parse(j.to), progress)
                     is Export -> Jobs.message = export(this, project, j.side, progress)
@@ -251,6 +259,8 @@ class JobService : Service() {
                     is Read -> { project.amendMedia(clip!!.id) { if (it.info == null) it.copy(error = why) else it }; Jobs.failed(j.media) }
                     is Prepare -> { Jobs.failed(j.media); Jobs.message = listOfNotNull(Jobs.message, "${clip!!.name}: $why").joinToString("\n\n") }
                     is Export -> Jobs.message = "Export failed: $why"
+                    is Follow -> Jobs.message = "The subject could not be followed: $why"
+                    is Fetch -> Jobs.message = "The mask model did not load: $why"
                     is CopyCard -> Jobs.message = "Copying the card failed: $why\n\nDo not erase the card."
                     is Strip -> {}
                     else -> Jobs.message = why
@@ -460,13 +470,17 @@ private fun copy(c: Context, from: Uri, to: Uri, progress: (Float) -> Unit): Str
 }
 
 /** One piece being exported: its file, open at the right place, and the color engine that holds its current frame. */
-private class Reel(c: Context, val s: Segment, val m: Media, val r: Renderer) : java.io.Closeable {
+private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: Renderer) : java.io.Closeable {
     private val fd = open(c, m.uri)
     private val src = try { FfmpegSource("", fd.fd) } catch (e: Throwable) { fd.close(); throw e }
     private val yuv = cameraYuv(src.info)
     private val half = (500_000 / src.info.fps).toLong()
     private var next: Planes? = null
+    init { r.mattes = { id -> p.matte(m, id, shown) } }
     private var at = Long.MIN_VALUE
+    /** The time in the file of the frame that is loaded. */
+    private var shown = 0L
+    private fun load(f: Planes) { r.load(f, yuv); shown = f.timeUs }
 
     /** Loads the frame nearest to a timeline time: the same one again if the clip runs slower than the timeline. */
     fun show(us: Long) {
@@ -474,11 +488,11 @@ private class Reel(c: Context, val s: Segment, val m: Media, val r: Renderer) : 
         // Hidden for a while: jump instead of decoding everything in between.
         if (at == Long.MIN_VALUE || t - at > 2_000_000) {
             src.seek(t)
-            r.load(src.next() ?: throw IOException("${m.name} could not be read at the cut."), yuv)
+            load(src.next() ?: throw IOException("${m.name} could not be read at the cut."))
             next = src.next()
         }
         at = t
-        while (true) { val f = next?.takeIf { it.timeUs <= t + half } ?: break; r.load(f, yuv); next = src.next() }
+        while (true) { val f = next?.takeIf { it.timeUs <= t + half } ?: break; load(f); next = src.next() }
     }
     override fun close() { src.close(); fd.close() }
 }
@@ -503,7 +517,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
                         val m = d[s.media] ?: throw IOException("A clip is missing from the project.")
                         val recipe = line.recipe(s, m, t) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
                         // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
-                        val reel = reels.getOrPut(s.id) { Reel(c, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
+                        val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
                         reel.show(t)
                         app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend)
                     }

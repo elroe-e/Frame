@@ -8,7 +8,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
-import android.opengl.GLES30
 import android.os.Build
 import android.os.Debug
 import android.os.ParcelFileDescriptor
@@ -23,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import app.frame.Media
 import app.frame.Segment
+import app.frame.ai.Area
 import app.frame.ai.Chip
 import app.frame.ai.Lite
 import app.frame.ai.LiteNet
@@ -32,59 +32,12 @@ import app.frame.ai.Tap
 import app.frame.ai.Tracker
 import app.frame.ai.soc
 import app.frame.ai.tracker
-import app.frame.color.Recipe
-import app.frame.gl.GlContext
-import app.frame.gl.Renderer
-import app.frame.gl.Target
 import app.frame.media.FfmpegSource
-import app.frame.media.PROXY_YUV
-import app.frame.media.cameraYuv
-import java.io.Closeable
+import app.frame.media.Frames
 import java.io.File
-import java.nio.ByteBuffer
-
-/** A clip's frames with their normal look, from one time on. Stays on the thread that made it. */
-class Frames(private val src: FfmpegSource, private val m: Media, fromUs: Long, private val gl: Closeable = GlContext(null, false)) : Closeable {
-    init { src.seek(fromUs) }
-    private val yuv = if (m.proxy) PROXY_YUV else cameraYuv(src.info)
-    private val r = Renderer()
-    private val small = Target(Tracker.SIZE, Tracker.SIZE, GLES30.GL_RGBA8)
-    private val bytes = ByteBuffer.allocateDirect(Tracker.SIZE * Tracker.SIZE * 4)
-    private val raw = ByteArray(bytes.capacity())
-    private val rgb = FloatArray(Tracker.SIZE * Tracker.SIZE * 3)
-    private val big = m.shape.let { (w, h) -> val k = 960f / maxOf(w, h); Target((w * k).toInt(), (h * k).toInt(), GLES30.GL_RGBA8) }
-
-    fun next(): Boolean { val f = src.next() ?: return false; (gl as? GlContext)?.take(); r.load(f, yuv); return true }
-
-    private fun draw(t: Target, b: ByteBuffer, chain: Int) {
-        (gl as? GlContext)?.take()
-        t.bind()
-        r.grade(Recipe(footage = m.footage), 0f, toSurface = false, rotation = m.info!!.rotation, chain = chain)
-        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
-        b.rewind()
-        GLES30.glReadPixels(0, 0, t.width, t.height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
-    }
-
-    /** What the model sees: the whole frame, squeezed into a square. */
-    fun pixels(): FloatArray {
-        draw(small, bytes, 0)
-        bytes.rewind(); bytes.get(raw)
-        var i = 0; var o = 0
-        while (i < raw.size) { rgb[o] = (raw[i].toInt() and 255).toFloat(); rgb[o + 1] = (raw[i + 1].toInt() and 255).toFloat(); rgb[o + 2] = (raw[i + 2].toInt() and 255).toFloat(); i += 4; o += 3 }
-        return rgb
-    }
-
-    fun picture(): Bitmap {
-        val b = ByteBuffer.allocateDirect(big.width * big.height * 4)
-        draw(big, b, 1)
-        return Bitmap.createBitmap(big.width, big.height, Bitmap.Config.ARGB_8888).apply { b.rewind(); copyPixelsFromBuffer(b) }
-    }
-
-    override fun close() { src.close(); (gl as? GlContext)?.take(); small.release(); big.release(); r.release(); gl.close() }
-}
 
 private fun <T> frames(open: () -> ParcelFileDescriptor, m: Media, fromUs: Long, f: (Frames) -> T): T =
-    open().use { fd -> FfmpegSource("", fd.fd).let { s -> try { Frames(s, m, fromUs) } catch (e: Throwable) { s.close(); throw e } }.use(f) }
+    open().use { fd -> FfmpegSource("", fd.fd).let { s -> try { Frames(s, m).apply { src.seek(fromUs) } } catch (e: Throwable) { s.close(); throw e } }.use(f) }
 
 /** One way of running the model over the clip. */
 private class Run(val name: String, val chip: Chip, val frames: Int, val masks: ArrayList<BooleanArray> = ArrayList())
@@ -103,6 +56,7 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
 
     fun run(): String {
         log.parentFile!!.mkdirs(); log.writeText("")
+        app.frame.ai.Subjects.release()
         line("${Build.MANUFACTURER} ${Build.MODEL}, $soc, Android ${Build.VERSION.RELEASE}")
         line("${m.info!!.width}×${m.info.height} at ${"%.2f".format(m.info.fps)} fps, ${if (m.proxy) "proxy" else "camera file"}, tap ${"%.2f %.2f".format(tap.x, tap.y)}")
         val npu = Model.npu
@@ -147,7 +101,7 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
             lite.share = share
             val nets = ArrayList<LiteNet>()
             val t = tracker(c, model, lite, nets)
-            line("  ready in ${(System.nanoTime() - began) / 1_000_000} ms, whole model on the chip: ${if (nets.dropLast(1).all { it.whole }) "yes" else "no"}")
+            line("  ready in ${(System.nanoTime() - began) / 1_000_000} ms, whole model on the chip: ${if (nets.dropLast(2).all { it.whole }) "yes" else "no"}")
             frames(open, m, fromUs) { f ->
                 val took = Array(5) { ArrayList<Long>() } // read, draw, see, follow, remember
                 val scores = ArrayList<Float>()
@@ -157,7 +111,7 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
                     val a = System.nanoTime()
                     if (!f.next()) break
                     val b = System.nanoTime()
-                    val px = f.pixels()
+                    val px = f.cut(Area.WHOLE)
                     val d = System.nanoTime()
                     val n = r.masks.size
                     val s = t.step(px, if (n == 0) listOf(tap) else null)

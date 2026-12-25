@@ -1,4 +1,5 @@
 import app.frame.*
+import app.frame.ai.Tap
 import app.frame.color.*
 import app.frame.media.VideoInfo
 import org.json.*
@@ -80,8 +81,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(7, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 8)) }
+        val j = d.toJson(); assertEquals(8, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 9)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -150,6 +151,25 @@ class DocumentTest {
         val want = listOf(Layer(rx = .2f, feather = .25f, exposure = 1f), Layer(key = true, hue = .4f, shape = Shape.RECT, invert = true)); assertEquals(want, n[0].gradeAt(0).layers); assertEquals(.25f, n[0].gradeAt(0).layers[0].outer)
         val half = n[0].gradeAt(500_000); assertEquals(.65f, half.layers[0].cx, 1e-5f); assertEquals(.7f, half.exposure, 1e-5f); assertEquals("old and new keys still blend", .8f, n[0].changed(half.copy(layers = listOf(half.layers[0].copy(outer = 0f), half.layers[1])), 500_000).gradeAt(1_000_000).layers[0].cx, 1e-5f)
         assertEquals(More.NONE, n[1].grade.more); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A project that version 0.7 itself wrote. Masks could not follow a subject yet and had fewer numbers, also in their keyframes. */
+    @Test fun opensVersion07Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-7.json")!!.readText())); check(d, "0.7")
+        val want = listOf(Layer(rx = .2f, feather = .25f, outer = .1f, exposure = 1f), Layer(key = true, kind = KeyKind.COLORS, blur = .3f, grow = -.4f, reach = .6f, colors = listOf(Tapped(.1f, .2f, .3f), Tapped(.4f, .5f, .6f, false)), invert = true).shaped(Shape.CURVE), Layer(shape = Shape.NONE, key = true, rgb = List(6) { it * .1f }, kind = KeyKind.RGB))
+        val n = d.segments[0].nodes[0]; assertEquals(want, n.gradeAt(0).layers); assertEquals(.2f, n.grade.more.boost); assertTrue(d.media.single().subjects.isEmpty() && d.media.single().rating == 3)
+        val half = n.gradeAt(500_000).layers; assertEquals(.65f, half[0].cx, 1e-5f); assertEquals(.6f, half[1].cx, 1e-5f); assertEquals(want[1].colors, half[1].colors); assertEquals(6, half[1].corners.size); assertEquals(0 to 1f, half[1].subject to half[1].refine)
+        assertEquals(listOf(Borrow("1", Join.CUT)), d.segments[0].nodes[1].areas); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun subjectsSurviveSaving() {
+        val id = Subject.newId(); val big = 0xfffffe; assertEquals(big, Layer.of(Layer(subject = big).numbers()).subject)
+        val a = Mark(80_000, listOf(Tap(.1f, .2f), Tap(.3f, .4f, false))); val b = Mark(40_000, listOf(Tap(.5f, .5f)), "base-x")
+        val m = start.media[0].id; var d = start.withSubject(m, id) { it.with(a) }.withSubject(m, id) { it.with(b) }; assertEquals(listOf(b, a), d[m]!!.subjects.single().marks)
+        val l = Layer(shape = Shape.SUBJECT, subject = id, refine = .5f, swell = -.2f, soften = .3f, steady = .4f, colors = listOf(Tapped(.1f, .2f, .3f)), corners = listOf(Corner(1f, 2f), Corner(1f, 3f), Corner(4f, 5f)))
+        val g = Node("1", Grade(layers = listOf(l))).keyed(0).let { it.changed(it.grade.copy(layers = listOf(l.copy(soften = .5f))), 100_000) }; assertEquals(l.copy(soften = .4f), g.gradeAt(50_000).layers[0])
+        d = d.withTimeline(d.timeline.change(d.segments[0].id) { it.copy(nodes = listOf(g)) }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+        assertTrue("a subject without marks is gone", d.withSubject(m, id) { it.without(80_000).without(40_000) }[m]!!.subjects.isEmpty())
     }
 
     private fun Document.regrade(id: String, g: Grade) = withTimeline(timeline.change(id) { it.with(g) }).synced(id)

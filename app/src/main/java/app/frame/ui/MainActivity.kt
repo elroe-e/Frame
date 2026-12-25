@@ -137,7 +137,7 @@ class MainActivity : Activity() {
     private var tab = WHEELS
     private var channel = 0
     private var layerAt = 0
-    private var showMask = false
+    internal var showMask = false
     private var comparing = false
     /** What the picture shows. These only change the view: the project and exports stay as they are. */
     private var gradeOn = true
@@ -182,6 +182,7 @@ class MainActivity : Activity() {
     }
     internal val media get() = project.of(seg)
     private val grading by lazy { Grading(this) }
+    private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { f -> grading.mask(layerAt, f) }) }
     /** The settings of the chosen node at the playhead. */
     internal val grade get() = grading.grade
     private val out get() = seg?.out ?: line.color.output
@@ -341,6 +342,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
             shape = ShapeView(context, { l, end -> layer(end) { l } }, { f -> grading.mask(layerAt, f) }, ::picked)
+            shape.onDot = { x, y, near -> if (player?.playing == true) setPlaying(false) else subjects.tapped(x, y, near) }
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
             addView(zoomed, FrameLayout.LayoutParams(WRAP_CONTENT, dp(40), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(6), dp(6), 0) })
@@ -354,7 +356,7 @@ class MainActivity : Activity() {
             }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         playButton = icon(R.drawable.ic_play, "Play") { setPlaying(player?.playing != true) }
-        clock = words("", 12f, Ui.DIM).apply { typeface = Typeface.MONOSPACE; maxLines = 1; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
+        clock = words("", 12f, Ui.DIM).apply { typeface = Typeface.MONOSPACE; maxLines = 2; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
         splitButton = icon(R.drawable.ic_split, "Split at the playhead") { splitHere() }
         deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
         val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
@@ -413,9 +415,14 @@ class MainActivity : Activity() {
         val keyed = { l: Layer -> l.key }
         val hsl = { l: Layer -> l.key && l.kind == KeyKind.HSL }
         val rgb = { l: Layer -> l.key && l.kind == KeyKind.RGB }
-        val edged = { l: Layer -> l.shape != Shape.NONE && l.shape != Shape.GRADIENT }
+        val edged = { l: Layer -> l.shape != Shape.NONE && l.shape != Shape.GRADIENT && l.shape != Shape.SUBJECT }
+        val following = { l: Layer -> l.shape == Shape.SUBJECT }
         val always = { _: Layer -> true }
         maskSliders = listOf(
+            mask("Keep to the picture's edges", 0f, 1f, 1f, percent, { it.refine }, following) { copy(refine = it) },
+            mask("Shrink or grow the mask", -1f, 1f, 0f, { "%+.0f".format(it * 100) }, { it.swell }, following) { copy(swell = it) },
+            mask("Soften the edge", 0f, 1f, 0f, percent, { it.soften }, following) { copy(soften = it) },
+            mask("Calm a flickering edge", 0f, 1f, 0f, percent, { it.steady }, following) { copy(steady = it) },
             mask("Hue", 0f, 1f, .3f, degrees, { it.hue }, hsl) { copy(hue = it) },
             mask("Hue range", .005f, .5f, .06f, degrees, { it.hueWidth }, hsl) { copy(hueWidth = it) },
             mask("Saturation from", 0f, 1f, .02f, percent, { it.satLo }, hsl) { copy(satLo = it) },
@@ -432,7 +439,7 @@ class MainActivity : Activity() {
             mask("Blur the key", 0f, 1f, 0f, percent, { it.blur }, keyed) { copy(blur = it) },
             mask("Edge softness inside", 0f, 1f, .3f, percent, { it.feather }, edged) { copy(feather = it) },
             mask("Edge softness outside", 0f, 1f, .3f, percent, { it.outer }, edged) { copy(outer = it) },
-            mask("Angle", -.5f, .5f, 0f, degrees, { it.angle }, { it.shape != Shape.NONE }) { copy(angle = it) },
+            mask("Angle", -.5f, .5f, 0f, degrees, { it.angle }, { it.shape != Shape.NONE && it.shape != Shape.SUBJECT }) { copy(angle = it) },
             mask("Exposure", -4f, 4f, 0f, { "%+.2f stops".format(it) }, { it.exposure }, always) { copy(exposure = it) },
             mask("Contrast", .5f, 2f, 1f, { "%.2f".format(it) }, { it.contrast }, always) { copy(contrast = it) },
             mask("Saturation", 0f, 2f, 1f, { "%.2f".format(it) }, { it.saturation }, always) { copy(saturation = it) },
@@ -960,7 +967,8 @@ class MainActivity : Activity() {
         mark(whiteButton, shape.picking && forWhite)
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
         placeShape()
-        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking)
+        shape.dots = if (l?.shape == Shape.SUBJECT) subjects.taps else emptyList()
+        val key = listOf(g.layers.size, layerAt, l?.key, l?.kind, l?.colors?.size, leaveOut, l?.shape, l?.invert, showMask, shape.picking, if (l?.shape == Shape.SUBJECT) subjects.key() to l.subject else null)
         if (key == maskShown) return
         maskShown = key
         maskBar.removeAllViews()
@@ -970,8 +978,14 @@ class MainActivity : Activity() {
             maskBar.addView(words("A mask limits a correction to one color, one area, or both. Add one to start.", 13f, Ui.DIM).apply { setPadding(dp(3), dp(10), dp(3), 0) })
             return
         }
+        // Tapping and tracking come first, so that nothing has to be scrolled to while working on a subject.
+        if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar) }
         section("Area", maskBar)
-        options(Shape.entries.map { s -> Triple(s.label, l.shape == s) { grading.mask(layerAt) { it.shaped(s) } } }, maskBar, 3)
+        options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().map { s -> Triple(s.label, l.shape == s) {
+            // Seeing the mask is half the work with a subject, so it shows from the start.
+            if (s == Shape.SUBJECT) showMask = true
+            grading.mask(layerAt) { o -> o.shaped(s).let { if (s == Shape.SUBJECT && it.subject == 0) it.copy(subject = app.frame.Subject.newId()) else it } }
+        } }, maskBar, 3)
         if (l.shape.free) maskBar.addView(words("Drag corners in the picture. Double-tap the line to add one, or a corner to remove it." + if (l.shape == Shape.CURVE) " Tap a corner to see the handles that bend the line." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
         section("Color key", maskBar)
         options(KeyKind.entries.map { k -> Triple(k.label, l.kind == k) { grading.mask(layerAt) { it.copy(kind = k) } } }, maskBar, 3)
@@ -1122,7 +1136,7 @@ class MainActivity : Activity() {
             // Fixed here, because the drawing thread reads them later.
             val t = line; val plain = comparing || !gradeOn; val log = !transformOn
             pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
-                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }) { at ->
+                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }) { at ->
                 t.recipe(s, m, at, project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (log) Output(Look.LOG) else r.out) }
             }
         }
@@ -1191,6 +1205,8 @@ class MainActivity : Activity() {
 
     private fun surfacesReady(s: List<Surface>) {
         player?.release()
+        // What was tapped belongs to the frame that shows, not to the one that is still on its way.
+        preview.onFrame = { if (player?.playing != true && page == Page.COLOR && tab == MASKS && !isDestroyed) fillMasks() }
         player = Player(s, preview::setSlot, preview::setShown, { i, p, f -> preview.frame(i, p.id, f, p.soft!!) }, { t -> moveTo(t) }, { setPlaying(false) }, { say(it) })
         loaded = emptyList()
         syncPlayer()
@@ -1280,6 +1296,7 @@ class MainActivity : Activity() {
         exportButton.text = if (e != null) "${(e.progress * 100).toInt()}%" else "Export"
         exportButton.alpha = if (e != null || canExport()) 1f else .4f
         fillDeliver()
+        if (page == Page.COLOR && tab == MASKS && grade.layers.getOrNull(layerAt)?.shape == Shape.SUBJECT) { fillMasks(); subjects.tick(); preview.requestRender() }
         if (page == Page.MEDIA) mediaPage.refresh()
         Jobs.message?.let { if (!isFinishing && hasWindowFocus()) { Jobs.message = null; say(it) } }
     }
@@ -1298,6 +1315,8 @@ class MainActivity : Activity() {
         item("Add copied grade after this one", has && grading.copied != null) { grading.append() }
         item("Reset grade", has) { grading.reset() }
         item("Check this phone", Jobs.current == null) { checkPhone() }
+        val models = app.frame.ai.Model.size(this@MainActivity)
+        if (models > 0) item("Delete the mask model (${models / 1_000_000} MB)", Jobs.current == null) { app.frame.ai.Subjects.release(); app.frame.ai.Model.delete(this@MainActivity); show() }
         item("Subject mask speed test", has && Jobs.current == null) { testMasks() }
         show()
     }
@@ -1347,11 +1366,22 @@ class MainActivity : Activity() {
         section("Export the timeline", deliverPage)
         val full = minOf(w, h)
         for (side in listOf(full, 1080).filter { it <= full }.distinct()) deliverPage.addView(
-            button(if (side == full) "Full size, $w×$h" else "${side}p", side == full) { setPlaying(false); Jobs.add(this, Export(side)) },
+            button(if (side == full) "Full size, $w×$h" else "${side}p", side == full) { setPlaying(false); export(side) },
             LinearLayout.LayoutParams(MATCH_PARENT, dp(46)).apply { topMargin = dp(6) })
         if (line.video.any { l -> l.items.any { s -> !s.fill && project.of(s)?.shape?.let { (a, b) -> kotlin.math.abs(a.toDouble() * h / b / w - 1) > .002 } == true } })
             deliverPage.addView(words("Some clips have another shape than the timeline and get black bars. Choose Fill the frame on the Edit page to crop them instead.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
         deliverPage.addView(words("10-bit H.265 with sound, made from the original files and saved to Movies/Frame.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
+    }
+
+    /** Masks that follow a subject have to know where it is in every frame before the video is made. */
+    private fun export(side: Int) {
+        val t = project.document.timeline
+        val todo = project.unfollowed(t).distinctBy { (s, x) -> Triple(s.media, x.id, s.inUs) }
+        if (todo.isEmpty()) return Jobs.add(this, Export(side))
+        val can = app.frame.ai.Subjects.known() && app.frame.ai.Subjects.ready(this)
+        AlertDialog.Builder(this).setMessage("${if (todo.size == 1) "The subject of a mask has" else "The subjects of ${todo.size} masks have"} not been tracked all the way through ${todo.mapNotNull { project[it.first.media]?.name }.distinct().joinToString(", ")}. Without that the mask is empty in those frames.")
+            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.inUs, s.outUs) } else emptyList()).toTypedArray(), Export(side)) }
+            .apply { if (can) setNeutralButton("Export anyway") { _, _ -> Jobs.add(this@MainActivity, Export(side)) } }.setNegativeButton("Cancel", null).show()
     }
 
     private fun canExport() = project.document.timeline.let { it.width > 0 && it.endUs > 0 }

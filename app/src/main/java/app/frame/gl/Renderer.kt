@@ -1,16 +1,20 @@
 package app.frame.gl
 
 import android.opengl.GLES30 as GL
+import app.frame.ai.Mattes
+import app.frame.ai.Tracker
 import app.frame.color.Cube
 import app.frame.color.Footage
 import app.frame.color.Gamut
 import app.frame.color.Grade
 import app.frame.color.GradeParams
+import app.frame.color.Layer
 import app.frame.color.Log
 import app.frame.color.Look
 import app.frame.color.MoreParams
 import app.frame.color.Node
 import app.frame.color.Recipe
+import app.frame.color.Shape
 import app.frame.color.Tool
 import app.frame.color.forTable
 import app.frame.color.sourceOf
@@ -112,6 +116,10 @@ class Renderer(with: Renderer? = null) {
         val grow by lazy { Program(Shaders.GROW) }
         val distance by lazy { Program(Shaders.DISTANCE) }
         val areas by lazy { Program(Shaders.AREAS) }
+        val found by lazy { Program(Shaders.FOUND) }
+        val guide by lazy { Program(Shaders.GUIDE) }
+        val edge by lazy { Program(Shaders.EDGE) }
+        val subjects by lazy { Program(Shaders.SUBJECTS) }
         val output = Program(Shaders.OUTPUT)
         val copy by lazy { Program(Shaders.COPY) }
         val planar by lazy { Program(Shaders.PLANAR) }
@@ -136,7 +144,7 @@ class Renderer(with: Renderer? = null) {
         var picture: Target? = null
         var made = -1
         var curves = 0
-        /** The warper's nets, or the outlines of free shapes. */
+        /** The warper's nets, the outlines of free shapes, or the mattes of a subject. */
         var nets = IntArray(0)
         fun free() { if (curves != 0) GL.glDeleteTextures(1, intArrayOf(curves), 0); GL.glDeleteTextures(nets.size, nets, 0) }
         var loaded: Grade? = null
@@ -151,6 +159,9 @@ class Renderer(with: Renderer? = null) {
      * picture of a 4K frame takes 133 MB. What the next change needs is kept whatever this says.
      */
     var keep = 3
+
+    /** Where the subject with a number is in the frame loaded now, or null if nobody followed it there. */
+    var mattes: (Int) -> Mattes.Three? = { null }
 
     /** Counts the frames loaded, so that passes can tell a new one. */
     private var frame = 0
@@ -281,7 +292,7 @@ class Renderer(with: Renderer? = null) {
         val div: Int = 1, val draw: (Step) -> Unit = {}) { var uses = 0 }
 
     /** Pictures that a node's shader reads besides the one it changes. */
-    private class Extra(val around: List<Stage?>, val keys: List<Stage?>, val shapes: Stage?, val areas: Stage?) { val all get() = around + keys + shapes + areas }
+    private class Extra(val around: List<Stage?>, val keys: List<Stage?>, val shapes: Stage?, val areas: Stage?, val subjects: Stage? = null) { val all get() = around + keys + shapes + areas + subjects }
 
     private val Stage.texture get() = step?.picture?.texture ?: source!!.texture
 
@@ -362,8 +373,43 @@ class Renderer(with: Renderer? = null) {
         /** The picture whose alpha says where a node works, also while the node is off. Null without any mask. */
         private fun area(k: Node): Stage? = if (k.grade.layers.isEmpty() && !k.masked) null else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on || k.strength == 0f } ?: k.id)
 
+        /** The mask of a subject at the size of the picture, or some times smaller when it is soft. */
+        private fun subject(l: Layer, m: Mattes.Three): Stage {
+            val name = "subject ${l.subject}"
+            val now = listOf(l.steady, l.refine, l.swell, l.soften)
+            // How large one pixel of the model is here. The filter looks a little less far than that around each place.
+            val far = m.now.area.w * (w / crop[2]) / Tracker.MASK * .7f
+            var div = 1; while (far / div > 1.6f && div < 64) div *= 2
+            val found = pass("$name found $now", emptyList(), listOf(m.before.takeIf { l.steady > 0 }, m.now, m.after.takeIf { l.steady > 0 }, l.steady, crop), div) { st -> found(st, m, l.steady, div, w, h, crop) }
+            val whole = flat(begin)
+            val little = if (div == 1) whole else pass("$name little $div", listOf(whole), emptyList(), div) { val p = shared.small; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, whole.texture); p.set("uTex", 0); p.set("uStep", div); draw(p) }
+            val sigma = maxOf(far / div, .8f)
+            val guide = pass("$name guide $now", listOf(little, found), listOf(sigma), div) { val p = shared.guide; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, little.texture); texture(1, GL.GL_TEXTURE_2D, found.texture); p.set("uTex", 0); p.set("uMask", 1); p.set("uSigma", sigma); draw(p) }
+            val calm = ways("$name calm $now", guide, div, listOf(sigma)) { x -> shared.blur.also { p -> GL.glUseProgram(p.id); p.set("uSigma", x) } }
+            var s = pass("$name edge $now", listOf(whole, found, calm), listOf(l.refine)) {
+                val p = shared.edge; GL.glUseProgram(p.id)
+                texture(0, GL.GL_TEXTURE_2D, whole.texture); texture(1, GL.GL_TEXTURE_2D, found.texture); texture(2, GL.GL_TEXTURE_2D, calm.texture)
+                p.set("uTex", 0); p.set("uMask", 1); p.set("uGuide", 2); p.set("uDiv", div.toFloat()); p.set("uRefine", l.refine); draw(p)
+            }
+            if (l.swell != 0f) s = ways("$name swell $now", s, 1, listOf(l.swell * .02f * tall)) { x -> shared.grow.also { p -> GL.glUseProgram(p.id); p.set("uSize", x) } }
+            if (l.soften > 0) s = soft("$name soft $now", s, maxOf(l.soften * l.soften * .04f * tall, .3f))
+            return s
+        }
+
+        private fun subjects(n: Node, layers: List<Layer>): Stage? {
+            if (layers.none { it.shape == Shape.SUBJECT }) return null
+            val l = layers.map { x -> if (x.shape == Shape.SUBJECT) mattes(x.subject)?.let { subject(x, it) } else null }
+            return pass("subjects ${n.id}", l.filterNotNull(), l.map { it != null }) {
+                val p = shared.subjects; GL.glUseProgram(p.id)
+                for (i in 0..3) { l.getOrNull(i)?.let { texture(i, GL.GL_TEXTURE_2D, it.texture) }; p.set("uMask$i", i) }
+                fun step(i: Int) = l.getOrNull(i)?.div?.toFloat() ?: 0f
+                GL.glUniform4f(p["uSteps"], step(0), step(1), step(2), step(3))
+                draw(p)
+            }
+        }
+
         private fun extra(n: Node, b: Stage, params: GradeParams): Extra {
-            val m = n.grade.more; val layers = n.grade.layers.take(app.frame.color.Layer.MAX)
+            val m = n.grade.more; val layers = n.grade.layers.take(Layer.MAX)
             val around = listOf(m.blur * m.blur * .05f, .0006f + m.sharpenSize * m.sharpenSize * .01f, .008f + m.mistSize * .05f, .02f).zip(listOf(m.blur > 0, m.sharpen > 0, m.mist > 0, m.detail != 0f))
                 .mapIndexed { i, (size, on) -> if (on) soft("around$i ${n.id}", b, maxOf(size * tall, .3f)) else null }
             val keys = arrayOfNulls<Stage>(4)
@@ -378,7 +424,7 @@ class Renderer(with: Renderer? = null) {
                     keys[i] = s
                 } }
             }
-            return Extra(around, keys.toList(), shapes, null)
+            return Extra(around, keys.toList(), shapes, null, subjects(n, layers))
         }
 
         private val before get() = { id: String -> stages[id] ?: begin }
@@ -389,7 +435,7 @@ class Renderer(with: Renderer? = null) {
             if (n.outside != null && key == null) return b
             val space = recipe.spaces.getValue(n.id)
             val params = params(n.grade, space)
-            val x = (if (params.more != null) extra(n, b, params) else Extra(emptyList(), emptyList(), null, null)).let { if (n.areas.isEmpty()) it else Extra(it.around, it.keys, it.shapes, joined(n)) }
+            val x = (if (params.more != null) extra(n, b, params) else Extra(emptyList(), emptyList(), null, null)).let { if (n.areas.isEmpty()) it else Extra(it.around, it.keys, it.shapes, joined(n), it.subjects) }
             return pass(name, listOfNotNull(b, key) + x.all.filterNotNull(), listOf(n.grade, n.limit, n.strength, space, matte, stage, crop, key == null, x.areas == null)) { st -> node(st, b.texture, n, params, w / crop[2] / tall, crop, matte, uv(b), stage, x, key?.texture ?: 0) }
         }
 
@@ -510,9 +556,24 @@ class Renderer(with: Renderer? = null) {
         return t
     }
 
+    /** Draws what the model found for the frames around this one, [div] times smaller than the picture of [w] by [h]. */
+    private fun found(st: Step, m: Mattes.Three, steady: Float, div: Int, w: Int, h: Int, crop: List<Float>) {
+        val all = listOf(m.before ?: m.now, m.now, m.after ?: m.now)
+        val n = Tracker.MASK
+        if (st.nets.isEmpty()) st.nets = IntArray(3) { GL.glActiveTexture(GL.GL_TEXTURE0 + it); newTexture(GL.GL_TEXTURE_2D, GL.GL_LINEAR).also { GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_R8, n, n) } }
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        all.forEachIndexed { i, x -> if (i == 1 || steady > 0) { texture(i, GL.GL_TEXTURE_2D, st.nets[i]); GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, n, n, GL.GL_RED, GL.GL_UNSIGNED_BYTE, ByteBuffer.allocateDirect(n * n).put(x.mask).apply { position(0) }) } }
+        val p = shared.found
+        GL.glUseProgram(p.id)
+        p.set("uBefore", 0); p.set("uNow", 1); p.set("uAfter", 2); p.set("uSteady", steady); p.set("uDiv", div.toFloat()); p.set("uSize", w.toFloat(), h.toFloat())
+        GL.glUniform4fv(p["uAreas"], 3, all.flatMap { listOf(it.area.x, it.area.y, it.area.w, it.area.h) }.toFloatArray(), 0)
+        GL.glUniform4f(p["uCrop"], crop[0], crop[1], crop[2], crop[3])
+        draw(p)
+    }
+
     /** Draws how far each pixel is from the outlines of the free shapes in [layers]. */
-    private fun distance(st: Step, layers: List<app.frame.color.Layer>, aspect: Float, crop: List<Float>) {
-        val most = app.frame.color.Layer.CORNERS * app.frame.color.Layer.BEND
+    private fun distance(st: Step, layers: List<Layer>, aspect: Float, crop: List<Float>) {
+        val most = Layer.CORNERS * Layer.BEND
         val v = FloatArray(most * 4 * 2); val count = IntArray(4)
         layers.forEachIndexed { k, l -> if (l.shape.free) {
             val s = kotlin.math.sin(l.angle * 2 * Math.PI).toFloat(); val c = kotlin.math.cos(l.angle * 2 * Math.PI).toFloat()
@@ -564,7 +625,7 @@ class Renderer(with: Renderer? = null) {
             // Keys that are only now being made cannot have been cleaned yet.
             val shapeC = if (stage == 0 || stage == 3) p.shapeC else p.shapeC.copyOf().also { for (i in 0..3) it[i * 4 + 1] = 0f }
             for ((n, v) in listOf("uKeyA" to p.keyA, "uKeyB" to p.keyB, "uShapeA" to p.shapeA, "uShapeB" to p.shapeB, "uShapeC" to shapeC, "uAdjustA" to p.adjustA, "uAdjustB" to p.adjustB))
-                GL.glUniform4fv(this[n], app.frame.color.Layer.MAX, v, 0)
+                GL.glUniform4fv(this[n], Layer.MAX, v, 0)
             if (m != null) more(this, st, p, m, g.more, x)
         }
         draw(node, uv)
@@ -576,7 +637,7 @@ class Renderer(with: Renderer? = null) {
         fun read(name: String, unit: Int, s: Stage?) { set(name, unit); if (s != null) texture(unit, GL.GL_TEXTURE_2D, s.texture) }
         listOf("uBlurred", "uSharp", "uMist", "uWide").forEachIndexed { i, n -> read(n, 4 + i, x?.around?.getOrNull(i)) }
         for (i in 0..3) read("uClean$i", 8 + i, x?.keys?.getOrNull(i))
-        read("uShapes", 12, x?.shapes); set("uWarp", 13); set("uWarpLight", 14)
+        read("uShapes", 12, x?.shapes); set("uWarp", 13); set("uWarpLight", 14); read("uSubjects", 15, x?.subjects)
         if (m.hueOn) texture(13, GL.GL_TEXTURE_2D, st.nets[0])
         if (m.lightOn) texture(14, GL.GL_TEXTURE_2D, st.nets[1])
         fun four(n: String, v: List<Float>) = GL.glUniform4f(this[n], v[0], v[1], v[2], v[3])

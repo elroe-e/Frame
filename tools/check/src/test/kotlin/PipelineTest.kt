@@ -704,10 +704,10 @@ class PipelineTest {
         val f = File(System.getProperty("clips") ?: "/tmp/clips", "counter.mp4")
         val src = app.frame.media.FfmpegSource(f.path)
         val m = app.frame.Media("m", "", "counter.mp4", src.info.copy(rotation = 0), log = Log.REC709)
-        app.frame.ui.Frames(src, m, 400_000, {}).use { x ->
-            assertTrue(x.next()); val a = x.pixels().clone(); assertEquals(512 * 512 * 3, a.size)
+        app.frame.media.Frames(src, m, {}).use { x ->
+            assertTrue(x.goTo(400_000)); val a = x.cut(app.frame.ai.Area.WHOLE).clone(); assertEquals(512 * 512 * 3, a.size)
             for (p in listOf(100, 200_000, 700_000)) assertEquals("grey at $p", a[p - p % 3], a[p - p % 3 + 2], 1.01f)
-            val before = a.average(); assertTrue(x.next()); assertTrue("the next frame is a little brighter", x.pixels().average() - before in .2..4.0)
+            val before = a.average(); assertTrue(x.next()); assertTrue("the next frame is a little brighter", x.cut(app.frame.ai.Area.WHOLE).average() - before in .2..4.0)
         }
     }
 }

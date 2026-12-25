@@ -234,7 +234,7 @@ void main() {
 
     /** Everything that only [node] with all tools has. */
     private const val MORE = """
-uniform highp sampler2D uBlurred, uSharp, uMist, uWide, uClean0, uClean1, uClean2, uClean3, uShapes, uWarp, uWarpLight;
+uniform highp sampler2D uBlurred, uSharp, uMist, uWide, uClean0, uClean1, uClean2, uClean3, uShapes, uWarp, uWarpLight, uSubjects;
 uniform vec4 uAround, uSteps, uCleanSteps; // how much of blur, sharpening, mist and detail, and how many times smaller their pictures are
 uniform bool uZonesOn, uLogOn, uMixerOn, uSatOn, uWarpOn, uWarpLightOn;
 uniform vec4 uZone[7], uZoneEdge[7];
@@ -432,6 +432,114 @@ void main() {
     o = all4;
 }
 """
+    /** A part of a picture at a size of its own. Each pixel is the mean of nine places, because the picture may be several times larger. */
+    const val CUT = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+uniform vec4 uCrop;
+uniform float uSize;
+out vec4 o;
+void main() {
+    vec4 s = vec4(0.0);
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) s += texture(uTex, uCrop.xy + (gl_FragCoord.xy + vec2(x, y) / 3.0) / uSize * uCrop.zw);
+    o = s / 9.0;
+}
+"""
+
+    // ---- Masks that follow a subject ----
+
+    /**
+     * What the mask model found, for the part of the picture in view. Its own picture is small and may cover only an area.
+     * [uSteady] takes away what flickers: the middle one of three frames.
+     */
+    const val FOUND = """#version 300 es
+precision highp float;
+uniform highp sampler2D uBefore, uNow, uAfter;
+uniform vec4 uAreas[3], uCrop;
+uniform vec2 uSize;
+uniform float uDiv, uSteady;
+out vec4 o;
+float at(sampler2D t, vec4 a, vec2 p) {
+    vec2 q = (p - a.xy) / a.zw;
+    if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return 0.0;
+    return 1.0 / (1.0 + exp(-(texture(t, q).r * 255.0 - 128.0) / 15.875));
+}
+void main() {
+    vec2 p = uCrop.xy + gl_FragCoord.xy * uDiv / uSize * uCrop.zw;
+    float m = at(uNow, uAreas[1], p);
+    if (uSteady > 0.0) {
+        float a = at(uBefore, uAreas[0], p), b = at(uAfter, uAreas[2], p);
+        m = mix(m, max(min(a, b), min(max(a, b), m)), uSteady);
+    }
+    o = vec4(m, 0.0, 0.0, 1.0);
+}
+"""
+    /**
+     * For each place, how the mask follows from the picture's color around it: a guided filter (He, Sun and Tang) with all
+     * three colors. Its result is drawn with [EDGE] at full size, so that the mask ends where the picture has an edge.
+     */
+    const val GUIDE = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uTex, uMask;
+uniform float uSigma;
+out vec4 o;
+void main() {
+    ivec2 c = ivec2(gl_FragCoord.xy), e = textureSize(uTex, 0) - 1;
+    int r = int(ceil(uSigma * 2.0));
+    vec3 mean = vec3(0.0), with = vec3(0.0), sq = vec3(0.0), cross3 = vec3(0.0);
+    float m = 0.0, n = 0.0;
+    // Counted from the middle one, which keeps the small differences exact.
+    vec3 base = texelFetch(uTex, c, 0).rgb;
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
+        ivec2 q = clamp(c + ivec2(x, y), ivec2(0), e);
+        vec3 i = texelFetch(uTex, q, 0).rgb - base;
+        float p = texelFetch(uMask, q, 0).r, w = exp(-0.5 * float(x * x + y * y) / (uSigma * uSigma));
+        mean += w * i; m += w * p; with += w * p * i; sq += w * i * i; cross3 += w * i * i.gbr; n += w;
+    }
+    mean /= n; m /= n; with = with / n - mean * m; sq = sq / n - mean * mean + 2.5e-5; cross3 = cross3 / n - mean * mean.gbr;
+    mat3 v = mat3(sq.r, cross3.r, cross3.b, cross3.r, sq.g, cross3.g, cross3.b, cross3.g, sq.b);
+    vec3 a = inverse(v) * with;
+    o = vec4(a, m - dot(a, mean + base));
+}
+"""
+    private const val LARGER = """
+vec4 larger(sampler2D t, float step) {
+    if (step < 1.5) return texelFetch(t, ivec2(gl_FragCoord.xy), 0);
+    vec2 q = gl_FragCoord.xy / step - 0.5;
+    ivec2 i = ivec2(floor(q)), e = textureSize(t, 0) - 1;
+    vec2 f = q - vec2(i);
+    return mix(mix(texelFetch(t, clamp(i, ivec2(0), e), 0), texelFetch(t, clamp(i + ivec2(1, 0), ivec2(0), e), 0), f.x),
+        mix(texelFetch(t, clamp(i + ivec2(0, 1), ivec2(0), e), 0), texelFetch(t, clamp(i + 1, ivec2(0), e), 0), f.x), f.y);
+}
+"""
+    const val EDGE = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uTex, uMask, uGuide;
+uniform float uDiv, uRefine;
+out vec4 o;
+$LARGER
+void main() {
+    vec4 a = larger(uGuide, uDiv);
+    float m = larger(uMask, uDiv).r, g = dot(a.rgb, texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb) + a.a;
+    o = vec4(mix(m, clamp((g - 0.08) / 0.84, 0.0, 1.0), uRefine), 0.0, 0.0, 1.0);
+}
+"""
+    /** The masks of a node's subjects side by side in one picture. */
+    const val SUBJECTS = """#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D uMask0, uMask1, uMask2, uMask3;
+uniform vec4 uSteps; // how many times smaller each is, or 0 for none
+out vec4 o;
+$LARGER
+void main() {
+    o = vec4(uSteps.x > 0.0 ? larger(uMask0, uSteps.x).r : 0.0, uSteps.y > 0.0 ? larger(uMask1, uSteps.y).r : 0.0,
+        uSteps.z > 0.0 ? larger(uMask2, uSteps.z).r : 0.0, uSteps.w > 0.0 ? larger(uMask3, uSteps.w).r : 0.0);
+}
+"""
+
     /** Joins the areas of up to four nodes. */
     const val AREAS = """#version 300 es
 precision highp float;
@@ -504,6 +612,7 @@ float key(int i, vec3 s, vec3 c) {
 float mask(int i, vec3 s, vec3 c, vec2 pic) {
     float m = ${if (more) "uShapeC[i].y > 0.5 ? cleaned(i) : key(i, s, c)" else "key(i, s, c)"};
     int shape = int(uShapeB[i].z + 0.5);
+    ${"if (shape == 6) { m *= big(uSubjects, 1.0)[i]; shape = 0; }".ifMore()}
     ${"if (shape > 3) { float d = big(uShapes, 2.0)[i]; m *= 1.0 - smoothstep(-uShapeB[i].y * 0.3, uShapeC[i].x * 0.3 + 0.0015, d); shape = 0; }".ifMore()}
     if (shape > 0) {
         vec2 q = turn((pic - uShapeA[i].xy) * vec2(uAspect, 1.0), -uShapeB[i].x) / uShapeA[i].zw;

@@ -432,6 +432,10 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         set(v) { field = v; invalidate() }
     var picking = false
         set(v) { field = v; invalidate() }
+    /** The taps that mark a subject in this frame, and what a new one does. It gets the place and how near a dot a finger still touches it, all in shares of the picture. */
+    var dots: List<app.frame.ai.Tap> = emptyList()
+        set(v) { if (field != v) { field = v; invalidate() } }
+    var onDot: (Float, Float, Pair<Float, Float>) -> Unit = { _, _, _ -> }
     /** What to tap while [picking]. */
     var asks = ""
     private var grab = 0
@@ -474,6 +478,17 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         val l = layer ?: return
         if (l.shape == Shape.NONE || picture.isEmpty) return
         c.save(); c.clipRect(0, 0, width, height)
+        if (l.shape == Shape.SUBJECT) {
+            for (t in dots) {
+                val x = picture.left + t.x * picture.width(); val y = picture.top + t.y * picture.height()
+                fill.color = 0xff000000.toInt(); c.drawCircle(x, y, 10.5f * d, fill)
+                fill.color = if (t.on) Ui.ACCENT else 0xfff4f4f4.toInt(); c.drawCircle(x, y, 9 * d, fill)
+                // A plus or a minus, so that the two can be told apart without their colors.
+                fill.color = 0xff000000.toInt(); c.drawRect(x - 5 * d, y - d, x + 5 * d, y + d, fill); if (t.on) c.drawRect(x - d, y - 5 * d, x + d, y + 5 * d, fill)
+            }
+            c.restore()
+            return
+        }
         val (x, y) = place(l, 0f, 0f)
         line.color = Ui.ACCENT; line.strokeWidth = 1.5f * d
         if (l.shape.free) {
@@ -506,6 +521,11 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         }
         val l = layer ?: return false
         if (l.shape == Shape.NONE || picture.isEmpty) return false
+        if (l.shape == Shape.SUBJECT) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) { downX = e.x; downY = e.y }
+            if (e.actionMasked == MotionEvent.ACTION_UP && hypot(e.x - downX, e.y - downY) < 14 * d && picture.contains(e.x, e.y)) onDot((e.x - picture.left) / picture.width(), (e.y - picture.top) / picture.height(), 18 * d / picture.width() to 18 * d / picture.height())
+            return true
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x; downY = e.y; from = l

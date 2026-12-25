@@ -21,3 +21,6 @@ ffmpeg -v error -y -display_rotation:v:0 -90 -i r.mov -c copy -f mov rotated.mp4
 # Frame n has luma 100 + n; the tone starts at 0.5 s.
 ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=2,format=yuv420p10le,geq=lum='(100+N)*4':cb=512:cr=512" -f lavfi -i "aevalsrc='0.2*sin(2*PI*1000*t)*gte(t,0.5)':s=48000:d=2" \
   -c:v libx265 -x265-params qp=4:keyint=50:bframes=3:log-level=error -tag:v hvc1 -c:a pcm_s16le -ac 2 -f mov counter.mp4
+# Two discs over a shaded picture, for the masks. The red one moves 6 pixels a frame and is gone in frames 60 to 69; the blue one stands still.
+ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=3.2,format=gbrp,geq=r='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),210,if(lt(hypot(X-500,Y-290),35),40,90+X/16))':g='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),50,if(lt(hypot(X-500,Y-290),35),60,90+Y/12))':b='if(lt(hypot(X-80-6*N,Y-180),40)*not(between(N,60,69)),50,if(lt(hypot(X-500,Y-290),35),210,100))'" \
+  -c:v libx265 -x265-params qp=4:keyint=20:log-level=error -pix_fmt yuv420p10le -colorspace bt709 -color_range tv -vf scale=out_color_matrix=bt709:out_range=tv -tag:v hvc1 discs.mp4

@@ -1,5 +1,6 @@
 package app.frame
 
+import app.frame.ai.Tap
 import app.frame.color.Footage
 import app.frame.color.Grade
 import app.frame.color.Levels
@@ -40,6 +41,8 @@ data class Media(
     val place: Boolean = false,
     /** Grades that every piece of this clip can share. */
     val grades: List<Version> = emptyList(),
+    /** What masks follow in this clip. */
+    val subjects: List<Subject> = emptyList(),
 ) {
     /** The phone cannot play the camera file smoothly, and there is no proxy. */
     val bare get() = !ready && !soundOnly && info != null && error == null
@@ -47,6 +50,20 @@ data class Media(
     /** Width and height the way the clip is meant to be seen. */
     val shape get() = info?.takeIf { it.width > 0 }?.let { if (it.rotation % 180 != 0) it.height to it.width else it.width to it.height } ?: (16 to 9)
     val footage get() = Footage(log, levels, info?.fullRange == false)
+}
+
+/** The taps on one frame, at [us] of the file. [base] names the mask that they correct, or is null when they stand for themselves. */
+data class Mark(val us: Long, val taps: List<Tap>, val base: String? = null)
+
+/** A person or thing that masks can follow. [marks] are in order of time. The masks that follow from them are files that can be made again. */
+data class Subject(val id: Int, val marks: List<Mark> = emptyList()) {
+    fun with(m: Mark) = copy(marks = (marks.filter { it.us != m.us } + m).sortedBy { it.us })
+    fun without(us: Long) = copy(marks = marks.filter { it.us != us })
+
+    companion object {
+        /** Numbers that a mask can hold exactly, and that no other clip's subject has by chance. */
+        fun newId() = 1 + kotlin.random.Random.nextInt(0xfffffe)
+    }
 }
 
 /** A grade kept under a name: its nodes and its output, or null for the timeline's. */
@@ -196,6 +213,9 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
         }
         return withTimeline(t.copy(lanes = listOf(t.lanes[0].copy(items = v), t.lanes[1].copy(items = a))))
     }
+    /** Changes a subject of a clip, or adds it. One without marks is gone. */
+    fun withSubject(media: String, id: Int, f: (Subject) -> Subject) = withMedia(media) { m -> val s = f(m.subjects.firstOrNull { it.id == id } ?: Subject(id))
+        m.copy(subjects = if (s.marks.isEmpty()) m.subjects.filter { it.id != id } else if (m.subjects.any { it.id == id }) m.subjects.map { if (it.id == id) s else it } else m.subjects + s) }
     fun withMedia(id: String, f: (Media) -> Media) = copy(media = media.map { if (it.id == id) f(it) else it })
 
     /** Keeps the grade of a piece in the version it belongs to. Every piece that uses a shared version changes with it. */
@@ -257,7 +277,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                 .put("proxy", c.proxy).put("ready", c.ready).put("error", c.error).put("log", c.log.name).put("levels", c.levels.name)
                 .put("soundOnly", c.soundOnly).put("notes", c.notes?.let { JSONObject(it) }).put("bin", c.bin).put("rating", c.rating).put("take", c.take.name)
                 .put("sound", c.sound?.let { JSONObject().put("media", it.media).put("offset", it.offsetUs) }).put("proxySide", c.proxySide)
-                .put("markIn", c.markIn).put("markOut", c.markOut).put("place", c.place).put("grades", json(c.grades))
+                .put("markIn", c.markIn).put("markOut", c.markOut).put("place", c.place).put("grades", json(c.grades)).put("subjects", JSONArray(c.subjects.map { x -> JSONObject().put("id", x.id).put("marks", JSONArray(x.marks.map { m -> JSONObject().put("at", m.us).put("base", m.base).put("taps", JSONArray(m.taps.flatMap { listOf(it.x.toDouble(), it.y.toDouble(), if (it.on) 1 else 0) })) })) }))
         }))
         .put("stills", JSONArray(stills.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out.toJson()) }))
         .put("bins", JSONArray(bins.map { b -> JSONObject().put("id", b.id).put("name", b.name).put("filter", b.filter?.let {
@@ -276,7 +296,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             })) }))
 
     companion object {
-        const val VERSION = 7
+        const val VERSION = 8
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -290,7 +310,8 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                 o.optBoolean("proxy"), o.optBoolean("ready"), o.optString("error").ifEmpty { null }, log, levels,
                 o.optBoolean("soundOnly"), o.optJSONObject("notes")?.let { n -> n.keys().asSequence().associateWith { n.getString(it) } }, o.optString("bin").ifEmpty { null }, o.optInt("rating"),
                 Take.valueOf(o.optString("take", "NONE")), o.optJSONObject("sound")?.let { SoundLink(it.getString("media"), it.getLong("offset")) }, o.optInt("proxySide", 1080),
-                o.optLong("markIn", -1), o.optLong("markOut", -1), o.optBoolean("place"), versions(o.optJSONArray("grades")))
+                o.optLong("markIn", -1), o.optLong("markOut", -1), o.optBoolean("place"), versions(o.optJSONArray("grades")),
+                o.optJSONArray("subjects")?.map { x -> Subject(x.getInt("id"), x.getJSONArray("marks").map { m -> Mark(m.getLong("at"), m.getJSONArray("taps").let { t -> List(t.length() / 3) { i -> Tap(t.getDouble(i * 3).toFloat(), t.getDouble(i * 3 + 1).toFloat(), t.getInt(i * 3 + 2) == 1) } }, m.optString("base").ifEmpty { null }) }) } ?: emptyList())
 
         private fun bin(o: JSONObject) = Bin(o.getString("id"), o.getString("name"), o.optJSONObject("filter")?.let {
             Filter(it.optString("text"), it.optInt("rating"), it.optString("take").ifEmpty { null }?.let(Take::valueOf), it.optString("log").ifEmpty { null }?.let(Log::valueOf), it.optBoolean("unused")) })
