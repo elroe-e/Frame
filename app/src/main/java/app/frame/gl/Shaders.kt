@@ -2,6 +2,7 @@ package app.frame.gl
 
 import app.frame.color.Display
 import app.frame.color.Gamut
+import app.frame.color.Hdr
 import app.frame.color.Tone
 
 /** Every pass draws one screen-covering triangle. Off-screen images keep their top row at y = 0. */
@@ -156,6 +157,7 @@ void main() {
 """
 
     private fun mat(from: Gamut, to: Gamut) = from.to(to).gl().joinToString(prefix = "mat3(", postfix = ")") { glsl(it.toDouble()) }
+    private fun xyz(g: Gamut) = g.toXyz.gl().joinToString(prefix = "mat3(", postfix = ")") { glsl(it.toDouble()) }
     private fun glsl(d: Double) = "%.9f".format(java.util.Locale.ROOT, d)
 
     private const val LOG = """
@@ -217,8 +219,25 @@ vec3 scene(vec3 v) {
 }
 """
 
+    /** Between scene light, where 1 is [Hdr.WHITE], light of a screen of 1000 nits, and codes. */
+    private val HDR = """
+const vec3 LUMA_2020 = vec3(0.2627, 0.6780, 0.0593);
+vec3 shown(vec3 e) { return e * pow(max(dot(e, LUMA_2020), 1e-9), ${glsl(Hdr.GAMMA - 1)}); }
+vec3 unshown(vec3 l) { return l * pow(max(dot(l, LUMA_2020), 1e-9), ${glsl(1 / Hdr.GAMMA - 1)}); }
+vec3 toPq(vec3 nits) {
+    vec3 p = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(${glsl(2610 / 16384.0)}));
+    return pow((${glsl(3424 / 4096.0)} + ${glsl(2413 / 128.0)} * p) / (1.0 + ${glsl(2392 / 128.0)} * p), vec3(${glsl(2523 / 32.0)}));
+}
+vec3 fromPq(vec3 v) {
+    vec3 p = pow(clamp(v, 0.0, 1.0), vec3(${glsl(32 / 2523.0)}));
+    return 10000.0 * pow(max(p - ${glsl(3424 / 4096.0)}, 0.0) / (${glsl(2413 / 128.0)} - ${glsl(2392 / 128.0)} * p), vec3(${glsl(16384 / 2610.0)}));
+}
+vec3 toHlg(vec3 e) { return mix(0.17883277 * log(max(12.0 * e - 0.28466892, 1e-6)) + 0.55991073, sqrt(3.0 * max(e, 0.0)), lessThanEqual(e, vec3(1.0 / 12.0))); }
+vec3 fromHlg(vec3 v) { return mix((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0, v * v / 3.0, lessThanEqual(v, vec3(0.5))); }
+"""
+
     /** From one color space to another: a camera's codes to the space that nodes work in, or a color space node. */
-    val SPACE = """$HEAD$LOG$TRANSFER$DISPLAY
+    val SPACE = """$HEAD$LOG$TRANSFER$DISPLAY$HDR
 uniform highp sampler2D uInto;
 uniform mat3 uLin;
 uniform vec2 uCode;
@@ -233,6 +252,8 @@ void main() {
     vec3 v = t.rgb * uCode.x + uCode.y;
     // First to S-Log3 / S-Gamut3.Cine, unless it is that or only the levels change.
     if (uFrom == 1) v = toLog(uLin * vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0)));
+    // HDR10 video on its way back to HDR: the screen's curve is taken out by the brightness of the whole color, as it is put in.
+    if (uFrom == 4) { v = pow(max(vec3(transfer(v.r, -0.1, 1.2, 0), transfer(v.g, -0.1, 1.2, 0), transfer(v.b, -0.1, 1.2, 0)) / ${glsl(Hdr.WHITE)}, 0.0), vec3(${glsl(Hdr.GAMMA)})); v = toLog(uLin * (unshown(v) * ${glsl(Hdr.WHITE)})); }
     if (uFrom == 2) v = toLog(uLin * toLinear(v));
     if (uFrom == 3) v = toLog(uLin * scene(v));
     if (uTo == 1) v = vec3(into(v.r), into(v.g), into(v.b));
@@ -747,6 +768,8 @@ uniform vec3 uLutMin, uLutMax;
 uniform float uLutMix, uDither;
 uniform int uLook;
 uniform bool uLutOwn, uMatte;
+uniform int uMaster, uRise;
+uniform float uReach, uRoom;
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 vec3 lut(vec3 c) {
@@ -774,6 +797,21 @@ vec3 filmic(vec3 c) {
     return pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.4));
 }
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+$HDR
+const mat3 CINE_2020 = ${mat(Gamut.S_GAMUT3_CINE, Gamut.REC2020)};
+const mat3 FROM_709 = ${mat(Gamut.REC709, Gamut.REC2020)};
+/** See [Hdr.roll]. */
+vec3 roll(vec3 e) {
+    if (uReach == 0.0) return e;
+    vec3 t = max(e - ${glsl(Hdr.KNEE)}, 0.0) / (uRoom - ${glsl(Hdr.KNEE)});
+    float top = max(1.0, (uReach - ${glsl(Hdr.KNEE)}) / (uRoom - ${glsl(Hdr.KNEE)}));
+    return min(mix(e, ${glsl(Hdr.KNEE)} + (uRoom - ${glsl(Hdr.KNEE)}) * t * (1.0 + t / (top * top)) / (1.0 + t), greaterThan(e, vec3(${glsl(Hdr.KNEE)}))), uRoom);
+}
+vec3 rise(vec3 c, vec3 s) {
+    if (uRise == 3) return s;
+    vec3 e = uRise == 2 ? unshown(FROM_709 * pow(clamp(s, 0.0, 1.0), vec3(2.4)) * ${glsl(Hdr.PAPER / 1000)}) : roll(max(CINE_2020 * toLinear(min(c, 1.1)) / ${glsl(Hdr.WHITE)}, 0.0));
+    return uMaster == 1 ? toPq(1000.0 * min(shown(e), pow(uRoom, ${glsl(Hdr.GAMMA)}))) : toHlg(min(e, 1.0));
+}
 
 void main() {
     vec4 t = texture(uTex, uv());
@@ -790,8 +828,100 @@ void main() {
         }
         s = mix(filmic(c), lut(l), uLutMix);
     }
+    if (uRise > 0) s = rise(c, s);
     if (uMatte) s = mix(vec3(dot(clamp(s, 0.0, 1.0), LUMA) * 0.35), s, texture(uMatteTex, uv()).r);
     o = vec4(clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0);
 }
 """
+
+    /** The finished picture as a person at work wants to see it: exposure as colors, and stripes over what is too bright. Reads its picture pixel for pixel. */
+    val WATCH = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+uniform int uMaster, uBands;
+uniform float uZebra;
+/** Where the picture is in the view, without the black around it. */
+uniform vec4 uPart;
+uniform vec4 uBand[${Exposure.MOST}];
+out vec4 o;
+$HDR
+void main() {
+    vec4 t = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0);
+    o = t;
+    if (any(lessThan(gl_FragCoord.xy, uPart.xy)) || any(greaterThan(gl_FragCoord.xy, uPart.zw))) return;
+    float level = uMaster == 0 ? dot(t.rgb, vec3(0.2126, 0.7152, 0.0722)) : dot(fromPq(t.rgb), LUMA_2020);
+    if (uBands > 0) {
+        int i = 0;
+        while (i < uBands - 1 && level > uBand[i].w) i++;
+        vec3 c = uBand[i].rgb;
+        if (uMaster == 0) o.rgb = c.r < 0.0 ? vec3(level) : c;
+        else o.rgb = toPq(c.r < 0.0 ? vec3(level) : ${mat(Gamut.REC709, Gamut.REC2020)} * pow(c, vec3(2.2)) * ${glsl(Hdr.PAPER)});
+    }
+    if (uZebra > 0.0 && level >= uZebra) { float k = fract((gl_FragCoord.x + gl_FragCoord.y) / 16.0) < 0.5 ? 0.0 : 1.0; o.rgb = mix(o.rgb, vec3(uMaster == 0 ? k : k * 0.58), 0.75); }
+}
+"""
+
+    /** Adds every pixel to the place that a scope gives it. See [Meters]. */
+    val COUNT = """#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Counts { uint n[]; };
+uniform highp sampler2D uTex;
+uniform int uMeter, uMaster;
+const ivec2 SIZE = ivec2(${Meters.W}, ${Meters.H});
+$HDR
+const mat3 XYZ_709 = ${xyz(Gamut.REC709)};
+const mat3 XYZ_2020 = ${xyz(Gamut.REC2020)};
+void add(ivec2 p, int k, uint by) {
+    p = clamp(p, ivec2(0), SIZE - 1);
+    atomicAdd(n[((SIZE.y - 1 - p.y) * SIZE.x + p.x) * 3 + k], by);
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = textureSize(uTex, 0);
+    if (at.x >= size.x || at.y >= size.y) return;
+    vec3 c = clamp(texelFetch(uTex, at, 0).rgb, 0.0, 1.0);
+    vec3 w = uMaster == 0 ? vec3(0.2126, 0.7152, 0.0722) : LUMA_2020;
+    float y = dot(c, w);
+    ivec3 level = ivec3(c * float(SIZE.y - 1) + 0.5);
+    if (uMeter == 0) for (int k = 0; k < 3; k++) add(ivec2(k * (SIZE.x / 3) + at.x * (SIZE.x / 3 - 4) / size.x, level[k]), k, 4u);
+    if (uMeter == 1) for (int k = 0; k < 3; k++) add(ivec2(at.x * SIZE.x / size.x, int(y * float(SIZE.y - 1) + 0.5)), k, 4u);
+    if (uMeter == 2) for (int k = 0; k < 3; k++) atomicAdd(n[k * SIZE.x + int(c[k] * float(SIZE.x - 1) + 0.5)], 1u);
+    // Each point shows some of its own color.
+    uvec3 tint = uvec3(1.0 + 3.0 * c / max(max(c.r, c.g), max(c.b, 0.02)));
+    if (uMeter == 3) {
+        vec2 v = vec2(c.b - y, c.r - y) / (2.0 * (1.0 - w.br)); // from -0.5 to 0.5
+        for (int k = 0; k < 3; k++) add(SIZE / 2 + ivec2(floor(v * float(SIZE.y))), k, tint[k]);
+    }
+    if (uMeter == 4) {
+        vec3 l = uMaster == 0 ? pow(c, vec3(2.4)) : uMaster == 1 ? fromPq(c) / 1000.0 : fromHlg(c);
+        vec3 x = (uMaster == 0 ? XYZ_709 : XYZ_2020) * l;
+        // The color of something almost black is only noise.
+        if (x.y > 0.0004) { vec2 v = x.xy / (x.x + x.y + x.z); for (int k = 0; k < 3; k++) add(ivec2(v * float(SIZE.y) / ${glsl(CIE)}) + ivec2(SIZE.y / 2, 0), k, tint[k]); }
+    }
+}
+"""
+
+    /** Turns the counts into the picture of a scope, and starts them again from nothing. */
+    val DEVELOP = """#version 310 es
+precision highp float;
+precision highp int;
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Counts { uint n[]; };
+layout(std430, binding = 1) buffer Made { uint made[]; };
+uniform int uMeter;
+uniform float uShare;
+void main() {
+    int i = int(gl_GlobalInvocationID.y) * ${Meters.W} + int(gl_GlobalInvocationID.x);
+    if (uMeter == 2) { made[i] = 0u; if (i < ${Meters.W * 3}) { made[i] = n[i]; n[i] = 0u; } return; }
+    // A soft knee: faint traces stay visible while dense ones do not burn out.
+    vec3 v = vec3(n[i * 3], n[i * 3 + 1], n[i * 3 + 2]) * uShare * (uMeter == 0 ? 1.4 : 0.84);
+    v = v / (v + 12.0);
+    v = max(v, vec3((v.g + v.b) / 6.0, (v.r + v.b) / 6.0, (v.r + v.g) / 5.0));
+    made[i] = packUnorm4x8(vec4(v, 1.0));
+    for (int k = 0; k < 3; k++) n[i * 3 + k] = 0u;
+}
+"""
+    /** How much of the x and y of CIE 1931 fits in the height of its scope. */
+    const val CIE = 0.9
 }

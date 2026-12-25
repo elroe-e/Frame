@@ -23,6 +23,8 @@ import app.frame.SoundLink
 import app.frame.newId
 import app.frame.R
 import app.frame.Segment
+import app.frame.color.Hdr
+import app.frame.color.Master
 import app.frame.color.Recipe
 import app.frame.color.YuvToCode
 import app.frame.gl.Compositor
@@ -60,7 +62,7 @@ class Fetch : Job("")
 class AddFolder(val tree: String) : Job("")
 class CopyCard(val from: String, val to: String) : Job("")
 /** [side] is the shorter side of the finished video. */
-class Export(val side: Int) : Job("")
+class Export(val side: Int, val kind: app.frame.color.Master = app.frame.color.Master.SDR) : Job("")
 
 /** Slow work, one job at a time, that carries on when the app is in the background. */
 object Jobs {
@@ -254,7 +256,7 @@ class JobService : Service() {
                     is Fetch -> app.frame.ai.Subjects.model?.let { m -> m.fetch(this) { n -> progress(n.toFloat() / m.bytes); true } }
                     is AddFolder -> Jobs.message = addFolder(this, project, Uri.parse(j.tree))
                     is CopyCard -> Jobs.message = copy(this, Uri.parse(j.from), Uri.parse(j.to), progress)
-                    is Export -> Jobs.message = export(this, project, j.side, progress)
+                    is Export -> Jobs.message = export(this, project, j.side, j.kind, progress)
                 }
             } catch (e: CancellationException) {
                 if (j is Export) Jobs.message = "Export cancelled."
@@ -512,10 +514,10 @@ private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: 
 }
 
 /** Draws the whole edit, reading every frame from the original files. Returns false if the result is only 8-bit. */
-private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, w: Int, h: Int, out: java.io.FileDescriptor, bitrate: Int, audio: Aac?, progress: (Float) -> Unit): Boolean {
+private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, w: Int, h: Int, kind: Master, out: java.io.FileDescriptor, bitrate: Int, audio: Aac?, progress: (Float) -> Unit): Boolean {
     val line = d.timeline
     val total = line.endUs.coerceAtLeast(1)
-    VideoWriter(out, w, h, line.rate.fps, bitrate, 1f, audio).use { v ->
+    VideoWriter(out, w, h, line.rate.fps, bitrate, 1f, audio, kind, line.color.peak).use { v ->
         GlContext(v.surface, v.tenBit).use { gl ->
             val first = Renderer().also { it.keep = 0 }; val mixer = Compositor()
             // Engines are used again by later pieces, because each one holds a lot of graphics memory.
@@ -533,7 +535,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
                         // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
                         val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
                         reel.show(t)
-                        val recipe = line.recipe(s, m, t, project.motions::get, reel.shown) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
+                        val recipe = line.recipe(s, m, t, project.motions::get, reel.shown, kind) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
                         app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown))
                     }
                     gl.bind(w, h)
@@ -552,7 +554,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
     }
 }
 
-private fun export(c: Context, project: Project, side: Int, progress: (Float) -> Unit): String {
+private fun export(c: Context, project: Project, side: Int, kind: Master, progress: (Float) -> Unit): String {
     val d = project.document
     val line = d.timeline
     if (line.endUs == 0L) throw IOException("The timeline is empty.")
@@ -560,7 +562,7 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
     val k = minOf(1.0, side.toDouble() / minOf(line.width, line.height))
     val w = even(line.width * k); val h = even(line.height * k)
     val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date())
-    val name = line.name.replace(Regex("[\\\\/:*?\"<>|]"), "_") + "_$stamp.mp4"
+    val name = line.name.replace(Regex("[\\\\/:*?\"<>|]"), "_") + (if (kind.hdr) "_${kind.short}" else "") + "_$stamp.mp4"
     val store = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     val uri = c.contentResolver.insert(store, ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, name)
@@ -574,7 +576,7 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
         val sounds = project.playables(c, line).second
         val audio = if (sounds.any { it.volume > 0 }) AacEncoder.encode { push -> timelineSound(sounds, 0, line.endUs) { push(it); progress(0f); true } } else null
         val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (line.rate.fps / 30).coerceAtLeast(1.0)).toInt()
-        val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, d, w, h, it.fileDescriptor, bitrate, audio, progress) }
+        val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, d, w, h, kind, it.fileDescriptor, bitrate, audio, progress) }
         c.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
         val took = (android.os.SystemClock.elapsedRealtime() - began) / 1000
         return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)"
@@ -587,40 +589,45 @@ private fun export(c: Context, project: Project, side: Int, progress: (Float) ->
 /** What this phone can do, measured. Settles questions that spec sheets leave open. */
 fun phoneCheck(c: Context): String {
     val s = StringBuilder("${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}, ${Build.SOC_MODEL}\n")
-    s.append("\nColor round trip\n")
+    runCatching { c.display }.getOrNull()?.let { d -> s.append("\nScreen\n  HDR: ${if (!d.isHdr) "no" else d.mode.supportedHdrTypes.joinToString { t -> when (t) { 1 -> "Dolby Vision"; 2 -> "HDR10"; 3 -> "HLG"; 4 -> "HDR10+"; else -> "$t" } }}\n") }
     val f = File(c.cacheDir, "check.mp4")
-    try {
-        // Encode flat patches the way proxies are made, decode them again, and compare the S-Log3 codes.
-        val patches = listOf(intArrayOf(420, 420, 420), intArrayOf(95, 95, 95), intArrayOf(800, 300, 300), intArrayOf(300, 700, 300), intArrayOf(300, 300, 700), intArrayOf(598, 598, 598))
-        java.io.RandomAccessFile(f, "rw").use { raf ->
-            raf.setLength(0)
-            VideoWriter(raf.fd, 1920, 1080, 25.0, 30_000_000, .25f, null).use { v ->
-                GlContext(v.surface, v.tenBit).use { gl ->
-                    s.append("  encoder: ${if (v.tenBit) "10-bit" else "8-bit only"}\n  raw YUV reading: ${GLES30.glGetString(GLES30.GL_EXTENSIONS)?.contains("GL_EXT_YUV_target") == true}\n")
-                    for ((n, p) in patches.withIndex()) {
-                        gl.bind(1920, 1080)
-                        GLES30.glClearColor(p[0] / 1023f, p[1] / 1023f, p[2] / 1023f, 1f)
-                        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-                        gl.present(n * 40_000L)
+    for (kind in Master.entries) {
+        s.append("\nColor round trip, ${kind.short}\n")
+        try {
+            // Encode flat patches the way proxies and exports are made, decode them again, and compare the codes.
+            val patches = listOf(intArrayOf(420, 420, 420), intArrayOf(95, 95, 95), intArrayOf(800, 300, 300), intArrayOf(300, 700, 300), intArrayOf(300, 300, 700), intArrayOf(598, 598, 598))
+            java.io.RandomAccessFile(f, "rw").use { raf ->
+                raf.setLength(0)
+                VideoWriter(raf.fd, 1920, 1080, 25.0, 30_000_000, .25f, null, kind).use { v ->
+                    GlContext(v.surface, v.tenBit).use { gl ->
+                        s.append("  encoder: ${if (v.tenBit) "10-bit" else "8-bit only"}\n")
+                        if (!kind.hdr) s.append("  raw YUV reading: ${GLES30.glGetString(GLES30.GL_EXTENSIONS)?.contains("GL_EXT_YUV_target") == true}\n")
+                        for ((n, p) in patches.withIndex()) {
+                            gl.bind(1920, 1080)
+                            GLES30.glClearColor(p[0] / 1023f, p[1] / 1023f, p[2] / 1023f, 1f)
+                            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                            gl.present(n * 40_000L)
+                        }
+                        v.finish()
                     }
-                    v.finish()
                 }
             }
-        }
-        FfmpegSource(f.path).use { src ->
-            for (p in patches) {
-                val q = src.next() ?: break
-                val at = { i: Int -> q.data[i].order(java.nio.ByteOrder.LITTLE_ENDIAN); val y = 540 / (if (i == 0) 1 else q.subY); val x = 960 / (if (i == 0) 1 else q.subX)
-                    if (q.depth > 8) q.data[i].getShort(y * q.strides[i] + x * 2).toDouble() / 1023 else (q.data[i].get(y * q.strides[i] + x).toInt() and 255) / 255.0 }
-                val m = YuvToCode(src.info.fullRange, false, q.depth, !src.info.fullRange)
-                val rgb = m.matrix * DoubleArray(3) { at(it) - m.offset[it] }
-                s.append("  ${p.joinToString("/")} came back ${rgb.joinToString("/") { Math.round((it + m.add) * 1023).toString() }}\n")
+            FfmpegSource(f.path).use { src ->
+                if (kind.hdr) s.append("  the file says: ${src.tags}\n")
+                for (p in patches) {
+                    val q = src.next() ?: break
+                    val at = { i: Int -> q.data[i].order(java.nio.ByteOrder.LITTLE_ENDIAN); val y = 540 / (if (i == 0) 1 else q.subY); val x = 960 / (if (i == 0) 1 else q.subX)
+                        if (q.depth > 8) q.data[i].getShort(y * q.strides[i] + x * 2).toDouble() / 1023 else (q.data[i].get(y * q.strides[i] + x).toInt() and 255) / 255.0 }
+                    val m = YuvToCode(src.info.fullRange, kind.hdr, q.depth, !src.info.fullRange)
+                    val rgb = m.matrix * DoubleArray(3) { at(it) - m.offset[it] }
+                    s.append("  ${p.joinToString("/")} came back ${rgb.joinToString("/") { Math.round((it + m.add) * 1023).toString() }}\n")
+                }
             }
+        } catch (e: Exception) {
+            s.append("  failed: ${e.message}\n")
+        } finally {
+            f.delete()
         }
-    } catch (e: Exception) {
-        s.append("  failed: ${e.message}\n")
-    } finally {
-        f.delete()
     }
     for (mime in listOf("video/hevc", "video/avc")) for (i in android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos) {
         if (!i.isHardwareAccelerated || i.isAlias || "low_latency" in i.name || i.name.endsWith(".cq") || i.name.endsWith(".hdr") || mime !in i.supportedTypes) continue

@@ -5,6 +5,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import app.frame.covers
+import app.frame.gl.Meter
+import app.frame.gl.Meters
 import app.frame.Document
 import app.frame.Media
 import app.frame.Segment
@@ -67,10 +69,12 @@ class ScreenTest {
     private fun find(a: MainActivity, d: String) = all(a.window.decorView).first { it.contentDescription == d }
     private fun idle() = shadowOf(android.os.Looper.getMainLooper()).idle()
     private fun fakeScopes(a: MainActivity) {
-        val px = ByteArray(256 * 144 * 4)
-        for (y in 0 until 144) for (x in 0 until 256) { val i = (y * 256 + x) * 4; val t = .15 + .6 * x / 256 + .1 * sin(y / 9.0)
-            px[i] = (t * 270).coerceIn(0.0, 255.0).toInt().toByte(); px[i + 1] = (t * 220).coerceIn(0.0, 255.0).toInt().toByte(); px[i + 2] = (t * 170 + y / 4).coerceIn(0.0, 255.0).toInt().toByte(); px[i + 3] = -1 }
-        all(a.window.decorView).filterIsInstance<ScopeView>().forEach { it.update(px, 256, 144) }
+        val b = java.nio.ByteBuffer.allocateDirect(Meters.W * Meters.H * 4).order(java.nio.ByteOrder.nativeOrder())
+        for (v in all(a.window.decorView).filterIsInstance<ScopeView>()) { b.clear()
+            if (v.meter == Meter.HISTOGRAM) for (k in 0..2) for (x in 0 until Meters.W) b.asIntBuffer().put(k * Meters.W + x, (900 * exp(-((x - 200 - k * 40) / 60.0).pow(2))).toInt())
+            else for (y in 0 until Meters.H) for (x in 0 until Meters.W) { val on = if (v.meter.round) hypot(x - (if (v.meter == Meter.CIE) 128 + .3127 / .9 * 256 else 256.0), y - (if (v.meter == Meter.CIE) 256 - .329 / .9 * 256 else 128.0)) < 12 else abs(y - 150 + 40 * sin(x / 25.0)) < 9
+                b.putInt((y * Meters.W + x) * 4, if (on) 0xff000000.toInt() or (if (v.meter != Meter.PARADE) 0x90b0c0 else listOf(0x3030e0, 0x30e030, 0xe05030)[(x * 3 / Meters.W).coerceAtMost(2)]) else 0xff000000.toInt()) }
+            v.update(v.meter, a.line.color.master, b) }
     }
 
     private fun thumbs(p: Project) { for ((id, c) in listOf("a" to 0xff8a6a4a.toInt(), "b" to 0xff4a6a8a.toInt())) { val b = Bitmap.createBitmap(200, 112, Bitmap.Config.ARGB_8888); b.eraseColor(c); p.thumbFile(id).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } } }
@@ -155,6 +159,32 @@ class ScreenTest {
     private fun press(a: MainActivity, s: String) { all(a.window.decorView).first { it is TextView && it.isShown && it.text == s }.performClick() }
 
     private fun plus(a: MainActivity, s: String) { press(a, "+ Node"); idle(); val l = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().listView; pickItem((0 until l.adapter.count).first { val t = l.adapter.getItem(it).toString(); t.startsWith(s) || s == "After" && t == "Node after this one" }) }
+
+    @Test fun hdrAndScopes() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); val views = { all(a.window.decorView).filterIsInstance<ScopeView>() }; fakeScopes(a); shot(a, "scopes")
+            assertEquals(listOf(Meter.PARADE, Meter.VECTOR), a.preview.meters); assertEquals(Master.SDR, a.preview.master)
+            // A tap on a scope offers all of them, and the choice stays.
+            fun menu() = org.robolectric.shadows.ShadowPopupMenu.getLatestPopupMenu()
+            views()[0].performClick(); idle(); menu().menu.tap("Waveform"); idle(); views()[1].performClick(); idle(); menu().menu.tap("CIE colors"); idle()
+            assertEquals(listOf(Meter.WAVE, Meter.CIE), a.preview.meters)
+            press(a, "View"); idle(); menu().menu.tap("Larger scopes"); idle(); fakeScopes(a); shot(a, "scopes-large"); assertTrue(views()[0].height > 200 * a.resources.displayMetrics.density)
+            press(a, "View"); idle(); menu().menu.tap("Larger scopes"); press(a, "View"); idle(); menu().menu.tap("False color"); press(a, "View"); idle(); menu().menu.tap("Safe areas")
+            press(a, "View"); idle(); menu().menu.tap("2.39:1"); press(a, "View"); idle(); menu().menu.tap("From 95%"); idle()
+            assertTrue(a.preview.watch.bands.isNotEmpty()); assertEquals(.95f, a.preview.watch.zebra); shot(a, "view-help")
+            // HDR for the timeline, with trims that only it gets.
+            press(a, "Look"); idle(); press(a, "HDR10 (PQ)"); idle(); assertEquals(Master.HDR10, p.document.timeline.color.master); assertEquals(1, a.recipe()!!.rise); press(a, "4000 nits"); idle(); assertEquals(4000, a.recipe()!!.peak)
+            fakeScopes(a); shot(a, "hdr-look"); all(a.window.decorView).filterIsInstance<android.widget.ScrollView>().first { it.isShown }.let { it.scrollTo(0, 1500) }; shot(a, "hdr-look2")
+            assertFalse("this pretended phone has no HDR screen", a.preview.canHdr); assertTrue("so false colors go by the normal picture", a.preview.watch.bands.size == app.frame.gl.Exposure.NORMAL.size)
+            press(a, "Nodes"); idle(); press(a, "This clip, only in HDR10"); idle(); press(a, "Adjust"); idle(); val s = all(a.window.decorView).filterIsInstance<Slider>().first { it.isShown }; drag(s, s.width / 2f, s.height * .75f, s.width * .7f, s.height * .75f); idle()
+            val trim = p.segments[0].trims.getValue(Master.HDR10).single(); assertTrue(trim.grade.exposure != 0f); assertEquals("the clip's own nodes stay", Grade(), p.segments[0].grade); assertEquals("trim/1", a.recipe()!!.nodes.last().id); press(a, "Nodes"); idle(); shot(a, "hdr-trim")
+            // Any kind can be exported, whatever the timeline is graded for.
+            find(a, "Deliver page").performClick(); idle(); shot(a, "hdr-deliver"); press(a, "Normal (Rec.709)"); idle(); assertEquals(Master.HDR10, p.document.timeline.color.master)
+            find(a, "Color page").performClick(); idle(); press(a, "Look"); idle(); press(a, "Normal (Rec.709)"); idle(); press(a, "Nodes"); idle(); press(a, "This clip, only in SDR"); idle(); assertEquals(Grade(), a.grade); assertEquals(1, a.recipe()!!.nodes.size)
+            find(a, "Undo").performClick(); idle(); assertEquals(Master.HDR10, p.document.timeline.color.master)
+        }
+    }
+    private fun android.view.Menu.tap(s: String): Boolean { for (i in 0 until size()) { val m = getItem(i); if (m.title.toString() == s) { m.javaClass.getMethod("invoke").invoke(m); return true }; if (m.subMenu?.tap(s) == true) return true }; return false }
 
     @Test fun nodeGraph() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->

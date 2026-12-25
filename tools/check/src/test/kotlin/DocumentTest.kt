@@ -81,8 +81,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(12, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 13)) }
+        val j = d.toJson(); assertEquals(13, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 14)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -185,6 +185,24 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-11.json")!!.readText())); check(d, "0.9.5")
         assertEquals(listOf(Layer(shape = Shape.SUBJECT, subject = 9, hair = .8f, more = .4f, exposure = .5f), Layer(track = 0xabcdef, use = 5, exposure = .2f).shaped(Shape.CURVE)), d.segments[1].nodes[0].grade.layers)
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A project that version 0.9.6 itself wrote. Everything was normal video then. */
+    @Test fun opensVersion096Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-12.json")!!.readText())); check(d, "0.9.6"); val s = d.segments.first()
+        assertEquals(Management(output = Output(Look.LUT, "a.cube", .5f)), d.timeline.color); assertEquals(Master.SDR, d.timeline.color.master); assertTrue(d.timeline.items.all { it.trims.isEmpty() })
+        assertEquals(listOf(0, 1), s.nodes[0].grade.layers.map { it.spot }); assertEquals(Log.HLG, s.nodes[1].to); assertEquals(.25f, d.timeline.nodes.single().grade.exposure)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun eachKindOfVideoHasItsOwnTrims() {
+        val s = start.segments[0]; val trim = Node("1", Grade(exposure = .5f, layers = listOf(Layer(track = 99))))
+        val d = start.withTimeline(start.timeline.copy(color = Management(master = Master.HDR10, peak = 4000)).change(s.id) { it.copy(trims = mapOf(Master.HDR10 to listOf(trim))) })
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertTrue(99 in d.tracks())
+        val t = d.timeline; val m = d[s.media]!!; val x = t.recipe(t[s.id]!!, m, 0) { null }; assertEquals(listOf("1", "trim/1"), x.nodes.map { it.id }); assertEquals(listOf("1"), x.nodes[1].inputs); assertEquals(Master.HDR10 to 4000, x.master to x.peak)
+        val n = t.recipe(t[s.id]!!, m, 0, master = Master.SDR) { null }; assertEquals(listOf("1"), n.nodes.map { it.id }); assertEquals(Master.SDR, n.master); assertEquals(1, t.recipe(t[d.segments[1].id]!!, m, 0) { null }.nodes.size)
+        // Both halves of a cut keep them.
+        assertTrue(t.cut(1_000_000).video.flatMap { it.items }.take(2).all { it.trims.isNotEmpty() })
     }
 
     @Test fun spotsStayWithTheirMask() {

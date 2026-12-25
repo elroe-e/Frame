@@ -8,7 +8,7 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 1. FFmpeg decodes the camera file (10-bit 4:2:2 included) and `Renderer.load` turns it into the camera's code values.
 2. `Renderer.grade` draws a `Recipe`, which `Timeline.recipe` puts together for one moment: the nodes of the clip, its group and the timeline, the working space and the output. The input transform brings any recording type to the working space (usually S-Log3 / S-Gamut3.Cine), each node draws the next picture, mixers bring branches together, and the last pass applies the Rec.709 output or a LUT. A pass runs again only when something before it changed, and pictures that nothing needs any more make room for the next. The pictures in between are 32-bit float, because half float drifted by more than one 10-bit code.
-3. `Log.kt` holds every recording type's published curve. The same passes feed the screen, the scopes and the exporter, so an export matches the preview.
+3. `Log.kt` holds every recording type's published curve. The same passes feed the screen, the scopes and the exporter, so an export matches the preview. `Hdr.kt` has the numbers behind HDR10 and HLG: the scene light in between is that of HLG, and ordinary video is laid in with its white at 203 nits. `gl/Meters.kt` counts pixels for the scopes on the graphics chip.
 
 4:2:2 clips play from a 1080p 10-bit proxy that keeps the S-Log3 codes. Proxies are made on request, or automatically if switched on; without one, FFmpeg decodes the camera file on the processor and late frames are left out. Exports always read the original.
 

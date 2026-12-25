@@ -15,7 +15,9 @@ import android.view.MotionEvent
 import android.graphics.LinearGradient
 import android.graphics.Shader
 import android.view.ScaleGestureDetector
+import app.frame.color.Hdr
 import app.frame.color.Layer
+import app.frame.color.Master
 import app.frame.color.Shape
 import app.frame.color.sampleAround
 import kotlin.math.PI
@@ -28,6 +30,10 @@ import android.widget.FrameLayout
 import app.frame.color.Curve
 import app.frame.color.Wheel
 import app.frame.color.near
+import app.frame.gl.Meter
+import app.frame.gl.Meters
+import app.frame.gl.Shaders
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -291,103 +297,99 @@ class CurveView(c: Context, private val onChange: (Curve, Boolean) -> Unit) : Co
     }
 }
 
-/** Scopes of the graded picture. Tap to step through [modes]. */
+/** A scope of the finished picture, drawn from what [Meters] counted. A tap asks which one to show. */
 @SuppressLint("ViewConstructor")
-class ScopeView(c: Context, private vararg val modes: String) : Control(c) {
-    private var mode = 0
-    private val w = 258
-    private val h = 128
-    private val counts = IntArray(w * h * 3)
-    private val pixels = IntArray(w * h)
-    private val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+class ScopeView(c: Context, private val onChoose: (View) -> Unit) : Control(c) {
+    var meter = Meter.PARADE
+        set(v) { if (field != v) { field = v; contentDescription = "Scope: ${v.label}"; clear() } }
+    /** The kind of video that is measured. */
+    private var master = Master.SDR
+    private val bmp = Bitmap.createBitmap(Meters.W, Meters.H, Bitmap.Config.ARGB_8888)
+    private val pixels by lazy { IntArray(Meters.W * Meters.H) }
     private val area = RectF()
     private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
-    private var last: Triple<ByteArray, Int, Int>? = null
+    private val path = Path()
 
-    init {
-        contentDescription = "Scope: ${modes[0]}"
-        if (modes.size > 1) setOnClickListener {
-            mode = (mode + 1) % modes.size
-            contentDescription = "Scope: ${modes[mode]}"
-            last?.let { (p, a, b) -> update(p, a, b) } ?: invalidate()
-        }
-    }
+    init { contentDescription = "Scope: ${meter.label}"; setOnClickListener { onChoose(this) } }
 
-    /** RGBA bytes of the graded frame. Safe to call from the GL thread. */
-    fun update(rgba: ByteArray, iw: Int, ih: Int) {
+    /** What [Meters.fetch] hands over. Safe to call from the drawing thread. */
+    fun update(m: Meter, kind: Master, found: ByteBuffer) {
+        if (m != meter) return // chosen a moment ago
         synchronized(bmp) {
-            last = Triple(rgba, iw, ih)
-            counts.fill(0)
-            val n = iw * ih
-            fun add(x: Int, y: Int, ch: Int, v: Int) { counts[((h - 1 - y.coerceIn(0, h - 1)) * w + x.coerceIn(0, w - 1)) * 3 + ch] += v }
-            when (modes[mode]) {
-                "Histogram" -> {
-                    val bins = Array(3) { IntArray(w) }
-                    for (i in 0 until n) for (k in 0..2) bins[k][(rgba[i * 4 + k].toInt() and 255) * (w - 1) / 255]++
-                    val top = bins.maxOf { b -> b.copyOfRange(2, w - 2).max() }.coerceAtLeast(1)
-                    for (k in 0..2) for (x in 0 until w) for (y in 0 until min(h, bins[k][x] * (h - 4) / top)) add(x, y, k, 5)
-                }
-                "Vectorscope" -> for (i in 0 until n) {
-                    val r = (rgba[i * 4].toInt() and 255) / 255f; val g = (rgba[i * 4 + 1].toInt() and 255) / 255f; val b = (rgba[i * 4 + 2].toInt() and 255) / 255f
-                    val y = .2126f * r + .7152f * g + .0722f * b
-                    val x = w / 2 + ((b - y) / 1.8556f * h).toInt()
-                    val v = h / 2 + ((r - y) / 1.5748f * h).toInt()
-                    for (k in 0..2) add(x, v, k, 3)
-                }
-                else -> for (i in 0 until n) {
-                    val x = i % iw
-                    if (modes[mode] == "Parade") for (k in 0..2) add(k * (w / 3) + x * (w / 3 - 3) / iw, (rgba[i * 4 + k].toInt() and 255) / 2, k, 5)
-                    else {
-                        val y = .2126f * (rgba[i * 4].toInt() and 255) + .7152f * (rgba[i * 4 + 1].toInt() and 255) + .0722f * (rgba[i * 4 + 2].toInt() and 255)
-                        for (k in 0..2) add(x * w / iw, (y / 2).toInt(), k, 3)
-                    }
-                }
+            master = kind
+            if (m != Meter.HISTOGRAM) bmp.copyPixelsFromBuffer(found) else {
+                val n = IntArray(Meters.W * 3).also { found.asIntBuffer().get(it) }
+                val top = (0..2).maxOf { k -> (2 until Meters.W - 2).maxOf { n[k * Meters.W + it] } }.coerceAtLeast(1)
+                val high = IntArray(n.size) { min(Meters.H.toLong(), n[it].toLong() * (Meters.H - 8) / top).toInt() }
+                for (y in 0 until Meters.H) for (x in 0 until Meters.W) { val h = Meters.H - y
+                    fun v(k: Int) = if (high[k * Meters.W + x] >= h) 200 else 24
+                    pixels[y * Meters.W + x] = if (high[x] < h && high[Meters.W + x] < h && high[2 * Meters.W + x] < h) Color.BLACK else Color.rgb(v(0), v(1), v(2)) }
+                bmp.setPixels(pixels, 0, Meters.W, 0, 0, Meters.W, Meters.H)
             }
-            for (i in pixels.indices) {
-                // Soft knee: faint traces stay visible while dense ones do not burn out.
-                fun v(k: Int) = counts[i * 3 + k].let { 255 * it / (it + 12) }
-                val r = v(0); val g = v(1); val b = v(2)
-                pixels[i] = Color.rgb(r.coerceAtLeast((g + b) / 6), g.coerceAtLeast((r + b) / 6), b.coerceAtLeast((r + g) / 5))
-            }
-            bmp.setPixels(pixels, 0, w, 0, 0, w, h)
         }
         postInvalidate()
     }
 
-    fun clear() { synchronized(bmp) { last = null; bmp.eraseColor(Color.TRANSPARENT) }; postInvalidate() }
+    fun clear() { synchronized(bmp) { bmp.eraseColor(Color.TRANSPARENT) }; postInvalidate() }
+
+    /** Places along the signal worth a line, from 0 to 1. */
+    private fun marks(): List<Pair<Float, String>> = when (master) {
+        Master.SDR -> listOf(.25f to "25", .5f to "50", .75f to "75", 1f to "100%")
+        Master.HDR10 -> listOf(1, 10, 100, 203, 1000, 4000, 10000).map { Hdr.pq(it.toDouble()).toFloat() to if (it == 10000) "10000 nits" else "$it" }
+        Master.HLG -> listOf(26, 203, 600, 1000).map { Hdr.hlg(it.toDouble()).toFloat() to if (it == 1000) "1000 nits" else "$it" }
+    }
 
     override fun onDraw(c: Canvas) {
-        val vector = modes[mode] == "Vectorscope"
         area.set(4 * d, 18 * d, width - 4 * d, height - 4 * d)
         fill.color = Color.BLACK
         c.drawRect(area, fill)
-        if (vector) { // keep it round
-            val s = area.height(); val cx = area.centerX()
-            area.set(cx - s * w / h / 2, area.top, cx + s * w / h / 2, area.bottom)
-        }
         c.save()
-        c.clipRect(4 * d, 18 * d, width - 4 * d, height - 4 * d)
+        c.clipRect(area)
+        if (meter.round) { val s = min(area.height(), area.width()); val x = area.centerX(); val y = area.centerY(); area.set(x - s * Meters.W / Meters.H / 2, y - s / 2, x + s * Meters.W / Meters.H / 2, y + s / 2) }
         synchronized(bmp) { c.drawBitmap(bmp, null, area, smooth) }
         line.strokeWidth = d; line.color = Color.argb(110, 130, 130, 140)
-        if (vector) {
-            val s = area.height()
-            c.drawCircle(area.centerX(), area.centerY(), s / 2 - d, line)
-            // Skin tone line, 123 degrees.
-            c.drawLine(area.centerX(), area.centerY(), area.centerX() - s * .272f, area.centerY() - s * .419f, line)
-            for ((n, r, g, b) in TARGETS) {
-                val y = .2126f * r + .7152f * g + .0722f * b
-                val x = area.centerX() + (b - y) / 1.8556f * .75f * s; val v = area.centerY() - (r - y) / 1.5748f * .75f * s
-                c.drawRect(x - 3 * d, v - 3 * d, x + 3 * d, v + 3 * d, line)
-                label(c, n, x + 5 * d, v + 4 * d)
+        val small = text.textSize; text.textSize = 9 * d
+        when (meter) {
+            Meter.VECTOR -> {
+                val s = area.height(); val (kr, kg, kb) = if (master.hdr) floatArrayOf(.2627f, .678f, .0593f) else floatArrayOf(.2126f, .7152f, .0722f)
+                fun at(r: Float, g: Float, b: Float): Pair<Float, Float> { val y = kr * r + kg * g + kb * b; return area.centerX() + (b - y) / (2 - 2 * kb) * s to area.centerY() - (r - y) / (2 - 2 * kr) * s }
+                c.drawCircle(area.centerX(), area.centerY(), s / 2 - d, line)
+                // Skin tone line, 123 degrees.
+                c.drawLine(area.centerX(), area.centerY(), area.centerX() - s * .272f, area.centerY() - s * .419f, line)
+                for ((n, r, g, b) in TARGETS) { val (x, v) = at(r * .75f, g * .75f, b * .75f); c.drawRect(x - 3 * d, v - 3 * d, x + 3 * d, v + 3 * d, line); label(c, n, x + 5 * d, v + 4 * d) }
             }
-        } else if (modes[mode] != "Histogram") for (i in 1..3) c.drawLine(area.left, area.top + area.height() * i / 4, area.right, area.top + area.height() * i / 4, line)
+            Meter.CIE -> {
+                val k = area.height() / Shaders.CIE.toFloat(); val zero = area.centerX() - area.height() / 2
+                fun trace(l: List<Float>) { path.reset(); for (i in l.indices step 2) { val x = zero + l[i] * k; val y = area.bottom - l[i + 1] * k; if (i == 0) path.moveTo(x, y) else path.lineTo(x, y) }; path.close(); c.drawPath(path, line) }
+                trace(LOCUS)
+                for ((i, t) in GAMUTS.withIndex()) { line.color = if (i == (if (master.hdr) 2 else 0)) Ui.ACCENT else Color.argb(170, 150, 150, 160); trace(t.second); label(c, t.first, zero + t.second[2] * k + 3 * d, area.bottom - t.second[3] * k + 3 * d) }
+                c.drawCircle(zero + .3127f * k, area.bottom - .329f * k, 2.5f * d, line)
+            }
+            else -> {
+                val across = meter == Meter.HISTOGRAM; val room = (if (across) area.width() else area.height()) > 150 * d; var last = 9f
+                for ((v, n) in marks().asReversed()) {
+                    val x = area.left + v * area.width(); val y = area.bottom - v * area.height()
+                    if (across) c.drawLine(x, area.top, x, area.bottom, line) else c.drawLine(area.left, y, area.right, y, line)
+                    // Names only where they do not run into each other.
+                    if (last - v < (if (across) .1f else if (room) .06f else .13f)) continue
+                    last = v
+                    if (across) label(c, n, min(x + 2 * d, area.right - 2 * d - if (v > .98f) text.measureText(n) else 0f), area.top + 9 * d) else label(c, n, area.right - 2 * d, if (v > .97f) y + 9 * d else y - 2 * d, align = Paint.Align.RIGHT)
+                }
+            }
+        }
         c.restore()
-        label(c, modes[mode] + if (modes.size > 1) "  ▾" else "", 6 * d, 13 * d)
+        text.textSize = small
+        label(c, meter.label + "  ▾", 6 * d, 13 * d)
     }
 
     private data class T(val n: String, val r: Float, val g: Float, val b: Float)
     private companion object {
         val TARGETS = listOf(T("R", 1f, 0f, 0f), T("Y", 1f, 1f, 0f), T("G", 0f, 1f, 0f), T("C", 0f, 1f, 1f), T("B", 0f, 0f, 1f), T("M", 1f, 0f, 1f))
+        /** Corners of what each kind of screen can show, as x and y of CIE 1931. The second is green. */
+        val GAMUTS = listOf("709" to listOf(.64f, .33f, .3f, .6f, .15f, .06f), "P3" to listOf(.68f, .32f, .265f, .69f, .15f, .06f), "2020" to listOf(.708f, .292f, .17f, .797f, .131f, .046f))
+        /** Every color there is lies within the pure ones, here from violet to red. */
+        val LOCUS = listOf(.1741f, .005f, .1644f, .0109f, .144f, .0297f, .1241f, .0578f, .1096f, .0868f, .0913f, .1327f, .0687f, .2007f, .0454f, .295f, .0235f, .4127f, .0082f, .5384f, .0039f, .6548f, .0139f, .7502f, .0389f, .812f, .0743f, .8338f, .1142f, .8262f,
+            .1547f, .8059f, .2296f, .7543f, .3016f, .6923f, .3731f, .6245f, .4441f, .5547f, .5125f, .4866f, .5752f, .4242f, .627f, .3725f, .6658f, .334f, .6915f, .3083f, .719f, .2809f, .7347f, .2653f)
     }
 }
 

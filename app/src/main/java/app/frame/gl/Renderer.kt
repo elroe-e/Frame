@@ -8,9 +8,11 @@ import app.frame.color.Footage
 import app.frame.color.Gamut
 import app.frame.color.Grade
 import app.frame.color.GradeParams
+import app.frame.color.Hdr
 import app.frame.color.Layer
 import app.frame.color.Log
 import app.frame.color.Look
+import app.frame.color.Master
 import app.frame.color.MoreParams
 import app.frame.color.Node
 import app.frame.color.Recipe
@@ -25,12 +27,13 @@ import java.nio.ByteOrder
 
 private const val TEXTURE_EXTERNAL = 0x8D65
 
-class Program(fragment: String) {
+class Program(vararg stages: Pair<Int, String>) {
+    constructor(fragment: String) : this(GL.GL_VERTEX_SHADER to Shaders.VERTEX, GL.GL_FRAGMENT_SHADER to fragment)
     val id = GL.glCreateProgram()
     private val at = HashMap<String, Int>()
 
     init {
-        for ((type, src) in listOf(GL.GL_VERTEX_SHADER to Shaders.VERTEX, GL.GL_FRAGMENT_SHADER to fragment)) {
+        for ((type, src) in stages) {
             val s = GL.glCreateShader(type)
             GL.glShaderSource(s, src)
             GL.glCompileShader(s)
@@ -150,9 +153,9 @@ class Renderer(with: Renderer? = null) {
         var loaded: Grade? = null
     }
 
-    /** Two sets of passes, so that a small picture for the scopes does not throw away the big one's. */
+    /** Three sets of passes, so that a small picture for the scopes or one for another screen does not throw away the big one's. */
     private class Passes { val steps = HashMap<String, Step>(); val spare = ArrayList<Target>() }
-    private val chains = List(2) { Passes() }
+    private val chains = List(3) { Passes() }
     private var stamps = 0
     /**
      * How many pictures between passes to hold on to besides those in use. Large graphs could fill the graphics memory: one
@@ -331,13 +334,13 @@ class Renderer(with: Renderer? = null) {
         private fun convert(name: String, b: Stage, from: Log, to: Log, scale: Float = 1f, add: Float = 0f): Stage {
             val home = Log.SLOG3_CINE
             if (from == to && scale == 1f) return b
-            return pass(name, listOf(b), listOf(from, to, scale)) {
+            return pass(name, listOf(b), listOf(from, to, scale, from == Log.PQ && recipe.master.hdr)) {
                 val p = shared.space
                 GL.glUseProgram(p.id)
                 transfer(from, 3); transfer(to, 1); texture(0, GL.GL_TEXTURE_2D, b.texture)
                 p.set("uTex", 0); p.set("uTransfer", 3); p.set("uInto", 1); p.set("uCode", scale, add)
                 val out = if (from == to || to == home) 0 else if (to == Log.REC709_DISPLAY) 2 else if (to == Log.REC709_SCREEN) 3 else 1
-                p.set("uFrom", if (from == to) (if (to == home) 1 else 0) else if (from == Log.REC709_SCREEN) 3 else if (from != home) 1 else if (out == 1) 2 else 0); p.set("uTo", out)
+                p.set("uFrom", if (from == to) (if (to == home) 1 else 0) else if (from == Log.REC709_SCREEN) 3 else if (from == Log.PQ && recipe.master.hdr) 4 else if (from != home) 1 else if (out == 1) 2 else 0); p.set("uTo", out)
                 p.mat("uLin", (if (from == Log.REC709_SCREEN) home.gamut else from.gamut).to(if (out == 1) to.gamut else home.gamut).gl())
                 draw(p, uv(b))
             }
@@ -690,7 +693,7 @@ class Renderer(with: Renderer? = null) {
         matte: Pair<String, Int>? = null,
         /** The part of the picture to show, as left, top, width and height between 0 and 1. */
         crop: List<Float> = WHOLE,
-        /** 1 for a second picture of the same frame, such as the scopes' while zoomed in. */
+        /** 1 for a second picture of the same frame, such as the scopes' while zoomed in, and 2 for one on another screen. */
         chain: Int = 0,
     ) {
         if (source == null) return
@@ -714,6 +717,7 @@ class Renderer(with: Renderer? = null) {
             set("uLutMin", *(cube?.min ?: FloatArray(3))); set("uLutMax", *(cube?.max ?: floatArrayOf(1f, 1f, 1f)))
             mat("uToLut", Gamut.S_GAMUT3_CINE.to(log.gamut).gl()); set("uLutOwn", if (out.lutSLog3) 0 else 1)
             set("uLutMix", out.lutMix); set("uDither", dither); set("uLook", look.ordinal); set("uMatte", if (masked != null) 1 else 0)
+            set("uMaster", recipe.master.ordinal); set("uRise", recipe.rise); set("uReach", Hdr.reach(recipe.footage.log).toFloat()); set("uRoom", if (recipe.master == Master.HLG) 1f else Hdr.room(recipe.peak).toFloat())
         }
         draw(output, uv(toSurface, s.rotation, s.crop))
         drawn++

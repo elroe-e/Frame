@@ -6,22 +6,30 @@ import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.opengl.EGL14
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.view.Surface
 import app.frame.Blend
+import app.frame.color.Master
 import app.frame.color.Recipe
 import app.frame.color.YuvToCode
 import app.frame.gl.Renderer as Engine
 import app.frame.gl.Box
 import app.frame.gl.Compositor
+import app.frame.gl.Meter
+import app.frame.gl.Meters
 import app.frame.gl.Picture
 import app.frame.gl.Target
+import app.frame.gl.Watch
 import app.frame.gl.newTexture
 import app.frame.media.Planes
 import app.frame.media.Player
 import java.nio.ByteBuffer
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
+import javax.microedition.khronos.egl.EGLSurface
 import javax.microedition.khronos.opengles.GL10
 
 /**
@@ -38,6 +46,8 @@ class PieceView(
     /** How the frame at a time of the file is steadied. */
     val warp: (Long) -> app.frame.motion.Warp?, val recipe: (Long, Long) -> Recipe,
 )
+
+fun android.view.Display.showsHdr() = isHdr && android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 in mode.supportedHdrTypes
 
 enum class Wipe(val label: String) { SIDE("Wipe sideways"), DOWN("Wipe down"), SPLIT("Side by side") }
 
@@ -73,7 +83,8 @@ data class Zoom(val scale: Float = 1f, val x: Float = .5f, val y: Float = .5f) {
 @SuppressLint("ViewConstructor")
 class Preview(
     c: Context, private val onSurfaces: (List<Surface>) -> Unit, private val onError: (String) -> Unit,
-    private val onScope: (ByteArray, Int, Int) -> Unit,
+    /** What a scope found, by its place in [meters]. The memory is only there during the call, which comes on the drawing thread. */
+    private val onScope: (Int, Meter, Master, ByteBuffer) -> Unit,
 ) : GLSurfaceView(c), GLSurfaceView.Renderer {
     private class Slot { var tex = 0; var st: SurfaceTexture? = null; @Volatile var fresh = false; @Volatile var piece: String? = null
         /** The color engine of this slot, and whether it holds a frame, read in full or at 1080p. */
@@ -86,9 +97,12 @@ class Preview(
     private var mixer: Compositor? = null
     private val slots = List(Player.DECKS) { Slot() }
     private var small: Target? = null
+    private var counter: Meters? = null
+    private var blind = false
+    /** The view on its way through [watch]. */
+    private var aside: Target? = null
     private var picker: Target? = null
     private val matrix = FloatArray(16)
-    private val pixels = ByteBuffer.allocateDirect(SW * SH * 4)
     private var viewW = 1
     private var viewH = 1
     /** Slots in view, from the lowest up. */
@@ -99,7 +113,89 @@ class Preview(
     @Volatile var zoom = Zoom()
         set(v) { field = v; requestRender() }
     @Volatile var compare: Compare? = null
-        set(v) { field = v; requestRender() }
+        set(v) { field = v; choose(); requestRender() }
+    /** The scopes in view. */
+    @Volatile var meters: List<Meter> = emptyList()
+        set(v) { if (field != v) { field = v; requestRender() } }
+    @Volatile var watch = Watch()
+        set(v) { if (field != v) { field = v; requestRender() } }
+
+    // ---- HDR ----
+
+    /** The kind of video that the timeline makes. */
+    var master = Master.SDR
+        set(v) { if (field != v) { field = v; choose(); requestRender() } }
+    /** Whether this screen can show HDR. False once more when making the picture for it failed. */
+    private var able: Boolean? = null
+    val canHdr: Boolean get() { able?.let { return it }; val d = display ?: return false; return d.showsHdr().also { able = it } }
+    /** What the next surface should be, and what the present one is. */
+    @Volatile private var wanted = false
+    @Volatile private var bright = false
+    private var running = false
+
+    /** HDR needs a surface of its own kind. A still was kept as normal video, so the picture beside it is shown as that too. */
+    private fun choose() {
+        val want = master.hdr && compare == null && canHdr
+        if (want == wanted) return
+        wanted = want
+        // Leaving and coming back makes a new surface. The programs and pictures stay.
+        if (running) { super.onPause(); super.onResume() }
+    }
+    override fun onResume() { running = true; super.onResume() }
+    override fun onPause() { running = false; super.onPause() }
+
+    private val surfaces = object : EGLWindowSurfaceFactory {
+        override fun createWindowSurface(egl: EGL10, d: EGLDisplay, c: EGLConfig, window: Any): EGLSurface? {
+            bright = false
+            if (wanted && egl.eglQueryString(d, EGL10.EGL_EXTENSIONS)?.contains("EGL_EXT_gl_colorspace_bt2020_pq") == true) {
+                val s = runCatching { egl.eglCreateWindowSurface(d, c, window, intArrayOf(COLORSPACE, BT2020_PQ, EGL10.EGL_NONE)) }.getOrNull()
+                if (s != null && s != EGL10.EGL_NO_SURFACE) { bright = true; return s }
+            }
+            if (wanted) post { able = false; wanted = false; onHdr() }
+            return runCatching { egl.eglCreateWindowSurface(d, c, window, null) }.getOrNull()
+        }
+        override fun destroySurface(egl: EGL10, d: EGLDisplay, s: EGLSurface) { egl.eglDestroySurface(d, s) }
+    }
+    /** Called on the main thread when this phone turned out not to show HDR after all. */
+    var onHdr: () -> Unit = {}
+
+    // ---- Another screen ----
+
+    private class Outside(val surface: android.opengl.EGLSurface, val w: Int, val h: Int, val hdr: Boolean)
+    private var outside: Outside? = null
+
+    /** Shows the picture alone on another screen as well. */
+    fun showOutside(s: Surface, w: Int, h: Int, hdr: Boolean) { queueEvent {
+        endOutside()
+        val d = EGL14.eglGetCurrentDisplay(); val id = IntArray(1); val c = arrayOfNulls<android.opengl.EGLConfig>(1)
+        if (d == EGL14.EGL_NO_DISPLAY || !s.isValid || !EGL14.eglQueryContext(d, EGL14.eglGetCurrentContext(), EGL14.EGL_CONFIG_ID, id, 0) || !EGL14.eglChooseConfig(d, intArrayOf(EGL14.EGL_CONFIG_ID, id[0], EGL14.EGL_NONE), 0, c, 0, 1, IntArray(1), 0)) return@queueEvent
+        val pq = hdr && EGL14.eglQueryString(d, EGL14.EGL_EXTENSIONS)?.contains("EGL_EXT_gl_colorspace_bt2020_pq") == true
+        fun make(vararg a: Int) = runCatching { EGL14.eglCreateWindowSurface(d, c[0], s, a, 0) }.getOrNull()?.takeIf { it != EGL14.EGL_NO_SURFACE }
+        val one = if (pq) make(COLORSPACE, BT2020_PQ, EGL14.EGL_NONE) else null
+        outside = (one ?: make(EGL14.EGL_NONE))?.let { Outside(it, w, h, one != null) }
+    }; requestRender() }
+
+    /** Lets the other screen go, and waits for it, because its surface is about to disappear. */
+    fun hideOutside() {
+        val done = java.util.concurrent.CountDownLatch(1)
+        queueEvent { endOutside(); done.countDown() }
+        done.await(1, java.util.concurrent.TimeUnit.SECONDS)
+    }
+    private fun endOutside() { outside?.let { EGL14.eglDestroySurface(EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY), it.surface) }; outside = null }
+
+    private fun drawOutside(l: List<Picture>, canvas: Pair<Int, Int>) {
+        val x = outside ?: return
+        val d = EGL14.eglGetCurrentDisplay(); val c = EGL14.eglGetCurrentContext(); val here = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        if (EGL14.eglMakeCurrent(d, x.surface, x.surface, c)) {
+            EGL14.eglSwapInterval(d, 0) // the phone's own screen sets the pace
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, x.w, x.h); GLES30.glClearColor(0f, 0f, 0f, 1f); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            val f = Zoom().place(x.w, x.h, canvas)
+            mixer!!.draw(l.map { p -> p.with(p.recipe.seenOn(x.hdr)) }, canvas, Box(f.left, f.top, f.width(), f.height()), 1f / 1023, toSurface = true, chain = 2)
+            EGL14.eglSwapBuffers(d, x.surface)
+        }
+        EGL14.eglMakeCurrent(d, here, here, c)
+    }
     private var stillTexture = 0
     private var stillOf: Bitmap? = null
     /** The piece whose mask to show, the node it belongs to, and which mask. */
@@ -113,6 +209,7 @@ class Preview(
         setEGLConfigChooser(10, 10, 10, 2, 0, 0)
         holder.setFormat(PixelFormat.RGBA_1010102)
         preserveEGLContextOnPause = true
+        setEGLWindowSurfaceFactory(surfaces)
         setRenderer(this)
         renderMode = RENDERMODE_WHEN_DIRTY
     }
@@ -191,7 +288,7 @@ class Preview(
         try {
             r = Engine()
             mixer = Compositor()
-            small = Target(SW, SH, GLES30.GL_RGBA8)
+            small = null; aside = null; counter = null; outside = null
             picker = null; stillTexture = 0; stillOf = null
         } catch (e: IllegalStateException) {
             r = null
@@ -240,7 +337,7 @@ class Preview(
         val w = (cw * k).toInt(); val h = (ch * k).toInt()
         val t = Target(w, h, GLES30.GL_RGBA8)
         t.bind()
-        mixer!!.draw(l, cw to ch, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, toSurface = false, chain = 1)
+        mixer!!.draw(l.map { it.with(it.recipe.seenOn(false)) }, cw to ch, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, toSurface = false, chain = 1)
         val b = ByteBuffer.allocateDirect(w * h * 4)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
@@ -299,8 +396,12 @@ class Preview(
         val z = zoom
         val canvas = canvas
         val matte = matte
-        val l = pictures(z.scale > 1.2f, matte)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        val made = pictures(z.scale > 1.2f, matte)
+        // This screen may need another kind of picture than the one that is being made.
+        val l = made.map { it.with(it.recipe.seenOn(bright)) }
+        val watch = watch.takeIf { it.on }
+        val view = if (watch == null) { aside?.release(); aside = null; null } else aside?.takeIf { it.width == viewW && it.height == viewH } ?: run { aside?.release(); Target(viewW, viewH, GLES30.GL_RGBA16F).also { aside = it } }
+        if (view != null) view.bind() else GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -309,6 +410,7 @@ class Preview(
         val whole = z.scale == 1f
         val cells = if (c?.how == Wipe.SPLIT) halves(viewW, viewH, canvas) else listOf(android.graphics.Rect(0, 0, viewW, viewH))
         val at = aim(z, canvas, cells.last()) ?: return
+        val part = IntArray(4).also { GLES30.glGetIntegerv(GLES30.GL_VIEWPORT, it, 0) }
         mixer!!.draw(l, canvas, at, 1f / 1023, toSurface = true)
         if (c != null) {
             val t = texture(c.still)
@@ -317,15 +419,31 @@ class Preview(
             if (c.how == Wipe.SPLIT) aim(z, canvas, cells[0])?.let { b -> mixer!!.still(t, place(b), Box(0f, 0f, viewW.toFloat(), viewH.toFloat())) }
             else mixer!!.still(t, place(at), if (c.how == Wipe.SIDE) Box(at.x, at.y, at.w * c.at, at.h) else Box(at.x, at.y, at.w, at.h * c.at))
         }
-        small!!.bind()
-        // The scopes always measure the whole picture.
-        if (whole) mixer!!.again(l, toSurface = false)
-        else mixer!!.draw(l, canvas, Box(0f, 0f, SW.toFloat(), SH.toFloat()), 0f, toSurface = false, chain = 1)
-        pixels.position(0)
-        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
-        GLES30.glReadPixels(0, 0, SW, SH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels)
-        onScope(ByteArray(SW * SH * 4).also { pixels.get(it) }, SW, SH)
+        if (view != null) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); GLES30.glViewport(0, 0, viewW, viewH)
+            mixer!!.watch(view, watch!!, if (bright) Master.HDR10 else Master.SDR, listOf(part[0], part[1], part[0] + part[2], part[1] + part[3]).map { it.toFloat() })
+        }
+        val meters = meters
+        if (meters.isNotEmpty() && !blind) {
+            // A graphics chip that refuses the scopes must not take the picture down with it.
+            val c = counter ?: runCatching { Meters() }.getOrElse {
+                this.meters = emptyList(); blind = true
+                onError("This phone's graphics chip could not start the scopes: ${it.message}")
+                return drawOutside(made, canvas)
+            }.also { counter = it }
+            if (c.waiting) c.fetch(20, onScope)
+            val t = small ?: Target(SW, SH, GLES30.GL_RGBA16F).also { small = it }
+            t.bind()
+            // The scopes always measure the whole picture, as it will be exported.
+            if (whole && (l == made || made.size == 1 && made[0].warp == null)) mixer!!.again(made, toSurface = false)
+            else mixer!!.draw(made, canvas, Box(0f, 0f, SW.toFloat(), SH.toFloat()), 0f, toSurface = false, chain = 1)
+            c.start(t, meters, made[0].recipe.master)
+            postDelayed(collect, 5)
+        }
+        drawOutside(made, canvas)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
+    private val collect: Runnable = Runnable { queueEvent { if (counter?.fetch(0, onScope) == false) postDelayed(collect, 5) } }
 
-    private companion object { const val SW = 256; const val SH = 144; const val TEXTURE_EXTERNAL = 0x8D65 }
+    private companion object { const val SW = 960; const val SH = 540; const val TEXTURE_EXTERNAL = 0x8D65; const val COLORSPACE = 0x309D; const val BT2020_PQ = 0x3340 }
 }

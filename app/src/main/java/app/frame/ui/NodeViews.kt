@@ -13,6 +13,8 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import app.frame.color.Ease
 import app.frame.color.Look
+import app.frame.color.Management
+import app.frame.color.Master
 import app.frame.color.Node
 import app.frame.color.Output
 import app.frame.color.Tool
@@ -25,6 +27,8 @@ fun Node.title() = label.ifEmpty { when (tool) { Tool.SPACE -> to.label; Tool.GR
 fun List<Node>.number(id: String) = filter { !it.mixer }.indexOfFirst { it.id == id } + 1
 
 /** What an output is called. */
+/** In a few words, the kind of video that a timeline makes. */
+fun Management.made() = if (master == Master.HDR10) "HDR10, up to $peak nits" else if (master == Master.HLG) "HLG" else "normal video"
 fun Output.title() = when (look) { Look.SCREEN -> "Rec.709"; Look.REC709 -> "Rec.709, before 0.9.5"; Look.FILMIC -> "Rec.709, before 0.5.2"; Look.LOG -> "No conversion"; Look.LUT -> lut }
 
 /** The graph of a grade. The picture runs from left to right. Tap a node to choose it, tap it twice to switch it on or off, and hold it for more. The color space transform at the end switches with one tap. */

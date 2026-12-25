@@ -7,6 +7,18 @@ import org.lwjgl.system.MemoryUtil;
 /** Desktop stand-in for Android's GL bindings, so the app's real Renderer runs on Mesa in tests. */
 public class GLES30 {
     public static final int GL_RG = 0x8227, GL_RG32F = 0x8230;
+    public static final int GL_MAP_READ_BIT = 1, GL_DYNAMIC_READ = 0x88E9, GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117, GL_SYNC_FLUSH_COMMANDS_BIT = 1, GL_TIMEOUT_EXPIRED = 0x911B;
+    public static void glGenBuffers(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glGenBuffers(v); }
+    public static void glDeleteBuffers(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glDeleteBuffers(v); }
+    public static void glBindBuffer(int t, int b) { org.lwjgl.opengles.GLES30.glBindBuffer(t, b); }
+    public static void glBindBufferBase(int t, int i, int b) { org.lwjgl.opengles.GLES30.glBindBufferBase(t, i, b); }
+    public static void glBufferData(int t, int n, Buffer b, int use) { org.lwjgl.opengles.GLES30.nglBufferData(t, n, address(b), use); }
+    public static Buffer glMapBufferRange(int t, int from, int n, int how) { return org.lwjgl.opengles.GLES30.glMapBufferRange(t, from, n, how); }
+    public static boolean glUnmapBuffer(int t) { return org.lwjgl.opengles.GLES30.glUnmapBuffer(t); }
+    public static long glFenceSync(int c, int f) { return org.lwjgl.opengles.GLES30.glFenceSync(c, f); }
+    public static int glClientWaitSync(long s, int f, long ns) { return org.lwjgl.opengles.GLES30.glClientWaitSync(s, f, ns); }
+    public static void glDeleteSync(long s) { org.lwjgl.opengles.GLES30.glDeleteSync(s); }
+    public static void glFlush() { org.lwjgl.opengles.GLES30.glFlush(); }
     public static int glCreateProgram() { return org.lwjgl.opengles.GLES30.glCreateProgram(); }
     public static int glCreateShader(int t) { return org.lwjgl.opengles.GLES30.glCreateShader(t); }
     public static void glShaderSource(int s, String src) { org.lwjgl.opengles.GLES30.glShaderSource(s, src); }

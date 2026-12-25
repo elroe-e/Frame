@@ -187,10 +187,12 @@ data class Output(
 }
 
 /** How a timeline treats color: the space that nodes work in, or null when clips keep their own and nodes convert it, and the usual output. */
-data class Management(val working: Log? = Log.SLOG3_CINE, val output: Output = Output())
+data class Management(val working: Log? = Log.SLOG3_CINE, val output: Output = Output(),
+    /** The kind of video that is graded now, and the brightness in nits that its highlights may have when that is HDR10. */
+    val master: Master = Master.SDR, val peak: Int = 1000)
 
 /** Everything that turns one frame of a clip into its finished picture. The nodes' settings are those of one moment. */
-data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE) {
+data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE, val master: Master = Master.SDR, val peak: Int = 1000) {
     /** Ordinary video comes out as it went in, whichever way the picture leaves. */
     val seen = if (footage.log != Log.REC709) footage else {
         fun ends(l: Look, s: Log) = out.on && out.look == l || nodes.any { it.tool == Tool.SPACE && it.to == s }
@@ -210,6 +212,14 @@ data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Fo
     val finished get() = end.shown
     /** The look that is really used. */
     val look get() = if (finished || !out.on) Look.LOG else out.look
+    /**
+     * How the picture gets into HDR: 0 not at all, 1 from the light of the scene, 2 as ordinary video, whose white is that of
+     * paper. The latter is for what has no brighter highlights left: normal video, LUTs, and the picture with its transform off.
+     * With 3 the nodes made this very kind of HDR themselves.
+     */
+    val rise get() = if (!master.hdr) 0 else if (look == Look.LOG && end == (if (master == Master.HLG) Log.HLG else Log.PQ)) 3 else if (footage.log == Log.REC709 || look == Look.LOG || look == Look.LUT && cube != null) 2 else 1
+    /** The same picture on a screen that shows HDR, or one that does not. */
+    fun seenOn(hdr: Boolean) = if (!master.hdr) this else if (!hdr) copy(master = Master.SDR) else if (master == Master.HLG && rise != 3) copy(master = Master.HDR10, peak = 1000) else this
 }
 
 // ---- Building graphs ----

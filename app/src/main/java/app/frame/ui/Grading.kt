@@ -25,7 +25,9 @@ import app.frame.color.*
 import app.frame.newId
 
 /** Which of the grades that meet in a picture the controls work on. They run in the order group before, clip, group after, timeline. */
-enum class Scope(val label: String, val path: String) { CLIP("This clip", ""), PRE("Group, before clip", "pre/"), POST("Group, after clip", "post/"), ALL("Whole timeline", "all/") }
+enum class Scope(val label: String, val path: String) { CLIP("This clip", ""), PRE("Group, before clip", "pre/"),
+    /** Nodes that only one kind of video gets, such as HDR10. */
+    TRIM("This clip, only in", "trim/"), POST("Group, after clip", "post/"), ALL("Whole timeline", "all/") }
 
 /** The nodes on the Color page: which one the controls work on, its keyframes, and the pages for the graph and for kept grades. */
 internal class Grading(private val a: MainActivity) {
@@ -34,7 +36,7 @@ internal class Grading(private val a: MainActivity) {
     private var at = ""
     private val seg get() = a.seg
     private val group get() = a.line.groups.firstOrNull { it.id == seg?.group }
-    private val stored get() = when (scope) { Scope.CLIP -> seg?.nodes; Scope.PRE -> group?.pre; Scope.POST -> group?.post; Scope.ALL -> a.line.nodes } ?: emptyList()
+    private val stored get() = when (scope) { Scope.CLIP -> seg?.nodes; Scope.PRE -> group?.pre; Scope.TRIM -> seg?.trims?.get(a.line.color.master); Scope.POST -> group?.post; Scope.ALL -> a.line.nodes } ?: emptyList()
     val nodes get() = stored.ifEmpty { listOf(Node("1")) }
     val node: Node get() = nodes.let { l -> l.node(at) ?: l.last { !it.mixer } }
     /** The node's name in the whole recipe of the picture. */
@@ -73,6 +75,7 @@ internal class Grading(private val a: MainActivity) {
         fun out(now: Output) = if (has && !had) now.copy(on = false) else if (had && !has) (if (now.look == Look.LOG) Output() else now.copy(on = true)) else now
         when (scope) {
             Scope.CLIP -> a.apply(a.line.change(s.id) { it.copy(nodes = l, out = if (had == has) it.out else own(out(this.out))) }, done, s.id)
+            Scope.TRIM -> a.apply(a.line.change(s.id) { it.copy(trims = it.trims + (a.line.color.master to l)) }, done)
             Scope.ALL -> a.apply(a.line.copy(nodes = l, color = a.line.color.let { it.copy(output = out(it.output)) }), done)
             else -> a.apply(a.line.copy(groups = a.line.groups.map { if (it.id != s.group) it else if (scope == Scope.PRE) it.copy(pre = l) else it.copy(post = l) }), done)
         }
@@ -189,8 +192,12 @@ internal class Grading(private val a: MainActivity) {
     private var nodesShown: Any? = null
     private var galleryShown: Any? = null
 
+    /** Trims are only offered to those who make more than one kind of video. */
+    private fun scopes() = Scope.entries.filter { it == Scope.CLIP || it == Scope.ALL || (if (it == Scope.TRIM) a.trims || a.line.color.master.hdr || a.line.items.any { s -> s.trims.isNotEmpty() } else group != null) }
+    private fun Scope.name() = if (this == Scope.TRIM) "$label ${a.line.color.master.short}" else label
+
     fun fill() {
-        if (scope != Scope.CLIP && scope != Scope.ALL && group == null) scope = Scope.CLIP
+        if (scope !in scopes()) scope = Scope.CLIP
         fillBar()
         val n = node
         if (strength.value != n.strength) strength.value = n.strength
@@ -207,7 +214,7 @@ internal class Grading(private val a: MainActivity) {
         if (key == barShown) return
         barShown = key
         val i = l.indexOfFirst { it.id == n.id }
-        name.text = (if (scope == Scope.CLIP) "" else if (scope == Scope.ALL) "Timeline · " else "Group · ") + "Node ${i + 1}" + n.title().let { if (it.isEmpty()) "" else " · $it" }
+        name.text = (if (scope == Scope.CLIP) "" else if (scope == Scope.ALL) "Timeline · " else if (scope == Scope.TRIM) "${a.line.color.master.short} · " else "Group · ") + "Node ${i + 1}" + n.title().let { if (it.isEmpty()) "" else " · $it" }
         a.mark(power, n.on); power.text = if (n.on) "On" else "Off"; power.contentDescription = "Node ${if (n.on) "on" else "off"}"
         dot.text = if (here) "◆" else "◇"; dot.contentDescription = if (here) "Remove this keyframe" else "Add a keyframe"
         dot.setTextColor(if (here || n.keys.isNotEmpty()) Ui.ACCENT else Ui.TEXT)
@@ -237,12 +244,12 @@ internal class Grading(private val a: MainActivity) {
     private fun fillNodes(n: Node) {
         val r = a.recipe(); val finished = r?.finished == true; val end = r?.end ?: Log.SLOG3_CINE; val converts = !finished && out.converts
         graph.output = converts
-        val key = listOf(nodes.map { it.copy(strength = 1f) to about(it) }, n.id, scope, group, seg?.id, seg?.out == null, out.copy(lutMix = 1f), finished, end, a.transformOn)
+        val key = listOf(nodes.map { it.copy(strength = 1f) to about(it) }, n.id, scope, group, seg?.id, seg?.out == null, out.copy(lutMix = 1f), finished, end, a.transformOn, a.line.color, scopes())
         if (key == nodesShown) return
         nodesShown = key
         head.removeAllViews(); rows.removeAllViews()
         if (seg == null) return
-        a.options(Scope.entries.filter { it == Scope.CLIP || it == Scope.ALL || group != null }.map { s -> Triple(s.label, scope == s) { scope = s; at = ""; a.show() } }, head)
+        a.options(scopes().map { s -> Triple(s.name(), scope == s) { scope = s; at = ""; a.show() } }, head)
         rows.addView(LinearLayout(a).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(5), dp(6), dp(5)); background = a.shape(Ui.RAISED); contentDescription = "Color space transform"
             setOnClickListener { chooseOutput() }
@@ -250,7 +257,7 @@ internal class Grading(private val a: MainActivity) {
                 orientation = LinearLayout.VERTICAL
                 addView(a.words("Color space transform  ▾", 13f, if (converts) Ui.TEXT else Ui.DIM))
                 addView(a.words(if (finished) "Not used, because a Color space node already makes the finished picture" else if (!converts) "Off. The picture is as the nodes leave it, in ${end.label}"
-                    else if (!a.transformOn) "Hidden by the Transform switch over the picture" else "${end.label} to ${out.title()}", 12f, Ui.DIM))
+                    else if (!a.transformOn) "Hidden by the Transform switch over the picture" else if (a.line.color.master.hdr) (if (r?.rise == 1) "${end.label} to ${a.line.color.made()}" else "${out.title()}, laid into ${a.line.color.made()} as normal video, with white at 203 nits") else "${end.label} to ${out.title()}", 12f, Ui.DIM))
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(small(if (converts) "On" else "Off", "Color space transform ${if (converts) "on" else "off"}") { switchOutput() }.also { a.mark(it, converts); it.alpha = if (finished) .35f else 1f }, dp(52), dp(36))
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
@@ -399,7 +406,7 @@ internal class Grading(private val a: MainActivity) {
 
     private fun saveLut(n: Int) {
         val r = a.recipe() ?: return
-        val name = (a.media?.name?.substringBeforeLast('.') ?: "Frame").replace(Regex("[\\\\/:*?\"<>|]"), "_") + " $n"
+        val name = (a.media?.name?.substringBeforeLast('.') ?: "Frame").replace(Regex("[\\\\/:*?\"<>|]"), "_") + (if (r.master.hdr) " ${r.master.short}" else "") + " $n"
         a.preview.table(r, n) { cube ->
             if (cube == null) return@table a.toast("The LUT could not be made.")
             Thread {

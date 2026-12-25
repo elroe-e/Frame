@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10
+- HDR: a timeline can be graded for HDR10, with highlights up to 600, 1000, 2000 or 4000 nits, or for HLG (Color page, Look tab, "The timeline is graded for"). On a phone with an HDR screen the picture is shown in HDR.
+- HLG and HDR10 clips keep their own highlights. Log clips get highlights up to the peak. Normal video, LUTs and pictures without a transform are laid in as normal video, with their white at 203 nits.
+- Export asks which kind of video to make. One grade can be saved as HDR10, HLG and normal video. HDR10 files name the peak they were made for.
+- "This clip, only in HDR10" on the Nodes tab holds nodes that only that kind of video gets. The same goes for HLG and, once a timeline has been HDR, for normal video.
+- Scopes measure 14 times as many pixels, on the graphics chip. Tap a scope to choose parade, waveform, histogram, vectorscope or the new CIE color chart. For HDR they are marked in nits.
+- New View button over the picture: false color, stripes on highlights, frame lines from 2.39:1 to 9:16, safe areas and larger scopes. None of these reach an export.
+- With a screen connected over USB-C, Frame can show the picture alone there. It can be switched off under View.
+- "Check this phone" also tries HDR10 and HLG.
+- Not in this version: Dolby Vision, which needs a license, HDR10+, and a measured brightest spot in HDR10 files. While a still is compared, the picture is shown as normal video. How blend modes mix two clips differs between HDR and normal video.
+- Project format 13. Older projects open as before.
+
 ## 0.9.6
 - New for subject masks: Fill a spot and Cut a spot, on the Masks tab under "Mend the mask" once the subject is tracked. For a hole or a piece of background that taps do not mend, press one of them and circle the place in the picture with a finger.
 - The spot follows the subject through the clip by itself, both ways. In every frame it also compares colors, so that it stays on the subject and off the background when the subject turns. "All of the loop" takes the whole loop instead.

@@ -14,12 +14,18 @@ class Picture(
     val width: Int, val height: Int, val fill: Boolean = false, val opacity: Float = 1f, val blend: Blend = Blend.NORMAL, val matte: Pair<String, Int>? = null,
     /** Where in the graded picture each place of the one that is shown comes from, in heights of the picture. */
     val warp: Warp? = null,
-)
+) {
+    fun with(r: Recipe) = if (r == recipe) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp)
+}
+
+/** What helps to judge a picture while working on it: [bands] of [Exposure] in place of its colors, and stripes from the level [zebra] on. */
+data class Watch(val bands: List<Exposure.Band> = emptyList(), val zebra: Float = 0f) { val on get() = bands.isNotEmpty() || zebra > 0 }
 
 /** Stacks the tracks' pictures into one frame. The preview and the exporter share it, so both look the same. */
 class Compositor {
     private val blend by lazy { Program(Shaders.BLEND) }
     private val copy by lazy { Program(Shaders.COPY) }
+    private val watch by lazy { Program(Shaders.WATCH) }
     private val bend by lazy { Program(Shaders.BEND) }
     private var top: Target? = null
     /** A whole graded picture that is still to be warped. */
@@ -101,6 +107,17 @@ class Compositor {
     fun again(l: List<Picture>, toSurface: Boolean) {
         val one = l.singleOrNull()
         if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
+    }
+
+    /** Draws a view that was made off screen, with the help of [w]. The picture itself lies in [part]: left, bottom, right and top. */
+    fun watch(view: Target, w: Watch, master: app.frame.color.Master, part: List<Float>) {
+        GL.glUseProgram(watch.id)
+        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, view.texture)
+        watch.set("uTex", 0); watch.set("uMaster", master.ordinal); watch.set("uZebra", w.zebra); watch.set("uBands", w.bands.size)
+        GL.glUniform4f(watch["uPart"], part[0], part[1], part[2], part[3])
+        w.bands.forEachIndexed { i, b -> val c = b.color
+            if (c == null) GL.glUniform4f(watch["uBand[$i]"], -1f, 0f, 0f, b.to) else GL.glUniform4f(watch["uBand[$i]"], (c shr 16 and 255) / 255f, (c shr 8 and 255) / 255f, (c and 255) / 255f, b.to) }
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
     }
 
     private fun show(flip: Boolean, dither: Float) {

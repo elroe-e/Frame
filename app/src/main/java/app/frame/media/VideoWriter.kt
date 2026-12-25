@@ -8,6 +8,8 @@ import android.media.MediaMuxer
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import app.frame.color.Hdr
+import app.frame.color.Master
 import java.io.Closeable
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
@@ -71,10 +73,10 @@ object AacEncoder {
     }
 }
 
-/** Writes an H.265 MP4 from pictures drawn on [surface]. 10-bit when the phone's encoder allows it. */
+/** Writes an H.265 MP4 from pictures drawn on [surface]. 10-bit when the phone's encoder allows it, which HDR needs. [peak] is the brightness that HDR10 names. */
 class VideoWriter(
     out: FileDescriptor, width: Int, height: Int, fps: Double, bitrate: Int, keyframeSeconds: Float,
-    private val audio: Aac?,
+    private val audio: Aac?, kind: Master = Master.SDR, peak: Int = 1000,
 ) : Closeable {
     private val thread = HandlerThread("encoder").apply { start() }
     private val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -91,26 +93,30 @@ class VideoWriter(
 
     init {
         var c: MediaCodec? = null
-        for (ten in listOf(true, false)) try {
+        val ways = when (kind) { Master.SDR -> listOf(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCProfileMain); Master.HLG -> listOf(CodecProfileLevel.HEVCProfileMain10)
+            // Some encoders only take the plain name for 10 bits. The file says what it is either way.
+            Master.HDR10 -> listOf(CodecProfileLevel.HEVCProfileMain10HDR10, CodecProfileLevel.HEVCProfileMain10) }
+        for (way in ways) try {
             c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
             c.setCallback(Callback(), Handler(thread.looper))
             c.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_PROFILE, if (ten) CodecProfileLevel.HEVCProfileMain10 else CodecProfileLevel.HEVCProfileMain)
+                setInteger(MediaFormat.KEY_PROFILE, way)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setFloat(MediaFormat.KEY_FRAME_RATE, fps.toFloat())
                 setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeSeconds)
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, if (kind.hdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, when (kind) { Master.SDR -> MediaFormat.COLOR_TRANSFER_SDR_VIDEO; Master.HDR10 -> MediaFormat.COLOR_TRANSFER_ST2084; Master.HLG -> MediaFormat.COLOR_TRANSFER_HLG })
+                if (kind == Master.HDR10) setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(Hdr.about(peak)))
             }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            tenBit = ten
+            tenBit = way != CodecProfileLevel.HEVCProfileMain
             break
         } catch (e: Exception) {
             c?.release()
             c = null
-            if (!ten) { muxer.release(); thread.quit(); throw java.io.IOException("This phone's H.265 encoder refused ${width}×$height.", e) }
+            if (way == ways.last()) { muxer.release(); thread.quit(); throw java.io.IOException("This phone's H.265 encoder refused ${width}×$height${if (kind.hdr) " in ${kind.short}" else ""}.", e) }
         }
         codec = c!!
         surface = codec.createInputSurface()
@@ -123,6 +129,11 @@ class VideoWriter(
 
         override fun onOutputFormatChanged(c: MediaCodec, f: MediaFormat) = guard {
             if (started) return@guard
+            // Android's MP4 writer makes the darkest level 10,000 times too bright, 50 nits for 0.005. Zero stays zero.
+            f.getByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO)?.let { b ->
+                val about = ByteArray(b.remaining()).also { b.duplicate().get(it) }
+                if (about.size == 25) { about[19] = 0; about[20] = 0; f.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(about)) }
+            }
             videoTrack = muxer.addTrack(f)
             audio?.let { audioTrack = muxer.addTrack(it.format) }
             muxer.start()
