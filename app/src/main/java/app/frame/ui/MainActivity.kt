@@ -431,6 +431,7 @@ class MainActivity : Activity() {
         val always = { _: Layer -> true }
         maskSliders = listOf(
             mask("Keep to the picture's edges", 0f, 1f, 1f, percent, { it.refine }, following) { copy(refine = it) },
+            mask("Loose hair", 0f, 1f, .5f, percent, { it.hair }, { it.shape == Shape.SUBJECT && it.refine > 0 }) { copy(hair = it) },
             mask("Shrink or grow the mask", -1f, 1f, 0f, { "%+.0f".format(it * 100) }, { it.swell }, following) { copy(swell = it) },
             mask("Soften the edge", 0f, 1f, 0f, percent, { it.soften }, following) { copy(soften = it) },
             mask("Calm a flickering edge", 0f, 1f, 0f, percent, { it.steady }, following) { copy(steady = it) },

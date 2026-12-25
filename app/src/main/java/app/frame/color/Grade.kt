@@ -100,13 +100,15 @@ data class Layer(
     val subject: Int = 0, val refine: Float = 1f, val swell: Float = 0f, val soften: Float = 0f, val steady: Float = 0f,
     /** The movement that the window goes along with, or 0, and which parts of it. The window's place is then the one it had where that started. */
     val track: Int = 0, val use: Int = app.frame.motion.Motion.FLAT,
+    /** How far from the outline of a subject to look for loose strands of hair. */
+    val hair: Float = .5f,
 ) {
     /** The key needs passes of its own. */
     val finesse get() = key && (cleanBlack > 0 || cleanWhite > 0 || blur > 0 || grow != 0f || denoise > 0)
 
     internal fun numbers() = floatArrayOf(if (key) 1f else 0f, hue, hueWidth, satLo, satHi, lumLo, lumHi, soft, shape.ordinal.toFloat(), cx, cy, rx, ry,
         angle, feather, if (invert) 1f else 0f, exposure, contrast, saturation, hueShift, push.x, push.y, push.master,
-        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(),
+        outer, kind.ordinal.toFloat(), *rgb.toFloatArray(), cleanBlack, cleanWhite, blur, grow, denoise, reach, colors.size.toFloat(), subject.toFloat(), refine, swell, soften, steady, track.toFloat(), use.toFloat(), hair, 0f, 0f, // two to spare, which keeps the lengths of all formats apart
         *colors.flatMap { listOf(it.light, it.x, it.y, if (it.take) 1f else 0f) }.toFloatArray(), *corners.flatMap { listOf(it.x, it.y, it.hx, it.hy) }.toFloatArray())
 
     /** The outline of a free shape as short straight lines, in the shape's own units. */
@@ -147,10 +149,10 @@ data class Layer(
                 n[13], n[14], n[15] > 0, n[16], n[17], n[18], n[19], Wheel(n[20], n[21], n[22]))
             if (n.size < 38) return l
             // Colors and corners are four numbers each, so what is left over tells how many come in front of them: 38 in
-            // project format 7, 43 in format 8 and 45 since.
-            val front = when (n.size % 4) { 2 -> 38; 3 -> 43; else -> 45 }
+            // project format 7, 43 in format 8, 45 in format 9 and 48 since.
+            val front = when (n.size % 4) { 2 -> 38; 3 -> 43; 1 -> 45; else -> 48 }
             val rest = n.drop(front); val k = (n[37].toInt() * 4).coerceIn(0, rest.size)
-            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
+            return (if (front > 38) l.copy(subject = n[38].toInt(), refine = n[39], swell = n[40], soften = n[41], steady = n[42]) else l).let { if (front > 43) it.copy(track = n[43].toInt(), use = n[44].toInt()) else it }.let { if (front > 45) it.copy(hair = n[45]) else it }.copy(outer = n[23], kind = KeyKind.entries[n[24].toInt()], rgb = n.slice(25..30), cleanBlack = n[31], cleanWhite = n[32], blur = n[33], grow = n[34], denoise = n[35], reach = n[36],
                 colors = rest.take(k).chunked(4) { Tapped(it[0], it[1], it[2], it[3] > .5f) }, corners = rest.drop(k).chunked(4) { Corner(it[0], it[1], it[2], it[3]) })
         }
     }

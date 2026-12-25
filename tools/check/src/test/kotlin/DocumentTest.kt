@@ -81,8 +81,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(9, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 10)) }
+        val j = d.toJson(); assertEquals(10, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 11)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -172,9 +172,18 @@ class DocumentTest {
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
     }
 
+    /** A project that version 0.9.1 itself wrote. Subjects had no setting for loose hair. */
+    @Test fun opensVersion09Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-9.json")!!.readText())); check(d, "0.9.1"); val n = d.segments[0].nodes[0]
+        val l = Layer(cx = .3f, track = 0xabcdef, use = 5); val c = Layer(track = 77, colors = listOf(Tapped(.1f, .2f, .3f))).shaped(Shape.POLYGON); val f = Layer(shape = Shape.SUBJECT, subject = 1234567, refine = .5f)
+        assertEquals(listOf(l, c, f), n.gradeAt(0).layers); assertEquals(l.copy(cx = .7f), n.gradeAt(100_000).layers[0]); assertEquals(.5f, n.gradeAt(0).layers[2].hair)
+        assertEquals(app.frame.motion.Steady(55, app.frame.motion.Calm.LEAN, 2f, .5f, 1.1f, true, true), d.segments[0].steady); assertEquals(Log.HLG, d.media.single().log)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
     @Test fun tracksSurviveSaving() {
         val s = start.segments[0]; val x = app.frame.motion.Steady(77, app.frame.motion.Calm.LEAN, 2f, .5f, 1.1f, true, false); val big = 0xfffffe
-        for (corners in 0..5) for (colors in 0..3) { val l = Layer(track = big, use = 21, corners = List(corners) { Corner(it.toFloat(), 1f) }, colors = List(colors) { Tapped(.1f, .2f, .3f) }); assertEquals(l, Layer.of(l.numbers())) }
+        for (corners in 0..5) for (colors in 0..3) { val l = Layer(track = big, use = 21, hair = .2f, corners = List(corners) { Corner(it.toFloat(), 1f) }, colors = List(colors) { Tapped(.1f, .2f, .3f) }); assertEquals(l, Layer.of(l.numbers())) }
         val l = Layer(track = big, use = 5); val n = Node("1", Grade(layers = listOf(Layer(), l))).pinned(1, l.copy(cx = .9f), 100_000, 0); assertEquals(setOf("mask1"), n.keys.keys)
         val half = n.gradeAt(50_000).layers[1]; assertEquals(.7f, half.cx, 1e-5f); assertEquals(big, half.track); assertEquals(5, half.use); assertEquals(.5f, n.gradeAt(0).layers[1].cx); assertEquals(.9f, n.gradeAt(900_000).layers[1].cx)
         val d = start.withTimeline(start.timeline.change(s.id) { it.copy(nodes = listOf(n), steady = x) }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertEquals(setOf(0, 77, big), d.tracks())

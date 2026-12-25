@@ -486,10 +486,11 @@ uniform vec4 uAreas[3], uCrop;
 uniform vec2 uSize;
 uniform float uDiv, uSteady;
 out vec4 o;
+// The model is unsure for some way on both sides of the edge, which would leave the subject grey there.
 float at(sampler2D t, vec4 a, vec2 p) {
     vec2 q = (p - a.xy) / a.zw;
     if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return 0.0;
-    return 1.0 / (1.0 + exp(-(texture(t, q).r * 255.0 - 128.0) / 15.875));
+    return 1.0 / (1.0 + exp(-5.0 * (texture(t, q).r * 255.0 - 128.0) / 15.875));
 }
 void main() {
     vec2 p = uCrop.xy + gl_FragCoord.xy * uDiv / uSize * uCrop.zw;
@@ -524,7 +525,7 @@ void main() {
         float p = texelFetch(uMask, q, 0).r, w = exp(-0.5 * float(x * x + y * y) / (uSigma * uSigma));
         mean += w * i; m += w * p; with += w * p * i; sq += w * i * i; cross3 += w * i * i.gbr; n += w;
     }
-    mean /= n; m /= n; with = with / n - mean * m; sq = sq / n - mean * mean + 2.5e-5; cross3 = cross3 / n - mean * mean.gbr;
+    mean /= n; m /= n; with = with / n - mean * m; sq = sq / n - mean * mean + 1e-4; cross3 = cross3 / n - mean * mean.gbr;
     mat3 v = mat3(sq.r, cross3.r, cross3.b, cross3.r, sq.g, cross3.g, cross3.b, cross3.g, sq.b);
     vec3 a = inverse(v) * with;
     o = vec4(a, m - dot(a, mean + base));
@@ -544,13 +545,13 @@ vec4 larger(sampler2D t, float step) {
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D uTex, uMask, uGuide;
-uniform float uDiv, uRefine;
+uniform float uDiv, uFirst, uRefine, uCut;
 out vec4 o;
 $LARGER
 void main() {
     vec4 a = larger(uGuide, uDiv);
-    float m = larger(uMask, uDiv).r, g = dot(a.rgb, texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb) + a.a;
-    o = vec4(mix(m, clamp((g - 0.08) / 0.84, 0.0, 1.0), uRefine), 0.0, 0.0, 1.0);
+    float m = larger(uMask, uFirst).r, g = dot(a.rgb, texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb) + a.a;
+    o = vec4(mix(m, clamp((g - uCut) / (1.0 - 2.0 * uCut), 0.0, 1.0), uRefine), 0.0, 0.0, 1.0);
 }
 """
     /** The masks of a node's subjects side by side in one picture. */

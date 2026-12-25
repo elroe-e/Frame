@@ -114,7 +114,8 @@ class MatteTest {
         fun off(a: FloatArray, from: Float) = a.indices.filter { abs(disc(it % 640, it / 640)) > from }.maxOf { abs(a[it] - if (disc(it % 640, it / 640) > 0) 1f else 0f) }
         val sharp = mask(l, 20); val raw = mask(l.copy(refine = 0f), 20)
         fun wrong(a: FloatArray) = a.indices.sumOf { abs(a[it] - (disc(it % 640, it / 640) + .5f).coerceIn(0f, 1f)).toDouble() }
-        println("wrong pixels: ${wrong(sharp).toInt()} with the edges of the picture, ${wrong(raw).toInt()} without, of ${(PI * 1600).toInt()}"); assertTrue(wrong(sharp) < wrong(raw) * .7); assertTrue("${off(sharp, 3f)}", off(sharp, 3f) < .1f)
+        println("wrong pixels: ${wrong(sharp).toInt()} with the edges of the picture, ${wrong(raw).toInt()} without, of ${(PI * 1600).toInt()}"); assertTrue("half a pixel along the edge", wrong(sharp) < 2 * PI * 40 * .55 && wrong(sharp) < wrong(raw) * .85); assertTrue("${off(sharp, 3f)}", off(sharp, 3f) < .1f)
+        for (x in listOf(0f, 1f)) { val o = mask(l.copy(hair = x), 20); assertTrue("hair $x: ${wrong(o)}", wrong(o) < 180); assertTrue(off(o, 5f) < .1f) }
         val turnedOut = mask(l.copy(invert = true), 20); assertEquals(1f, turnedOut[0], .02f); assertEquals(0f, turnedOut[180 * 640 + 200], .02f)
         val more = mask(l.copy(swell = .5f), 20).sum(); val less = mask(l.copy(swell = -.5f), 20).sum(); assertTrue("$less ${sharp.sum()} $more", less < sharp.sum() * .85 && more > sharp.sum() * 1.15)
         val soft = mask(l.copy(soften = 1f), 20); assertTrue("${soft[180 * 640 + 238]}", soft[180 * 640 + 238] in .3f.. .8f && soft[180 * 640 + 250] > .1f)

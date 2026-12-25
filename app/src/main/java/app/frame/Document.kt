@@ -317,7 +317,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
             })) }))
 
     companion object {
-        const val VERSION = 9
+        const val VERSION = 10
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })

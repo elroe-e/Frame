@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2
+- Sharper subject masks: the subject is now fully inside its mask up to the edge, where it used to turn grey, and less of the background glows around it. This also holds for masks that were tracked before, without tracking again.
+- Finer edges around hair, with a new slider, Loose hair: higher finds strands further from the head, lower keeps the background cleaner.
+- Not in this version: strands far away from the head, or background seen through thin hair, can still end up on the wrong side.
+- Project format 10. Older projects open with the same settings, but grades with a subject mask look a little stronger near its edge.
+
 ## 0.9.1
 - Fixed: 10-bit videos were taken for S-Log3 when nothing in the file said otherwise. Frame now sets Recorded as from what the file says: Sony's own data first, then the color tags, then the marks that phones leave. A file that says nothing is taken for normal video.
 - HDR10 and HDR10+ videos, which Galaxy phones record, are recognized and have their own setting, HDR10 (PQ video). Before, they were taken for S-Log3 or Samsung Log.
