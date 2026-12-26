@@ -123,6 +123,7 @@ import app.frame.color.Recipe
 import app.frame.color.Shape
 import app.frame.color.Tool
 import app.frame.color.SLog3
+import app.frame.comp.Scene
 import app.frame.gl.Compositor
 import app.frame.gl.Meter
 import app.frame.motion.Warp
@@ -142,6 +143,7 @@ private enum class Page(val label: String, val icon: Int, val later: String = ""
     MEDIA("Media", R.drawable.ic_media),
     CUT("Cut", R.drawable.ic_cut, "Fast assembly and multicam arrive in version 0.17.\n\nFor now, cut and trim on the Edit page."),
     EDIT("Edit", R.drawable.ic_edit),
+    COMP("Composite", R.drawable.ic_comp),
     COLOR("Color", R.drawable.ic_color),
     AUDIO("Audio", R.drawable.ic_audio),
     DELIVER("Deliver", R.drawable.ic_deliver),
@@ -245,6 +247,10 @@ class MainActivity : Activity() {
     private val grading by lazy { Grading(this) }
     private val subjects by lazy { SubjectPanel(this, { grade.layers.getOrNull(layerAt) }, { id -> grading.follow(layerAt, id) }) }
     private val tracking by lazy { TrackPanel(this, grading) { layerAt } }
+    internal val comps by lazy { CompPage(this) }
+    /** Whether fingers on the picture work on a composite. */
+    internal val composing get() = page == Page.COMP && !full && !comparing && peek == null
+    internal fun frame() = frameSize()
     private val steady by lazy { SteadyPanel(this) }
     internal val playing get() = player?.playing == true
     /** The time in the file of the frame on the screen. */
@@ -276,7 +282,7 @@ class MainActivity : Activity() {
         private set
     private lateinit var viewer: Viewer
     private lateinit var zoomed: TextView
-    private lateinit var shape: ShapeView
+    internal lateinit var shape: ShapeView
     private lateinit var clock: TextView
     private lateinit var volume: Slider
     private lateinit var maskBar: LinearLayout
@@ -420,8 +426,8 @@ class MainActivity : Activity() {
         viewer = Viewer(this, { x, y -> if (!onText(x, y) && seg != null) showFull(!full) }, { x, y -> if (preview.zoom.scale > 1f) zoomTo(Zoom()) else zoomBy(3f, x, y, 0f, 0f) }, ::zoomBy).apply {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
-            shape = ShapeView(context, { l, end -> layer(end, true) { l } }, { f -> grading.mask(layerAt, f = f) }, ::picked)
-            shape.onLoop = ::circled
+            shape = ShapeView(context, { l, end -> if (page == Page.COMP) comps.shaped(l, end) else layer(end, true) { l } }, { f -> if (page == Page.COMP) comps.cornered(f) else grading.mask(layerAt, f = f) }, ::picked)
+            shape.onLoop = { if (page == Page.COMP) comps.drawn(it) else circled(it) }
             shape.onDot = { x, y, near -> if (player?.playing == true) setPlaying(false) else subjects.tapped(x, y, near) }
             addView(guides, MATCH_PARENT, MATCH_PARENT)
             addView(shape, MATCH_PARENT, MATCH_PARENT)
@@ -563,6 +569,7 @@ class MainActivity : Activity() {
                     Page.MEDIA -> mediaPage
                     Page.DELIVER -> ScrollView(context).apply { addView(deliver.root) }
                     Page.AUDIO -> mixer.root
+                    Page.COMP -> comps.root
                     else -> words(p.later, 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), dp(16), dp(32), dp(16)) }
                 }, MATCH_PARENT, MATCH_PARENT)
             }
@@ -638,7 +645,8 @@ class MainActivity : Activity() {
                 (b.getChildAt(1) as TextView).setTextColor(if (on) Ui.ACCENT else Ui.DIM)
             }
         }
-        shape.picking = false
+        shape.picking = false; pointing = null
+        if (p != Page.COMP) shape.drawing = 0
         show()
         refreshJobs()
     }
@@ -685,6 +693,7 @@ class MainActivity : Activity() {
             tool("End here") { cutEdge(false) }
             if ((one ?: a.singleOrNull()?.takeIf { v.isEmpty() })?.let { it.paint == null && !it.adjusts && !it.titled } == true) tool("Trim while playing") { startJog() }
             tool("Make compound") { compound() }
+            tool(if (one?.comp != null) "Composite ✓" else "Make composite") { composite() }
             tool("Lift") { edit { lift(chosen) } }
             tool("Duplicate") { edit { duplicate(chosen) } }
             if (v.size <= 1) { tool("Earlier") { edit { swap(all[0].id, -1) } }; tool("Later") { edit { swap(all[0].id, 1) } } }
@@ -787,6 +796,7 @@ class MainActivity : Activity() {
 
     /** A tap on the picture while a title is being set up. */
     private fun onText(x: Float, y: Float): Boolean {
+        if (page == Page.COMP) { val (u, v) = onClip(x, y) ?: return false; return comps.tapped(u, v) }
         if (page != Page.EDIT || full || !clipPanel.writing) return false
         val s = clipPanel.piece ?: return false; val us = line.rate.floor(posUs); if (us !in s.startUs until s.endUs) return false
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize()); val m = Matrix().apply { setValues((s.posed(us) ?: Posed.REST).forth(Compositor.place(viewSize(), viewSize(), false), viewSize()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }) }
@@ -801,6 +811,22 @@ class MainActivity : Activity() {
             act { it.compound(ids, newId(), name, piece) }
             chosen = setOf(piece, "$piece.a").filter { line[it] != null }.toSet(); show()
         }
+    }
+
+    /** Opens the Composite page for the chosen clip. Several are made into one first, whose tracks all come into the composite. */
+    private fun composite() {
+        val v = pictures(); if (v.isEmpty()) return toast("Choose a clip with a picture.")
+        val one = v.singleOrNull()
+        if (one == null) {
+            val n = project.document.timelines.count { it.nest } + 1; val ids = chosen; val piece = newId()
+            act { d -> val c = d.compound(ids, newId(), "Composite $n", piece); val rows = c.timelines.first { it.nest && "*" + it.id == c.timeline[piece]?.media || it.id == c.timeline[piece]?.line }.video.indices.toList()
+                c.withTimeline(c.timeline.change(piece) { it.copy(comp = app.frame.comp.Comp.layers(rows)) }) }
+            if (line[piece] == null) return
+            chosen = setOf(piece, "$piece.a").filter { line[it] != null }.toSet()
+        }
+        val s = line[(one?.id ?: chosen.first())] ?: return
+        if (posUs !in s.startUs until s.endUs) seekTo(s.startUs)
+        openPage(Page.COMP)
     }
 
     private fun takeApart(s: Segment) {
@@ -1171,7 +1197,7 @@ class MainActivity : Activity() {
         val any = line.items.isNotEmpty()
         for ((v, p) in views.zip(listOf(Page.MEDIA, Page.EDIT))) { v.visibility = if (!full && (page == Page.MEDIA || page == Page.EDIT)) View.VISIBLE else View.GONE; v.background = shape(if (page == p) Ui.TEXT else 0xB02A2A30.toInt(), 17); v.setTextColor(if (page == p) Ui.BG else Ui.TEXT) }
         fullButton.visibility = if (any) View.VISIBLE else View.GONE
-        for ((v, on, there) in listOf(Triple(switches[0], scopesShown(), page == Page.COLOR && !full), Triple(switches[1], gradeOn, page == Page.COLOR || full), Triple(switches[2], transformOn, page == Page.COLOR || full))) {
+        for ((v, on, there) in listOf(Triple(switches[0], scopesShown(), page == Page.COLOR && !full), Triple(switches[1], gradeOn, page == Page.COLOR || page == Page.COMP || full), Triple(switches[2], transformOn, page == Page.COLOR || page == Page.COMP || full))) {
             v.visibility = if (any && there) View.VISIBLE else View.GONE
             v.isSelected = on
             v.background = shape(if (on) 0xB02A2A30.toInt() else 0xB0101012.toInt(), 17)
@@ -1343,6 +1369,7 @@ class MainActivity : Activity() {
 
     private fun fillMasks() {
         val g = grade
+        if (page == Page.COMP) return
         if (l0(g)?.shape != Shape.SUBJECT) shape.drawing = 0
         val l = g.layers.getOrNull(layerAt)
         maskPage.visibility = if (l == null) View.GONE else View.VISIBLE
@@ -1438,6 +1465,7 @@ class MainActivity : Activity() {
 
     /** Draws a line around the picture that fingers can move on the Edit page. */
     private fun placeOutline() {
+        if (page == Page.COMP) return placeComp()
         val s = clipPanel.piece?.takeIf { page == Page.EDIT && !full && clipPanel.placing && it.on }; val m = project.of(s); val text = clipPanel.writing
         viewer.onPlace = if (s == null || m == null) null else { k, x, y, turn, done -> preview.zoom.place(viewer.width, viewer.height, viewSize()).let { if (text) clipPanel.text.placed(k, x / it.width(), y / it.height(), turn, done) else clipPanel.placed(k, x / it.width(), y / it.height(), turn, done) } }
         val us = line.rate.floor(posUs)
@@ -1447,19 +1475,30 @@ class MainActivity : Activity() {
         guides.outline = (if (text) (clipPanel.text.outline() ?: run { guides.outline = null; return }).toList().chunked(2) { it[0] to it[1] } else if (clipPanel.part == ClipPanel.Part.EFFECTS) clipPanel.effects.outline() ?: run { guides.outline = null; return } else listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom)).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
     }
 
-    private fun placeShape() {
-        placeOutline()
+    /** Takes places in the picture of the clip, whose edges are [ShapeView.picture], to the screen. */
+    private var seenBy = Matrix()
+    /** A place on the screen in shares of the clip's picture. */
+    private fun onClip(x: Float, y: Float): Pair<Float, Float>? { val r = shape.picture; if (r.isEmpty) return null; val p = floatArrayOf(x, y); Matrix().also { seenBy.invert(it) }.mapPoints(p); return (p[0] - r.left) / r.width() to (p[1] - r.top) / r.height() }
+    /** The outline of what fingers move on the Composite page. */
+    private fun placeComp() {
+        val r = shape.picture; val l = if (r.isEmpty) null else comps.outline(); guides.picture = preview.zoom.place(viewer.width, viewer.height, viewSize())
+        viewer.onPlace = if (l == null) null else { k, x, y, turn, done -> val by = seenBy.mapRadius(1f).coerceAtLeast(.01f); comps.placed(k, x / by / r.width(), y / by / r.height(), turn, done) }
+        guides.outline = l?.flatMap { (x, y) -> listOf(r.left + x * r.width(), r.top + y * r.height()) }?.toFloatArray()?.also { seenBy.mapPoints(it) }
+    }
+
+    internal fun placeShape() {
+        if (page != Page.COMP) placeOutline()
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize())
         guides.picture = f
         val m = media ?: return
         val b = Compositor.place(m.shape, viewSize(), seg!!.fill)
         val r = android.graphics.RectF(f.left + b.x * f.width(), f.top + b.y * f.height(), f.left + (b.x + b.w) * f.width(), f.top + (b.y + b.h) * f.height())
         shape.picture = r
-        if (page != Page.COLOR || r.isEmpty) return
+        if (page != Page.COLOR && page != Page.COMP || r.isEmpty) return
         // A steadied picture is moved on the screen, and a tracked window along with what it follows.
         val us = shownUs(); val w = shapeOf()
         val back = project.steadied(seg!!, m)?.at(us)?.inverse() ?: Warp.NONE
-        val l = shape.layer; val along = if (l == null || l.shape == Shape.SUBJECT || tracking.motion == null) Warp.NONE else l.middle(w).let { (x, y) -> tracking.motion!!.at(us, l.use, x, y) }
+        val l = shape.layer; val along = if (page == Page.COMP) comps.move() else if (l == null || l.shape == Shape.SUBJECT || tracking.motion == null) Warp.NONE else l.middle(w).let { (x, y) -> tracking.motion!!.at(us, l.use, x, y) }
         // A picture that was put somewhere else on the Edit page: from where it would lie by itself to where it is.
         val moved = Matrix(); seg?.posed(line.rate.floor(posUs))?.let { q ->
             val t = q.forth(b, viewSize()).even().m; val to = Matrix().apply { setValues(FloatArray(9) { t[it].toFloat() }) }
@@ -1467,7 +1506,8 @@ class MainActivity : Activity() {
         }
         fun onScreen(q: Warp) = Matrix().apply { setValues((Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)) * q *
             Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)).inverse()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }); postConcat(moved) }
-        shape.place(onScreen(back), onScreen(back * along))
+        seenBy = onScreen(back); shape.place(seenBy, onScreen(back * along))
+        if (page == Page.COMP) placeComp()
     }
 
     private fun zoomBy(by: Float, x: Float, y: Float, dx: Float, dy: Float) {
@@ -1530,9 +1570,10 @@ class MainActivity : Activity() {
 
     private var pointing: ((Float, Float) -> Unit)? = null
     /** Asks for a place in the picture. */
-    internal fun point(f: (Float, Float) -> Unit) { grading.settle(); reading = false; warping = false; forWhite = false; pointing = f; shape.picking = true; shape.asks = PLACE; show() }
+    internal fun point(asks: String = PLACE, f: (Float, Float) -> Unit) { if (page == Page.COLOR) grading.settle(); reading = false; warping = false; forWhite = false; pointing = f; shape.picking = true; shape.asks = asks; pointed = asks; show() }
+    private var pointed = ""
 
-    private fun picked(x: Float, y: Float): Unit = pointing.takeIf { shape.asks == PLACE }.let { f -> pointing = null; if (f != null) { shape.picking = false; f(x, y) } else color(x, y) }
+    private fun picked(x: Float, y: Float): Unit = pointing.takeIf { shape.asks == pointed }.let { f -> pointing = null; if (f != null) { shape.picking = false; f(x, y) } else color(x, y) }
     private fun color(x: Float, y: Float) = if (reading) preview.pick(seg?.id ?: "", Node.START, x, y, plain = true) { read(it) } else if (warping) preview.pick(seg?.id ?: "", nodePath(), x, y, warper = true) { (h, s, v) -> shape.picking = false; warping = false; extras.found(h, s, v) } else if (forWhite) preview.pick(seg?.id ?: "", nodePath(), x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", nodePath(), x, y) { (h, s, v) ->
         val l = grade.layers.getOrNull(layerAt) ?: return@pick
         // Several colors can be tapped one after another.
@@ -1606,7 +1647,7 @@ class MainActivity : Activity() {
     /** What the viewer shows. On the Color page a clip that is alone fills it, without the timeline's black bars, to judge color as large as possible. */
     private var shownSize = 16 to 9
     private fun viewSize(): Pair<Int, Int> {
-        val s = if (page == Page.COLOR) project.document.visible(posUs, line).singleOrNull() else null
+        val s = if (page == Page.COLOR || page == Page.COMP) project.document.visible(posUs, line).singleOrNull() else null
         return s?.takeIf { !it.fill && it.opacity == 1f && it.pose.plain && it.blend == Blend.NORMAL }?.let { project.of(it)?.shape } ?: frameSize()
     }
 
@@ -1626,11 +1667,15 @@ class MainActivity : Activity() {
             // Fixed here, because the drawing thread reads them later.
             val steady = if (s.made) null else project.steadied(s, m)
             val (w, h) = if (s.made) x.shape else i.width to i.height
-            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || (s.nodes + s.effects + if (s.made) x.t.nodes else emptyList()).any { it.keys.isNotEmpty() || it.use?.let { u -> Effects[u.type]?.moves } == true } || x.title?.let { it.come != null || it.go != null || it.roll } == true, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
+            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || (s.nodes + s.effects + if (s.made) x.t.nodes else emptyList()).any { it.keys.isNotEmpty() || it.use?.let { u -> Effects[u.type]?.moves } == true } || s.comp?.let { c -> c.on && c.tiles.any { it.moves } } == true || x.title?.let { it.come != null || it.go != null || it.roll } == true, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
                 { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) },
                 s.paint, s.adjusts, if (s.line == null) null else x.inside.map(::view), x::hides, { at, us ->
                 x.recipe(at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && (n.tool == Tool.GRADE || n.tool == Tool.EFFECT) || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log || r.done) r.out else recorded(m)) }
-            }, x.title?.let { w -> letters(s.id, Triple(x.canvas, w, x.ownFrom to x.ownTo)) }, x::turning)
+            }, x.title?.let { w -> letters(s.id, Triple(x.canvas, w, x.ownFrom to x.ownTo)) }, x::turning,
+                // Holding the button to compare shows the clip as it was before its composite.
+                s.comp?.takeIf { it.on && !(comparing && page == Page.COMP) }?.let { c ->
+                    val (tile, alpha) = if (composing) comps.view(s.id) else null to false; val step = t.rate.us(1); val from = x.ownFrom; val to = x.ownTo; val size = x.shape
+                    { at, composer -> Scene(c, composer, s.mediaTime(at), step, at, from, to, size, project.motions::get, tile, alpha) } }, x.row, m.id)
         }
         textsNow = HashMap(); val pieces = project.document.sheets(line).map(::view); texts = textsNow
         arrange()
@@ -1649,6 +1694,7 @@ class MainActivity : Activity() {
         fillTools()
         if (page == Page.EDIT) clipPanel.fill()
         if (page == Page.AUDIO) mixer.fill()
+        if (page == Page.COMP) { placeShape(); comps.fill() }
         placeOutline()
         for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to line.items.isNotEmpty(), deleteButton to (chosen.isNotEmpty() || seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
         for (t in listOf(track, tracks)) { t.shown = jog?.now ?: if (peek == null) line else project.document.timeline; t.timeUs = jog?.takeIf { it.run != null }?.edge ?: if (peek == null) posUs else linePos }
@@ -1763,7 +1809,7 @@ class MainActivity : Activity() {
         preview.playAt = line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1)))
         posUs = us
         jog?.let { if (it.run != null) { jogged(it, us); showTime(); return } }
-        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else { if (page == Page.EDIT && chosen.isNotEmpty()) { clipPanel.moved(); pictures().firstOrNull()?.let(::showOpacity); if (clipPanel.placing) placeOutline() }; preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) } }
+        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else { if (page == Page.COMP) comps.moved(); if (page == Page.EDIT && chosen.isNotEmpty()) { clipPanel.moved(); pictures().firstOrNull()?.let(::showOpacity); if (clipPanel.placing) placeOutline() }; preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) } }
     }
 
     private fun setPlaying(on: Boolean) {
@@ -1880,6 +1926,7 @@ class MainActivity : Activity() {
         deliver.fill()
         if (page == Page.COLOR && tab == MASKS && grade.layers.getOrNull(layerAt)?.shape == Shape.SUBJECT) { fillMasks(); subjects.tick(); preview.requestRender() }
         if (page == Page.COLOR && tab == MASKS) { fillMasks(); tracking.tick() }
+        if (page == Page.COMP) comps.tick()
         if (page == Page.COLOR && tab == STABILIZE) { steady.fill(); steady.tick() }
         if (page == Page.MEDIA) mediaPage.refresh()
         Jobs.message?.let { if (!isFinishing && hasWindowFocus()) {

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.AtomicFile
 import app.frame.ai.Mattes
+import app.frame.comp.Comp
 import app.frame.color.Effects
 import app.frame.color.Cube
 import app.frame.color.Shape
@@ -196,6 +197,13 @@ class Project private constructor(private val dir: File, private val app: Contex
         private set(v) { field = v; writer.execute { runCatching { titleFile.writeText(org.json.JSONArray(v.map { (n, t) -> org.json.JSONObject().put("name", n).put("title", t.toJson()) }).toString()) } } }
     fun keepTitle(name: String, t: Title) { titles = listOf(name to t.copy(cue = null)) + titles.filter { it.first != name } }
     fun dropTitle(name: String) { titles = titles.filter { it.first != name } }
+
+    private val compFile = File(dir, "composites.json")
+    /** Composites and groups of tiles that the person kept, the newest first. Their times count from the start of a clip. */
+    var comps: List<Pair<String, Comp>> = runCatching { org.json.JSONArray(compFile.readText()).let { a -> List(a.length()) { i -> a.getJSONObject(i).let { it.getString("name") to Comp.fromJson(it.getJSONObject("comp")) } } } }.getOrDefault(emptyList())
+        private set(v) { field = v; writer.execute { runCatching { val part = File(dir, "composites.part"); part.writeText(org.json.JSONArray(v.map { (n, c) -> org.json.JSONObject().put("name", n).put("comp", c.toJson()) }).toString()); part.renameTo(compFile) } } }
+    fun keepComp(name: String, c: Comp) { comps = listOf(name to c) + comps.filter { it.first != name } }
+    fun dropComp(name: String) { comps = comps.filter { it.first != name } }
     private val lutDir = File(dir, "luts").apply { mkdirs() }
     private val cubes = HashMap<String, Cube>()
     fun luts() = lutDir.list()?.sorted() ?: emptyList()

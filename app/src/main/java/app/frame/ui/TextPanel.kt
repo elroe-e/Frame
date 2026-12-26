@@ -32,22 +32,30 @@ import app.frame.text.Fonts
 import app.frame.text.Lettering
 
 /** The words of a title or a line of subtitles, how they look, where they stand and how they come and go. */
-class TextPanel(private val a: MainActivity) {
+class TextPanel(private val a: MainActivity, /** Text that is not a title on the timeline but belongs to something of a clip. */ private val other: Other? = null) {
+    interface Other {
+        val piece: Segment?
+        val title: Title?
+        /** The size of the picture that it is in. */
+        val size: Pair<Int, Int>
+        fun change(done: Boolean, f: (Title) -> Title)
+    }
     /** The block of the title that is being set up. */
     private var chosen: String? = null
-    private val piece: Segment? get() = a.pictures().singleOrNull()?.takeIf { it.titled }
-    private val lane: Lane? get() = piece?.let { a.line.laneOf(it.id) }
+    private val piece: Segment? get() = if (other != null) other.piece?.takeIf { other.title != null } else a.pictures().singleOrNull()?.takeIf { it.titled }
+    private val text: Title? get() = if (other != null) other.title else piece?.title
+    private val lane: Lane? get() = if (other != null) null else piece?.let { a.line.laneOf(it.id) }
     /** Subtitles get their looks from the track, and only the words are their own. */
     private val captions get() = lane?.caps != null
-    private val words: Words? get() = lane?.caps ?: piece?.title?.let { t -> t.texts.firstOrNull { it.id == chosen } ?: t.texts.firstOrNull() }
+    private val words: Words? get() = lane?.caps ?: text?.let { t -> t.texts.firstOrNull { it.id == chosen } ?: t.texts.firstOrNull() }
 
     private fun words(done: Boolean, f: (Words) -> Words) {
-        val s = piece ?: return; val w = words ?: return; val l = lane!!
-        if (l.caps != null) a.apply(a.line.copy(lanes = a.line.lanes.map { if (it.id == l.id) it.copy(caps = f(it.caps!!)) else it }), done)
-        else a.apply(a.line.change(s.id) { x -> x.copy(title = x.title!!.change(w.id, f)) }, done)
+        val w = words ?: return; val l = lane
+        if (l?.caps != null) a.apply(a.line.copy(lanes = a.line.lanes.map { if (it.id == l.id) it.copy(caps = f(it.caps!!)) else it }), done)
+        else title(done) { it.change(w.id, f) }
     }
     private fun style(done: Boolean, f: (Style) -> Style) = words(done) { it.copy(style = f(it.style)) }
-    private fun title(done: Boolean, f: (Title) -> Title) { val s = piece ?: return; a.apply(a.line.change(s.id) { it.copy(title = f(it.title!!)) }, done) }
+    private fun title(done: Boolean, f: (Title) -> Title) { if (other != null) return other.change(done, f); val s = piece ?: return; a.apply(a.line.change(s.id) { it.copy(title = f(it.title!!)) }, done) }
 
     private class Row(val slider: Slider, val get: (Words) -> Float, val on: (Words) -> Boolean)
     private val percent = { v: Float -> "%.0f%%".format(v * 100) }
@@ -92,7 +100,7 @@ class TextPanel(private val a: MainActivity) {
     private fun note(s: String) = page.addView(a.words(s, 12f, Ui.DIM).apply { setPadding(a.dp(6), a.dp(5), a.dp(6), a.dp(2)) })
 
     fun fill() {
-        val s = piece ?: return; val t = s.title ?: return; val w = words ?: return; val c = captions
+        val s = piece ?: return; val t = text ?: return; val w = words ?: return; val c = captions
         chosen = if (c) null else w.id
         for (r in sliders) { r.get(w).let { if (r.slider.value != it) r.slider.value = it }; (if (r.on(w)) View.VISIBLE else View.GONE).let { if (r.slider.visibility != it) r.slider.visibility = it } }
         for ((i, x) in listOf(t.come, t.go).withIndex()) x?.let { y -> (y.lengthUs / 1e6f).let { if (stages[i].value != it) stages[i].value = it } }
@@ -144,7 +152,7 @@ class TextPanel(private val a: MainActivity) {
         a.section(if (c) "This look" else "This title", page)
         a.options(listOfNotNull(
             if (c) null else Triple("Use a template…", false) { templates(a) { new -> title(true) { old -> new.copy(texts = new.texts.mapIndexed { i, x -> old.texts.getOrNull(i)?.let { o -> x.written(o.words) } ?: x }) } } },
-            if (c) null else Triple("Keep as my template…", false) { a.ask("Name of the template", t.name) { n -> a.project.keepTitle(n, piece?.title ?: return@ask); a.toast("Kept. It is in the list of + Title."); a.show() } },
+            if (c) null else Triple("Keep as my template…", false) { a.ask("Name of the template", t.name) { n -> a.project.keepTitle(n, text ?: return@ask); a.toast("Kept. It is in the list of + Title."); a.show() } },
             if (!c && t.texts.size > 1) Triple("Delete this text", false) { title(true) { x -> x.copy(texts = x.texts.filter { it.id != w.id }) } } else null,
         ), page)
         if (c) a.options(listOf(Triple("Usual look of subtitles", false) { words(true) { app.frame.CAPTIONS } }), page, 1)
@@ -154,7 +162,7 @@ class TextPanel(private val a: MainActivity) {
     private fun replay() { val s = piece ?: return; a.seekTo(s.startUs); a.play(true) }
 
     private fun more() {
-        val t = piece?.title ?: return; val from = words ?: Words("", ""); val id = newId()
+        val t = text ?: return; val from = words ?: Words("", ""); val id = newId()
         title(true) { it.copy(texts = it.texts + Words(id, "Text", from.style, y = if (t.texts.any { x -> x.y in .4f..<.6f }) .75f else .5f, width = from.width)) }
         chosen = id; shown = null; a.show(); write()
     }
@@ -169,11 +177,11 @@ class TextPanel(private val a: MainActivity) {
 
     /** Shows the words in a window at the lower edge, so that the picture stays in view above it. */
     fun write() {
-        val s = piece ?: return; val c = captions; val w = if (c) s.title!!.texts.first() else words ?: return
+        val s = piece ?: return; val c = captions; val w = if (c) text!!.texts.first() else words ?: return
         // Text that is still on its way cannot be seen.
-        s.title!!.let { t -> val x = a.posUs - s.startUs; val first = minOf(t.come?.lengthUs ?: 0, s.lengthUs / 2); if (t.roll) { } else if (x < first || a.posUs >= s.endUs - (t.go?.lengthUs ?: 0)) a.seekTo(a.line.rate.snap(s.startUs + first)) }
+        text!!.let { t -> val x = a.posUs - s.startUs; val first = minOf(t.come?.lengthUs ?: 0, s.lengthUs / 2); if (t.roll) { } else if (x < first || a.posUs >= s.endUs - (t.go?.lengthUs ?: 0)) a.seekTo(a.line.rate.snap(s.startUs + first)) }
         var now = w; var quiet = false; var kept = false
-        fun show(done: Boolean) = a.apply(a.line.change(s.id) { x -> x.copy(title = x.title!!.change(w.id) { o -> o.copy(words = now.words, spans = now.spans, style = now.style) }) }, done)
+        fun show(done: Boolean) = title(done) { x -> x.change(w.id) { o -> o.copy(words = now.words, spans = now.spans, style = now.style) } }
         val field = EditText(a).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
             setText(w.words); setSelection(0, w.words.length); minLines = 2; maxLines = 5; gravity = Gravity.TOP; hint = "Write here"; contentDescription = "The words"
@@ -237,7 +245,7 @@ class TextPanel(private val a: MainActivity) {
 
     private var laid: Pair<Any, Lettering>? = null
     private fun lettering(): Lettering? {
-        val s = piece ?: return null; val t = lane!!.lettered(s) ?: return null; val size = a.line.width to a.line.height
+        val s = piece ?: return null; val t = if (other != null) other.title!! else lane!!.lettered(s) ?: return null; val size = other?.size ?: (a.line.width to a.line.height)
         val k = Triple(t, size, 0); return (laid?.takeIf { it.first == k } ?: (k to Lettering(t, size))).also { laid = it }.second
     }
     /** The corners of the chosen text, in shares of the frame. */
@@ -252,7 +260,7 @@ class TextPanel(private val a: MainActivity) {
     private var from: Words? = null
     /** Fingers move, enlarge and turn the text, counted from where they came down. */
     fun placed(scale: Float, x: Float, y: Float, turn: Float, done: Boolean) {
-        val w = from ?: words?.also { from = it; if (a.playing) a.seekTo(a.posUs) } ?: return; val zoom = piece?.pose?.let { p -> if (p.plain) 1f else piece!!.value(app.frame.Prop.ZOOM, a.posUs) } ?: 1f
+        val w = from ?: words?.also { from = it; if (a.playing) a.seekTo(a.posUs) } ?: return; val zoom = if (other != null) 1f else piece?.pose?.let { p -> if (p.plain) 1f else piece!!.value(app.frame.Prop.ZOOM, a.posUs) } ?: 1f
         fun rest(v: Float) = if (kotlin.math.abs(v - .5f) < .012f) .5f else v
         words(done) { n -> n.copy(
             x = if (x == 0f && y == 0f) n.x else rest(w.x + x / zoom).coerceIn(-.2f, 1.2f), y = if (x == 0f && y == 0f) n.y else rest(w.y + y / zoom).coerceIn(-.2f, 1.2f),

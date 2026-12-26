@@ -16,6 +16,7 @@ import app.frame.Posed
 import app.frame.color.Master
 import app.frame.color.Recipe
 import app.frame.color.YuvToCode
+import app.frame.comp.Composer
 import app.frame.gl.Renderer as Engine
 import app.frame.gl.Box
 import app.frame.gl.Compositor
@@ -60,6 +61,8 @@ class PieceView(
     val hides: (Long) -> Boolean, val recipe: (Long, Long) -> Recipe,
     /** Its text, if it shows one, and the transition that it is in at a time. */
     val letters: app.frame.text.Letters? = null, val turning: (Long) -> app.frame.Turning? = { null },
+    /** What is made of it before its grade, at a time of the timeline, by the engine that belongs to it. */
+    val scene: ((Long, Composer) -> app.frame.comp.Scene)? = null, val row: Int = 0, val media: String = "",
 ) {
     val made get() = paint != null || adjusts || inside != null || letters != null
     fun all(): List<PieceView> = listOf(this) + (inside?.flatMap { it.all() } ?: emptyList())
@@ -134,6 +137,8 @@ class Preview(
     @Volatile private var made: List<PieceView> = emptyList()
     /** Color engines for pieces without a file. Only for the drawing thread. */
     private val engines = HashMap<String, Engine>()
+    private val composers = HashMap<String, Composer>()
+    private fun PieceView.scene(us: Long) = scene?.invoke(us, composers.getOrPut(id) { Composer(r!!) })
     @Volatile var zoom = Zoom()
         set(v) { field = v; requestRender() }
     @Volatile var compare: Compare? = null
@@ -325,13 +330,15 @@ class Preview(
     fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent
         val s = if (p.made) null else slotOf(piece) ?: return@queueEvent
-        val e = if (p.made) engines[piece] ?: return@queueEvent else s!!.r!!
-        val recipe = if (s == null) p.recipe(now, now) else p.now(s)
+        val comp = if (p.scene == null || node == app.frame.color.Node.START) null else composers[piece]
+        val e = comp?.after ?: if (p.made) engines[piece] ?: return@queueEvent else s!!.r!!
+        val recipe = (if (s == null) p.recipe(now, now) else p.now(s)).let { if (comp == null) it else it.copy(footage = it.footage.copy(levels = app.frame.color.Levels.AS_IS)) }
+        val rotation = if (comp == null) p.rotation else 0
         val raw = node == app.frame.color.Node.START
         if (!raw && recipe.nodes.none { it.id == node }) return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        if (raw) e.raw(p.rotation) else e.pick(recipe, node, p.rotation, plain, warper)
+        if (raw) e.raw(rotation) else e.pick(recipe, node, rotation, plain, warper)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
@@ -342,9 +349,12 @@ class Preview(
         post { done(out) }
     }
 
+    /** The color that leaves a tile of a piece's composite at a place, as S-Log3 codes, or null where nothing is. */
+    fun look(piece: String, tile: String, x: Float, y: Float, done: (FloatArray?) -> Unit) = queueEvent { val v = composers[piece]?.look(tile, x, y); post { done(v) } }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         try {
-            r = Engine(); engines.clear()
+            r = Engine(); engines.clear(); composers.clear()
             mixer = Compositor()
             small = null; aside = null; side = null; sideInto = null; counter = null; outside = null
             picker = null; stillTexture = 0; stillOf = null
@@ -424,7 +434,7 @@ class Preview(
         if (inside == null && !p.at(us)) return null
         val e = engines.getOrPut(p.id) { Engine(r) }; val t = us.coerceIn(p.startUs, p.lastUs)
         p.paint?.let { e.load(it, p.width, p.height) }
-        return Picture(e, p.recipe(t, t), 0, p.width, p.height, p.fill, p.opacity(t), p.blend, if (matte?.first == p.id) matte.second to matte.third else null, null, p.pose(t), p.adjusts, inside, p.letters, t, p.turning(t))
+        return Picture(e, p.recipe(t, t), 0, p.width, p.height, p.fill, p.opacity(t), p.blend, if (matte?.first == p.id) matte.second to matte.third else null, null, p.pose(t), p.adjusts, inside, p.letters, t, p.turning(t), p.scene(t), p.row)
     }
 
     private fun picture(p: PieceView, s: Slot?, close: Boolean, matte: Triple<String, String, Int>?): Picture? {
@@ -432,7 +442,7 @@ class Preview(
         if (!take(s, p, close)) return null
         s.r!!.mattes = { p.matte(it, s.mediaUs) }; s.r!!.spots = { p.spot(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
-        return Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)), us = now, turning = p.turning(now))
+        return Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)), us = now, turning = p.turning(now), scene = p.scene(p.at(s)), row = p.row, of = p.media to s.mediaUs)
     }
 
     /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */
@@ -471,6 +481,7 @@ class Preview(
         val matte = matte
         val made = pictures(z.scale > 1.2f, matte)
         engines.keys.filter { id -> pieces[id]?.at(now) != true && this.made.none { it.id == id && it.at(now + 2_000_000) } }.forEach { engines.remove(it)!!.release() }
+        composers.keys.filter { id -> pieces[id]?.let { it.scene != null && it.startUs <= now + 2_000_000 && now <= it.lastUs + 1_000_000 } != true }.forEach { composers.remove(it)!!.release() }
         // This screen may need another kind of picture than the one that is being made.
         val l = made.map { it.seenOn(bright) }
         val watch = watch.takeIf { it.on }

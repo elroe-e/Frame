@@ -889,4 +889,57 @@ class ScreenTest {
         }
         app.frame.motion.Watch.look = was
     }
+
+    /** Builds composites by finger: from a start, with a mask, along with a tracker, painted, with keyframes, and as a template on another clip. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun compositePage() {
+        val was = app.frame.motion.Watch.look
+        app.frame.motion.Watch.look = { _, _ -> MotionTest.Film(75) { n -> MotionTest.frame(app.frame.motion.Warp.NONE, app.frame.motion.Warp.of(.004 * n, 0.0), n) } }
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle()
+            fun top() = org.robolectric.shadows.ShadowDialog.getLatestDialog()?.takeIf { it.isShowing }?.window?.decorView ?: a.window.decorView
+            fun words() = all(top()).filterIsInstance<TextView>().filter { it.isShown }.joinToString("\n") { it.text }
+            fun until(what: String, f: () -> Boolean) { val t = System.currentTimeMillis(); while (!f() && System.currentTimeMillis() - t < 20_000) { Thread.sleep(10); idle() }; assertTrue(what + "\n" + words(), f()) }
+            fun press(s: String) { val v = all(top()).firstOrNull { (it is TextView && it.text.toString() == s || it.contentDescription == s) && it.isShown }; assertNotNull("$s in\n${words()}", v); generateSequence(v) { it.parent as? View }.first { it.hasOnClickListeners() }.performClick(); idle() }
+            fun go(us: Long) { MainActivity::class.java.getDeclaredMethod(MainActivity::class.java.declaredMethods.first { it.name.startsWith("seekTo") }.name, Long::class.java).apply { isAccessible = true }.invoke(a, us); idle() }
+            fun comp() = p.segments[0].comp!!
+            fun tile(k: app.frame.comp.Kind) = comp().tiles.first { it.kind == k }
+            val board = all(a.window.decorView).filterIsInstance<BoardView>().single(); val v = all(a.window.decorView).filterIsInstance<ShapeView>().single()
+            fun box(t: app.frame.comp.Tile): android.graphics.RectF { fun f(n: String) = BoardView::class.java.getDeclaredField(n).apply { isAccessible = true }.getFloat(board)
+                val d = a.resources.displayMetrics.density; val z = f("zoom")
+                return android.graphics.RectF(f("left") + t.x * 126 * d * z, f("top") + t.y * 78 * d * z, f("left") + (t.x * 126 + 96) * d * z, f("top") + (t.y * 78 + if (t.kind.ins.size > 2) 68 else 44) * d * z) }
+            fun touch(t: app.frame.comp.Tile) { shot(a, "comp-now"); val b = box(t); drag(board, b.centerX(), b.centerY(), b.centerX(), b.centerY()); idle() }
+            press("Composite page"); shot(a, "comp-start"); assertTrue(words(), "Green screen" in words())
+            press("Green screen"); shot(a, "comp-green"); assertEquals(4, comp().tiles.size)
+            // A garbage mask goes into the input for what to leave out.
+            press("+ Tile"); assertTrue("Oval mask" in words()); press("Oval mask"); press("Leave out what is inside"); shot(a, "comp-mask")
+            val key = tile(app.frame.comp.Kind.CHROMA); val mask = tile(app.frame.comp.Kind.MASK); assertEquals(mask.id, key.input(2)); assertEquals(Shape.ELLIPSE, v.layer?.shape)
+            val r = v.picture; drag(v, r.centerX(), r.centerY(), r.centerX() + r.width() * .2f, r.centerY()); idle(); assertEquals(.7f, tile(app.frame.comp.Kind.MASK).layer(0).cx, .01f)
+            // Keyframes for the area: another frame, another place.
+            press("◇  Let the area change over time"); go(1_000_000); drag(v, r.left + .7f * r.width(), r.centerY(), r.left + .5f * r.width(), r.centerY()); idle()
+            val keys = tile(app.frame.comp.Kind.MASK).keys.getValue("shape").keys; assertEquals(2, keys.size); assertEquals(1_000_000L, keys[1].us); assertEquals(.6f, tile(app.frame.comp.Kind.MASK).layer(500_000).cx, .02f); shot(a, "comp-roto")
+            // Wires by finger: taken off the input and led back.
+            press("Tidy up"); shot(a, "comp-tidy"); run { val m = box(tile(app.frame.comp.Kind.MASK)); val k = box(tile(app.frame.comp.Kind.CHROMA)); val y = k.top + k.height() * 3 / 5
+                drag(board, k.left - 2, y, k.left - 2, k.top - 400); idle(); assertNull(tile(app.frame.comp.Kind.CHROMA).input(2)); drag(board, m.right + 2, m.centerY(), k.left, y); idle(); org.robolectric.shadows.ShadowAlertDialog.getLatestDialog().let { d -> Shadows.shadowOf(d as android.app.AlertDialog).clickOnItem(2) }; idle(); assertEquals(mask.id, tile(app.frame.comp.Kind.CHROMA).input(2)) }
+            // A label that goes along with a tracker.
+            touch(comp().out); press("+ Tile"); press("Text"); press("Over the picture"); shot(a, "comp-text"); assertEquals(app.frame.comp.Kind.MERGE, comp()[comp().out.input(0)]!!.kind)
+            press("A new tracker"); assertEquals(tile(app.frame.comp.Kind.TRACK).id, tile(app.frame.comp.Kind.TEXT).along?.tile); shot(a, "comp-tracker")
+            go(0); val u = v.picture; val l = v.layer!!; drag(v, u.left + l.cx * u.width(), u.top + l.cy * u.height(), u.left + .8f * u.height(), u.centerY()); idle(); press("Track")
+            val service = Robolectric.buildService(JobService::class.java).create(); service.get().onStartCommand(null, 0, 1); until("tracked") { "Tracked through the whole clip." in words() }; shot(a, "comp-tracked")
+            assertTrue(tile(app.frame.comp.Kind.TRACK).track != 0); go(1_000_000); assertEquals("the box goes along", .1, a.comps.move().m[2], .01)
+            // Paint, only in this frame.
+            press("+ Tile"); press("Paint"); press("Only in this one"); press("Draw in the picture"); val n = v.picture; drag(v, n.left + n.width() * .2f, n.centerY(), n.left + n.width() * .8f, n.centerY()); idle(); shot(a, "comp-paint")
+            tile(app.frame.comp.Kind.PAINT).strokes.single().let { q -> assertEquals(1_000_000L, q.from); assertTrue(q.to in 1_030_000..1_050_000); assertEquals(.2f, q.points[0], .01f); assertEquals(.8f, q.points[q.points.size - 2], .01f) }; press("Drawing. Tap here to stop")
+            // A transform with a keyframe on its size and the curve of it.
+            press("+ Tile"); press("Transform"); press("Keyframe for Size"); go(2_000_000); val z = all(a.window.decorView).filterIsInstance<Slider>().first { it.contentDescription.startsWith("Size") && it.isShown }; drag(z, z.width * .2f, z.height * .7f, z.width * .5f, z.height * .7f); idle()
+            assertEquals(2, tile(app.frame.comp.Kind.MOVE).keys.getValue("size").keys.size); shot(a, "comp-curve"); assertTrue(all(a.window.decorView).filterIsInstance<KeysView>().any { it.contentDescription?.startsWith("Curve of Size") == true })
+            // Kept as a template and used on the second clip.
+            val saved = p.document; assertEquals(saved, Document.fromJson(org.json.JSONObject(saved.toJson().toString())))
+            press("Templates…"); press("This composite as a template…"); press("OK"); assertEquals(1, p.comps.size)
+            val second = p.segments[1]; go(second.startUs + 10_000); assertNull(second.comp); shot(a, "comp-second"); press("Composite 1"); val new = p.segments[1].comp!!; shot(a, "comp-used")
+            assertEquals(comp().tiles.map { it.kind }, new.tiles.map { it.kind }); assertEquals(0, new.tiles.sumOf { it.track }); assertEquals(second.mediaTime(second.startUs), new.tiles.first { it.kind == app.frame.comp.Kind.MASK }.keys.getValue("shape").keys[0].us - p.segments[0].let { keys[0].us - it.mediaTime(it.startUs) })
+            press("Remove…"); press("Take off"); assertNull(p.segments[1].comp)
+            service.destroy()
+        }
+        app.frame.motion.Watch.look = was
+    }
 }

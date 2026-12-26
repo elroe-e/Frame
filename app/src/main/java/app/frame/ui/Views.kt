@@ -495,6 +495,9 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
     /** The next drag draws a loop around a spot, which [onLoop] gets as places in shares of the picture: 1 to add it to a subject's mask, -1 to cut it out, or 0. */
     var drawing = 0
         set(v) { if (field != v) { field = v; way.clear(); invalidate() } }
+    /** The size of the brush in heights of the picture while [drawing] is 2, which paints. */
+    var brush = 0f
+        set(v) { field = v; if (drawing == 2) invalidate() }
     var onLoop: (List<Pair<Float, Float>>) -> Unit = {}
     private val way = ArrayList<Pair<Float, Float>>()
     private var grab = 0
@@ -540,6 +543,7 @@ class ShapeView(c: Context, private val onChange: (Layer, Boolean) -> Unit, /** 
         if (drawing != 0) {
             c.save(); c.concat(still); path.reset()
             way.forEachIndexed { i, (x, y) -> val a = picture.left + x * picture.width(); val b = picture.top + y * picture.height(); if (i == 0) path.moveTo(a, b) else path.lineTo(a, b) }
+            if (drawing == 2) { line.color = 0x90FFFFFF.toInt(); line.strokeWidth = brush * picture.height() * 2; line.strokeCap = Paint.Cap.ROUND; line.strokeJoin = Paint.Join.ROUND; c.drawPath(path, line); line.strokeCap = Paint.Cap.BUTT; line.strokeJoin = Paint.Join.MITER; c.restore(); if (way.isEmpty()) { line.strokeWidth = 1.5f * d; line.color = Ui.ACCENT; c.drawCircle(width - 30 * d, 30 * d, minOf(brush * picture.height() * scale, 26 * d), line); label(c, "Draw in the picture", width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER) }; return }
             line.color = Ui.ACCENT; line.strokeWidth = 2 * d; c.drawPath(path, line); c.restore()
             label(c, if (drawing > 0) "Circle what is missing" else "Circle what should not be in the mask", width / 2f, 22 * d, Ui.ACCENT, Paint.Align.CENTER)
             return

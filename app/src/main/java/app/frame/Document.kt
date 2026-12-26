@@ -2,6 +2,7 @@ package app.frame
 
 import app.frame.ai.Tap
 import app.frame.color.Footage
+import app.frame.comp.Comp
 import app.frame.color.Grade
 import app.frame.color.Levels
 import app.frame.color.Layer
@@ -127,6 +128,8 @@ data class Segment(
     val effects: List<Node> = emptyList(),
     /** Corners, border and shadow. */
     val decor: Decor? = null,
+    /** What is made of the picture before its nodes get it. Its keys count like those of the nodes. */
+    val comp: Comp? = null,
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
@@ -320,7 +323,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
     /** The movements that anything here still goes by. */
     fun tracks(): Set<Int> {
         val nodes = timelines.flatMap { t -> t.nodes + t.groups.flatMap { it.pre + it.post } + t.items.flatMap { s -> s.nodes + s.trims.values.flatten() + s.versions.flatMap { it.nodes } } } + media.flatMap { m -> m.grades.flatMap { it.nodes } } + stills.flatMap { it.nodes }
-        return (nodes.flatMap { n -> n.layers().map { it.track } } + timelines.flatMap { t -> t.items.mapNotNull { it.steady?.track } }).toSet()
+        return (nodes.flatMap { n -> n.layers().map { it.track } } + timelines.flatMap { t -> t.items.flatMap { listOfNotNull(it.steady?.track) + (it.comp?.tracks ?: emptyList()) } }).toSet()
     }
     fun used() = timelines.flatMap { t -> t.items.map { it.media } }.toSet()
 
@@ -367,12 +370,12 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                         .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group).put("trims", JSONObject().also { o -> it.trims.forEach { (m, n) -> o.put(m.name, graph(n)) } })
                         .put("steady", it.steady?.let { x -> JSONObject().put("track", x.track).put("how", x.how.name).put("smooth", x.smooth.toDouble()).put("strength", x.strength.toDouble()).put("zoom", x.zoom.toDouble()).put("lock", x.lock).put("on", x.on) })
                         .put("paint", it.paint?.toJson()).put("title", it.title?.toJson()).put("intro", it.intro?.toJson()).put("outro", it.outro?.toJson()).put("sound", it.sound?.toJson()).put("speed", it.speed?.toJson()).put("pose", if (it.pose.plain) null else it.pose.toJson())
-                        .put("effects", if (it.effects.isEmpty()) null else graph(it.effects)).put("decor", it.decor?.toJson())
+                        .put("effects", if (it.effects.isEmpty()) null else graph(it.effects)).put("decor", it.decor?.toJson()).put("comp", it.comp?.toJson())
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 18
+        const val VERSION = 19
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -419,7 +422,7 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     it.optJSONObject("trims")?.let { o -> Master.entries.filter { m -> o.has(m.name) }.associateWith { m -> graph(o.getJSONArray(m.name)) } } ?: emptyMap(),
                     it.optJSONObject("speed")?.let(Speed::fromJson), it.optJSONObject("pose")?.let(Pose::fromJson) ?: Pose(), it.optJSONObject("paint")?.let(Paint::fromJson),
                     it.optJSONObject("title")?.let(Title::fromJson), it.optJSONObject("intro")?.let(Passing::fromJson), it.optJSONObject("outro")?.let(Passing::fromJson), it.optJSONObject("sound")?.let(Strip::fromJson),
-                    graph(it.optJSONArray("effects")), it.optJSONObject("decor")?.let(Decor::fromJson))
+                    graph(it.optJSONArray("effects")), it.optJSONObject("decor")?.let(Decor::fromJson), it.optJSONObject("comp")?.let(Comp::fromJson))
             }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"), l.optJSONObject("caps")?.let(Words::fromJson), l.optJSONObject("strip")?.let(Strip::fromJson) ?: Strip(), l.optString("bus").ifEmpty { null })
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),

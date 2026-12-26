@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16
+- A Composite page: pictures are put together inside of one clip from tiles with wires between them, before the result goes on to the Color page. Tiles are moved, wired, switched and arranged by finger, and any of them can be looked at by itself, with its alpha.
+- Green and blue screens: a chroma key whose screen color is tapped in the picture, a clean plate that evens out a badly lit screen, inputs for what to leave out and what to keep, cleaning of the empty and the solid part, softening, and taking the screen's light off skin and hair. A luma key for bright or dark things.
+- Masks: box, oval, polygon and curve, with a soft edge, round corners, and an area that changes from keyframe to keyframe for rotoscoping. They can be added to each other or cut out of each other.
+- A tracker tile follows something in the clip. Text, merged pictures, transforms, corner pins, masks and paint go along with it, or hold it still.
+- Paint: draw, clone and erase by finger, in all frames, in one, or from one on. Strokes can go along with a tracker.
+- Also: merge with nine ways to mix, transform with motion blur, corner pin, crop, color, blur, any of the effects, channels, backgrounds, and text with everything that titles can do.
+- Every setting can have keyframes of its own, with a curve to edit.
+- "Make composite" on the Edit page turns several clips that lie over each other into one whose tracks come into the composite one by one.
+- Six composites to start from. Own ones can be kept as templates, and some tiles as a group, for use on other clips.
+- Not in this version: 3D and particles. A tracker follows one file, so where a track holds several clips, each needs its own.
+- Project format 19. Older projects open as before.
+
 ## 0.15.1
 - AV1 files in 4K no longer stop with "The phone ran out of memory". The encoder kept so many pictures that it needed more than 3.5 GB, and Frame stopped itself at 2 GB. It now needs about 1.5 to 2.4 GB in 4K, and files of the same quality are no larger.
 

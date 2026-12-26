@@ -95,6 +95,7 @@ object Watch {
             val new = follow(g, m.id, inside(j.layer, aspect), j.us, j.fromUs, j.toUs, j.ahead, j.back) { progress(if (subject == null) it else it * .6f) }
                 ?: return "There is too little detail in this window to follow, such as plain sky or a blurred wall. Make it larger, or put it on something with edges."
             val old = p.motions[j.old]; val whole = if (old == null) new else old.joined(new, j.us, j.back); val id = p.motions.add(whole)
+            if (j.tile != null) { p.change { d -> d.copy(timelines = d.timelines.map { t -> t.change(j.piece) { s -> s.copy(comp = s.comp?.change(j.tile) { x -> x.copy(track = id) }) } }) }; return null }
             fun Node.with() = mask(j.mask) { if (it.shape == Shape.SUBJECT) it else it.copy(track = id) }
             val node = p.document.timelines.firstNotNullOfOrNull { it[j.piece] }?.nodes?.firstOrNull { it.id == j.node }?.with()
             // A spot also looks at the colors in every frame, because the outline of what it lies on changes.

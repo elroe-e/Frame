@@ -65,7 +65,7 @@ class Sync(val clips: List<String>) : Job("")
 /** Follows a subject through a part of a clip, for the masks that use it. */
 class Follow(media: String, val subject: Int, val fromUs: Long, val toUs: Long) : Job(media)
 /** Follows a window from the frame at [us] through a piece, or only [ahead] or [back] from there. [layer] is the window as it is in that frame, and the movement [old] stays for the frames that are not looked at. */
-class Trace(media: String, val piece: String, val node: String, val mask: Int, val layer: app.frame.color.Layer, val us: Long, val fromUs: Long, val toUs: Long, val ahead: Boolean, val back: Boolean, val old: Int = 0) : Job(media)
+class Trace(media: String, val piece: String, val node: String, val mask: Int, val layer: app.frame.color.Layer, val us: Long, val fromUs: Long, val toUs: Long, val ahead: Boolean, val back: Boolean, val old: Int = 0, /** The tile of the piece's composite that it is for, instead of a mask of a node. */ val tile: String? = null) : Job(media)
 /** Finds out how the camera moved during a piece, to steady it. */
 class Survey(media: String, val piece: String, val fromUs: Long, val toUs: Long) : Job(media)
 /** Downloads the mask model. */
@@ -251,7 +251,7 @@ class JobService : Service() {
                         is AddFolder -> "Looking through the folder"
                         is Sync -> "Matching sound"
                         is Follow -> "Following the subject in ${clip?.name}"
-                        is Trace -> "Tracking a window in ${clip?.name}"
+                        is Trace -> "Tracking in ${clip?.name}"
                         is Survey -> "Finding the camera's movement in ${clip?.name}"
                         is Fetch -> "Downloading the mask model"
                         is Prepare -> "Making a proxy of ${clip?.name}"

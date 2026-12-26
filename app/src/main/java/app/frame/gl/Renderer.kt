@@ -137,8 +137,13 @@ class Renderer(with: Renderer? = null) {
         val put by lazy { Program(Fx.PUT) }
         /** The shaders of effects by their text. Null for one that this phone could not make. */
         val fx = HashMap<String, Program?>()
+        val own = HashMap<String, Program>()
     }
     private val shared: Programs = with?.shared ?: Programs()
+    /** A program for the pictures of others, kept with the rest. */
+    internal fun own(source: String): Program = shared.own.getOrPut(source) { Program(source) }
+    /** Changes with every picture that is loaded. */
+    val stamp get() = frame
     var source: Target? = null
         private set
     private val output get() = shared.output
@@ -835,6 +840,14 @@ class Renderer(with: Renderer? = null) {
             draw(listOfNotNull(graded, masked))
         } }
         again(recipe, dither, toSurface)
+    }
+
+    /** Draws the loaded frame through the nodes of a recipe and leaves out its output, so that nothing is cut off at black and white. */
+    internal fun codes(recipe: Recipe, rotation: Int = 0) {
+        if (source == null) return
+        val s = keepingTarget { w, h -> with(Plan(recipe, w, h, rotation, WHOLE, 0)) { run().also { draw(listOf(it)) } } }
+        GL.glUseProgram(shared.same.id); shared.same.set("uTex", 0); texture(0, GL.GL_TEXTURE_2D, s.texture)
+        draw(shared.same, uv(false, s.rotation, s.crop))
     }
 
     /** Draw the picture that [grade] just made into another target, such as the scopes'. Only the output runs again. */

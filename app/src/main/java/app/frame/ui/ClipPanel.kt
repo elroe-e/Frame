@@ -300,8 +300,10 @@ fun easeDialog(a: MainActivity, now: Ease, use: (Ease) -> Unit) {
 /** The keyframes of one setting over the length of a piece. Drag a key to move it, tap an empty place to go there, and double-tap to add a key. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class KeysView(c: Context, private val onChange: (Anim, Boolean) -> Unit, private val onSeek: (Long) -> Unit, private val onPick: () -> Unit) : Control(c) {
+    /** What the curve is of: [at] is the place of its number in a value that has several. */
+    data class Scale(val label: String, val rest: Float, val lo: Float, val hi: Float, val at: Int = 0, val show: (Float) -> String) { override fun equals(other: Any?) = other is Scale && other.label == label && other.at == at; override fun hashCode() = label.hashCode() }
     private var s: Segment? = null
-    private var p = Prop.ZOOM
+    private var p = of(Prop.ZOOM)
     private var anim: Anim? = null
     private var timeUs = 0L
     private var pickedUs: Long? = null
@@ -313,13 +315,15 @@ class KeysView(c: Context, private val onChange: (Anim, Boolean) -> Unit, privat
     private var downX = 0f; private var downY = 0f
     private val path = Path()
 
-    fun set(s: Segment, p: Prop, x: Anim, timeUs: Long) {
+    private fun of(p: Prop) = Scale(p.label, p.rest, p.lo, p.hi, 0, p::show)
+    fun set(s: Segment, p: Prop, x: Anim, timeUs: Long) = set(s, of(p), x, timeUs)
+    fun set(s: Segment, p: Scale, x: Anim, timeUs: Long) {
         if (s == this.s && p == this.p && x == anim && timeUs == this.timeUs) return
         if (s.id != this.s?.id || p != this.p) pickedUs = null
         this.s = s; this.p = p; anim = x; this.timeUs = timeUs
         // The key at the playhead is the one that is meant.
         if (!held) { x.keys.firstOrNull { abs(it.us - s.clock(timeUs)) <= Pose.NEAR }?.let { pickedUs = it.us }
-            val a = x.keys.minOf { it.value[0] }; val b = x.keys.maxOf { it.value[0] }; val room = maxOf((b - a) * .25f, (p.hi - p.lo) * .04f); lo = a - room; hi = b + room }
+            val a = x.keys.minOf { it.value[p.at] }; val b = x.keys.maxOf { it.value[p.at] }; val room = maxOf((b - a) * .25f, (p.hi - p.lo) * .04f); lo = a - room; hi = b + room }
         contentDescription = "Curve of ${p.label}, ${x.keys.size} keyframes"
         invalidate()
     }
@@ -335,15 +339,15 @@ class KeysView(c: Context, private val onChange: (Anim, Boolean) -> Unit, privat
         fill.color = Ui.BG; c.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), 6 * d, 6 * d, fill)
         line.color = Ui.LINE; line.strokeWidth = d; if (p.rest in lo..hi) c.drawLine(side, y(p.rest), width - side, y(p.rest), line)
         path.reset(); val n = 160
-        for (i in 0..n) { val t = s.inUs + s.lengthUs * i / n; val px = x(t); val py = y(a.at(t)[0]); if (i == 0) path.moveTo(px, py) else path.lineTo(px, py) }
+        for (i in 0..n) { val t = s.inUs + s.lengthUs * i / n; val px = x(t); val py = y(a.at(t)[p.at]); if (i == 0) path.moveTo(px, py) else path.lineTo(px, py) }
         c.save(); c.clipRect(0f, 0f, width.toFloat(), height.toFloat())
         line.color = Ui.ACCENT; line.strokeWidth = 2 * d; c.drawPath(path, line)
         line.color = Ui.TEXT; line.strokeWidth = d; x(s.clock(timeUs)).let { if (it in side - 1..width - side + 1) c.drawLine(it, 0f, it, height.toFloat(), line) }
-        for (k in a.keys) { val px = x(k.us); val py = y(k.value[0]); val r = (if (k.us == pickedUs) 8 else 6) * d
+        for (k in a.keys) { val px = x(k.us); val py = y(k.value[p.at]); val r = (if (k.us == pickedUs) 8 else 6) * d
             path.reset(); path.moveTo(px, py - r); path.lineTo(px + r, py); path.lineTo(px, py + r); path.lineTo(px - r, py); path.close()
             fill.color = if (k.us == pickedUs) Ui.TEXT else Ui.ACCENT; c.drawPath(path, fill) }
         c.restore()
-        picked?.let { label(c, p.show(it.value[0]), if (x(it.us) > width / 2) 8 * d else width - 8 * d, 14 * d, Ui.TEXT, if (x(it.us) > width / 2) Paint.Align.LEFT else Paint.Align.RIGHT) }
+        picked?.let { label(c, p.show(it.value[p.at]), if (x(it.us) > width / 2) 8 * d else width - 8 * d, 14 * d, Ui.TEXT, if (x(it.us) > width / 2) Paint.Align.LEFT else Paint.Align.RIGHT) }
     }
 
     private val taps = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
@@ -352,7 +356,7 @@ class KeysView(c: Context, private val onChange: (Anim, Boolean) -> Unit, privat
             val t = clock(e.x).coerceIn(s.inUs, s.outUs - 1); pickedUs = t; onChange(a.with(t, a.at(t)), true); return true
         }
     })
-    private fun near(e: MotionEvent) = anim?.keys?.minByOrNull { kotlin.math.hypot(x(it.us) - e.x, y(it.value[0]) - e.y) }?.takeIf { kotlin.math.hypot(x(it.us) - e.x, y(it.value[0]) - e.y) < 26 * d }
+    private fun near(e: MotionEvent) = anim?.keys?.minByOrNull { kotlin.math.hypot(x(it.us) - e.x, y(it.value[p.at]) - e.y) }?.takeIf { kotlin.math.hypot(x(it.us) - e.x, y(it.value[p.at]) - e.y) < 26 * d }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = s ?: return false
@@ -380,9 +384,9 @@ class KeysView(c: Context, private val onChange: (Anim, Boolean) -> Unit, privat
         // A finger that goes mostly one way moves the key only that way at first.
         val dx = e.x - downX; val dy = e.y - downY
         val t = if (abs(dx) < slop) k.us else (k.us + (clock(e.x) - clock(downX))).coerceIn(maxOf(s.inUs, (a.keys.getOrNull(i - 1)?.us ?: Long.MIN_VALUE / 2) + 2 * Pose.NEAR), minOf(s.outUs - 1, (a.keys.getOrNull(i + 1)?.us ?: Long.MAX_VALUE / 2) - 2 * Pose.NEAR).coerceAtLeast(maxOf(s.inUs, (a.keys.getOrNull(i - 1)?.us ?: Long.MIN_VALUE / 2) + 2 * Pose.NEAR)))
-        val v = if (abs(dy) < slop) k.value[0] else (k.value[0] + value(e.y) - value(downY)).coerceIn(p.lo, p.hi)
+        val v = if (abs(dy) < slop) k.value[p.at] else (k.value[p.at] + value(e.y) - value(downY)).coerceIn(p.lo, p.hi)
         pickedUs = t
-        onChange(Anim((a.keys - k + k.copy(us = t, value = listOf(v))).sortedBy { it.us }), done)
+        onChange(Anim((a.keys - k + k.copy(us = t, value = k.value.mapIndexed { n, o -> if (n == p.at) v else o })).sortedBy { it.us }), done)
     }
 }
 

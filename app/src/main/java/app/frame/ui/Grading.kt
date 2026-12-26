@@ -170,7 +170,7 @@ internal class Grading(private val a: MainActivity) {
     private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu(graphView()) }
     private fun graphView(): View = graph
     private val strength = Slider(a, "Strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> put(nodes.change(node.id) { it.copy(strength = v) }, end) }
-    private val knobs = EffectRows(a, { k -> a.point { x, y -> knob(k.name, listOf(x, y), true) } }, ::knob)
+    private val knobs = EffectRows(a, { k -> a.point { x, y -> knob(k.name, listOf(x, y), true) } }, null, ::knob)
     private fun knob(name: String, v: List<Float>, done: Boolean) = put(nodes.change(node.id) { it.used(name, v, timeUs, canKey && it.keys.isNotEmpty()) }, done)
     private val head = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     private val rows = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }

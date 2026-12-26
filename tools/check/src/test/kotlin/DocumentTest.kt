@@ -101,8 +101,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(18, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 19)) }
+        val j = d.toJson(); assertEquals(19, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 20)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -232,6 +232,24 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-16.json")!!.readText())); check(d, "0.12"); val t = d.timeline
         assertEquals(1, t.video.count { it.caps != null }); assertNotNull(t["ti"]!!.title); assertEquals(Way.WIPE, t.items.first { it.intro != null }.intro!!.way)
         assertTrue(d.timelines.all { x -> x.main.plain && x.buses.isEmpty() && x.lanes.all { it.strip.plain && it.bus == null } && x.items.all { it.sound == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun opensVersion015Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-18.json")!!.readText())); check(d, "0.15")
+        val s = d.timeline.items.single { it.effects.isNotEmpty() }; assertEquals(listOf("Blur", "Film grain"), s.effects.map { it.use!!.type }); assertEquals(Decor(.2f, .01f, 0xff8800, .5f), s.decor)
+        assertTrue(d.timelines.all { t -> t.items.all { it.comp == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A composite is kept, cut and copied with its piece, its movements stay, and nothing under it is taken for hidden. */
+    @Test fun compositesBelongToTheirPiece() {
+        val c = app.frame.comp.Comp.plain().add(app.frame.comp.Tile.of("3", app.frame.comp.Kind.TRACK).copy(track = 77), "1").add(app.frame.comp.Tile.of("4", app.frame.comp.Kind.MOVE).keyed("size", 500_000), "1")
+        val d = start.withTimeline(start.timeline.change("s0") { it.copy(comp = c) }); check(d, "composite"); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); assertTrue(77 in d.tracks())
+        assertTrue(start.covers(start.timeline["s0"]!!)); assertFalse("what is keyed lets through what lies below", d.covers(d.timeline["s0"]!!)); assertTrue(d.withTimeline(d.timeline.change("s0") { it.copy(comp = c.copy(on = false)) }).let { it.covers(it.timeline["s0"]!!) })
+        val s = d.timeline["s0"]!!; val k = d.timeline.cut(d.timeline.rate.snap(s.startUs + 1_000_000)); assertTrue(k.video[0].items.take(2).all { it.comp == c })
+        // In a compound clip each track goes into the composite by itself, also one that is covered.
+        val under = d.timeline.video[0].items[0]; val two = d.withTimeline(d.timeline.addLane(Kind.VIDEO, "vv").let { t -> t.copy(lanes = t.lanes.map { l -> if (l.id == "vv") l.copy(items = listOf(under.copy(id = "top", comp = null, link = null))) else l }) })
+        val all = two.compound(setOf(under.id, "top"), "in", "Two", "piece"); fun inside(x: Document) = x.sheets().single { it.s.id == "piece" }.inside.map { it.row to it.hides(under.startUs + 1000) }
+        assertEquals(listOf(0 to false, 1 to true), inside(all).map { it }); assertEquals(listOf(0 to false, 1 to false), inside(all.withTimeline(all.timeline.change("piece") { it.copy(comp = app.frame.comp.Comp.layers(listOf(0, 1))) })))
     }
 
     @Test fun opensVersion014Projects() {

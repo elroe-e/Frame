@@ -88,6 +88,7 @@ class Sheet(
     /** Where it starts and ends on its own timeline, without transitions and also where only a part of it is seen. Its text moves by that. */
     val ownFrom: Long, val ownTo: Long,
     val intro: Turning?, val outro: Turning?, /** Its text, if it is a title or a subtitle. */ val title: Title?,
+    /** The number of its video track. */ val row: Int = 0,
 ) {
     val canvas get() = t.width to t.height
     /** The size of its picture. What Frame draws itself is as large as the frame it is in. */
@@ -111,15 +112,15 @@ class Sheet(
 /** Everything that can be seen of a timeline, from the bottom up, with compound clips opened. */
 fun Document.sheets(t: Timeline = timeline): List<Sheet> = sheets(t, 0, Long.MIN_VALUE, Long.MAX_VALUE, "", emptyList(), setOf(t.id))
 
-private fun Document.sheets(t: Timeline, later: Long, from: Long, to: Long, name: String, over: List<Pair<List<Node>, Long>>, open: Set<String>): List<Sheet> =
+private fun Document.sheets(t: Timeline, later: Long, from: Long, to: Long, name: String, over: List<Pair<List<Node>, Long>>, open: Set<String>, /** Whether a composite needs every track by itself, also what others hide. */ apart: Boolean = false): List<Sheet> =
     t.video.filter { it.on }.flatMap { l -> met(t, l).map { l to it } }.mapNotNull { (l, z) ->
         val o = z.s; val m = get(o.media)!!
         val s = o.within(later, from, to, name) ?: return@mapNotNull null
         val x = s.line?.let { id -> timelines.first { it.id == id }.takeIf { id !in open } ?: return@mapNotNull null }
-        val inside = if (x == null) emptyList() else sheets(x.reaching(s).copy(color = t.color), s.startUs - s.inUs, s.startUs, s.endUs, "${s.id}>", (if (t.nodes.isEmpty()) emptyList() else listOf(t.nodes to later)) + over, open + x.id)
+        val inside = if (x == null) emptyList() else sheets(x.reaching(s).copy(color = t.color), s.startUs - s.inUs, s.startUs, s.endUs, "${s.id}>", (if (t.nodes.isEmpty()) emptyList() else listOf(t.nodes to later)) + over, open + x.id, s.comp?.on == true)
         // A picture that fills the frame does so with its neighbour in a transition too.
         fun Turning.seen() = later(later, name).copy(tight = l.items.firstOrNull { it.id == partner }?.let { p -> !p.finished && !o.finished && fills(p, get(p.media)!!, t) && fills(o, m, t) } == true)
-        Sheet(s, m, t, later, inside, over, fills(s, m, t), z.ownFrom + later, z.ownTo + later, z.intro?.seen(), z.outro?.seen(), l.lettered(o))
+        Sheet(s, m, t, later, inside, over, !apart && fills(s, m, t), z.ownFrom + later, z.ownTo + later, z.intro?.seen(), z.outro?.seen(), l.lettered(o), t.video.indexOf(l))
     }
 
 /** With its first and last pieces drawn out to where a transition of the compound clip [s] looks beyond them. */
@@ -155,7 +156,7 @@ fun List<Sheet>.seen(us: Long): List<Sheet> { val l = filter { us >= it.s.startU
 
 /** Whether a piece fills the frame and lets nothing through. */
 private fun fills(s: Segment, m: Media, t: Timeline): Boolean {
-    if (s.opacity < 1f || !s.pose.plain || s.decor != null || s.blend != Blend.NORMAL || s.titled || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
+    if (s.comp?.on == true || s.opacity < 1f || !s.pose.plain || s.decor != null || s.blend != Blend.NORMAL || s.titled || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
     if (s.media == Made.PAINT) return true
     val (w, h) = m.shape
     return s.fill || kotlin.math.abs(w.toDouble() * t.height / h / t.width - 1) < .002

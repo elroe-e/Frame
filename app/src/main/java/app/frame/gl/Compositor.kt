@@ -5,7 +5,12 @@ import app.frame.Blend
 import app.frame.Posed
 import app.frame.Turning
 import app.frame.Way
+import app.frame.color.Footage
 import app.frame.color.Hdr
+import app.frame.color.Levels
+import app.frame.color.Log
+import app.frame.comp.Feed
+import app.frame.comp.Scene
 import app.frame.text.Letters
 import app.frame.color.Recipe
 import app.frame.motion.Warp
@@ -29,13 +34,22 @@ class Picture(
     val letters: Letters? = null, val us: Long = 0,
     /** The transition that it is in at that moment. */
     val turning: Turning? = null,
+    /** What is made of it before it is graded, see [app.frame.comp.Comp]. */
+    val scene: Scene? = null,
+    /** The track that it is on, and its file with the moment of it that is shown, for the composite around it. */
+    val row: Int = 0, val of: Pair<String, Long>? = null,
 ) {
-    private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i, letters, us, turning)
+    private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i, letters, us, turning, scene, row, of)
+    fun graded(r: Recipe) = with(r, inside)
+    /** The same picture once the composite was made and is loaded in its own engine. */
+    fun composed(): Picture { val c = scene!!.composer
+        c.after.mattes = renderer.mattes; c.after.spots = renderer.spots
+        return Picture(c.after, recipe.copy(footage = Footage(recipe.footage.log, Levels.AS_IS)), 0, width, height, fill, opacity, blend, matte, warp, pose, adjusts, null, null, us, turning, null, row, of) }
     /** The same picture on a screen that shows HDR, or one that does not. */
     fun seenOn(hdr: Boolean): Picture = with(recipe.seenOn(hdr), inside?.let { l -> l.map { it.seenOn(hdr) }.let { n -> if (n.indices.all { n[it] === l[it] }) l else n } })
     val shadow get() = (pose?.decor?.shadow ?: 0f) > 0
     /** Whether it needs the others before it can be drawn. */
-    val made get() = shadow || adjusts || inside != null || letters != null || turning != null
+    val made get() = scene != null || shadow || adjusts || inside != null || letters != null || turning != null
 }
 
 /** What helps to judge a picture while working on it: [bands] of [Exposure] in place of its colors, and stripes from the level [zebra] on. */
@@ -167,6 +181,7 @@ class Compositor {
         if (p.opacity <= 0f) return
         // How much of each place is there, when it is made of others.
         var there: Target? = null; var mine = true
+        if (p.scene != null) return composed(p, top, under, canvas, chain)
         if (p.adjusts) p.renderer.load(under)
         else if (p.inside != null || p.letters != null) {
             // About as large as it will be seen, in steps, and never larger than it is. Text can be as large as it likes, up to what chips can hold.
@@ -176,9 +191,15 @@ class Compositor {
             val t = if (p.letters != null) p.renderer.letters(p.letters.key(p.us, tw, th), tw, th) { p.letters.draw(p.us, tw, th) }.also { mine = false } else stack(p.inside!!, p.width to p.height, tw, th, 0f, chain)
             p.renderer.load(t); there = t
         }
+        put(p, top, under, canvas, chain, there)
+        if (mine) there?.let(::give)
+    }
+
+    /** Grades a picture into the frame [top]. */
+    private fun put(p: Picture, top: Target, under: Target, canvas: Pair<Int, Int>, chain: Int, there: Target?) {
+        val w = top.width; val h = top.height
         top.bind()
         part(p, canvas, Box(0f, 0f, w.toFloat(), h.toFloat()), 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false, there) }
-        if (mine) there?.let(::give)
         if (p.shadow) shade(top, p)
         if (p.turning != null && p.opacity < 1) {
             top.bind()
@@ -186,6 +207,28 @@ class Compositor {
             GL.glUseProgram(veil.id); GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, under.texture); veil.set("uTex", 0)
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3); GL.glDisable(BLENDS)
         }
+    }
+
+    /** Makes the composite of a picture and grades what comes out of it. */
+    private fun composed(p: Picture, top: Target, under: Target, canvas: Pair<Int, Int>, chain: Int) {
+        val c = p.scene!!; val x = c.composer; val size = p.width to p.height; val seen = p.recipe.seen
+        val wide = top.width * place(size, canvas, p.fill).w * (p.pose?.zoom ?: 1f)
+        val k = (kotlin.math.ceil(wide / p.width * 8 - .05) / 8).coerceIn(.125, 1.0); val w = maxOf(2, Math.round(p.width * k).toInt()); val h = maxOf(2, Math.round(p.height * k).toInt())
+        val shape = p.width / p.height.toDouble()
+        val feeds = if (p.inside == null) listOfNotNull(p.of?.let { (m, us) -> Feed(-1, m, us, shape) }) else p.inside.mapNotNull { i -> i.of?.let { (m, us) ->
+            Feed(i.row, m, us, i.width / i.height.toDouble(), lies(i.width to i.height, size, i.fill, i.pose)) } }
+        val t = x.run(c, w, h, feeds) { row ->
+            // The picture of a file only changes with its frame. The others are made again every time.
+            if (p.inside == null && p.letters == null && !p.adjusts) listOf(p.renderer, p.renderer.stamp, seen) to { to: Target -> x.home(p.renderer, seen, p.rotation, to) }
+            else (if (p.letters != null) p.letters.key(p.us, w, h) else Any()) to { to: Target ->
+                if (p.adjusts) x.home(under, seen.log, to)
+                else if (p.letters != null) x.home(p.renderer.letters(p.letters.key(p.us, w, h), w, h) { p.letters.draw(p.us, w, h) }, Log.REC709_SCREEN, to)
+                else { val s = stack(p.inside!!.filter { row < 0 || it.row == row }, size, w, h, 0f, chain); x.home(s, seen.log, to); give(s) }
+            }
+        }
+        if (c.alpha) { x.after.load(t); return put(p.composed().graded(Recipe(emptyList(), Footage(Log.SLOG3_CINE, Levels.AS_IS), app.frame.color.Output(app.frame.color.Look.LOG))), top, under, canvas, chain, t) }
+        val out = x.away(t, seen.log); x.after.load(out)
+        put(p.composed(), top, under, canvas, chain, out); x.back(out)
     }
 
     /** Puts a shadow behind the picture in [top]. */
@@ -330,6 +373,11 @@ class Compositor {
 
     companion object {
         private const val BLENDS = 0x0BE2; private const val SOURCE_ALPHA = 0x0302; private const val CONSTANT = 0x8003
+        /** From heights of a [picture] inside of a frame to heights of that frame. */
+        fun lies(picture: Pair<Int, Int>, frame: Pair<Int, Int>, fill: Boolean, pose: Posed?): Warp {
+            fun wide(a: Double) = Warp(doubleArrayOf(a, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+            return wide(frame.first / frame.second.toDouble()) * (pose ?: Posed.REST).forth(place(picture, frame, fill), frame) * wide(picture.first / picture.second.toDouble()).inverse()
+        }
         /** Where a picture lies in the timeline's frame, both from 0 to 1: as large as it fits, or with [fill] as small as it covers. */
         fun place(picture: Pair<Int, Int>, canvas: Pair<Int, Int>, fill: Boolean): Box {
             val kx = canvas.first.toFloat() / picture.first; val ky = canvas.second.toFloat() / picture.second

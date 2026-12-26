@@ -32,38 +32,54 @@ private fun Int.floats() = listOf(16, 8, 0).map { (this shr it and 255) / 255f }
 private fun List<Float>.color() = fold(0) { c, v -> c shl 8 or (v * 255).roundToInt().coerceIn(0, 255) }
 
 /** The settings of one effect. [onPoint] is there where a place can be tapped in the picture. */
-internal class EffectRows(private val a: MainActivity, private val onPoint: ((Knob) -> Unit)?, private val put: (String, List<Float>, Boolean) -> Unit) {
+internal class EffectRows(private val a: MainActivity, private val onPoint: ((Knob) -> Unit)?, /** Where every setting has keyframes of its own. */ private val keys: Keys? = null, private val put: (String, List<Float>, Boolean) -> Unit) {
+    interface Keys {
+        /** What the button for a keyframe shows: nothing there, keyframes elsewhere, or one at the playhead. */
+        fun at(knob: Knob): Int
+        fun press(knob: Knob, view: View)
+    }
     val view = column(a)
-    private var type: EffectType? = null
+    private var type: Any? = null
+    private val dots = ArrayList<Pair<TextView, Knob>>()
     private var now: Map<String, List<Float>> = emptyMap()
     private val sliders = ArrayList<Triple<Slider, Knob, Int>>()
     private var chosen: Any? = null
 
     private fun words(k: Knob, v: Float) = if (k.to >= 45) "%.0f°".format(v) else if (k.to <= 3 && k.from >= -3) (if (k.from < 0) "%+.0f%%" else "%.0f%%").format(v * 100) else "%.1f".format(v)
 
-    fun fill(t: EffectType?, v: Map<String, List<Float>>) {
-        now = t?.knobs?.associate { it.name to t.values(v, it) } ?: emptyMap()
-        val fixed = t?.knobs?.filter { it.kind == Knob.Kind.SWITCH || it.kind == Knob.Kind.CHOICE || it.kind == Knob.Kind.COLOR }?.map { now[it.name] }
-        if (t !== type || fixed != chosen) build(t)
+    fun fill(t: EffectType?, v: Map<String, List<Float>>) = fill(t, t?.knobs ?: emptyList(), t?.says ?: "", v)
+    /** The settings [knobs] of something else, [t]. */
+    fun fill(t: Any?, knobs: List<Knob>, says: String, v: Map<String, List<Float>>) {
+        now = knobs.associate { k -> k.name to (v[k.name]?.takeIf { it.size == k.kind.size } ?: k.start) }
+        val fixed = knobs.filter { it.kind == Knob.Kind.SWITCH || it.kind == Knob.Kind.CHOICE || it.kind == Knob.Kind.COLOR }.map { now[it.name] }
+        if (t != type || fixed != chosen) build(t, knobs, says)
         type = t; chosen = fixed
         for ((s, k, i) in sliders) now.getValue(k.name)[i].let { if (s.value != it) s.value = it }
+        for ((d, k) in dots) { val x = keys!!.at(k); val c = if (x == 2) "◆" else "◇"; if (d.text.toString() != c) { d.text = c; d.contentDescription = if (x == 2) "Keyframe of ${k.label}, here" else "Keyframe for ${k.label}" }; d.setTextColor(if (x > 0) Ui.ACCENT else Ui.TEXT) }
     }
 
-    private fun build(t: EffectType?) {
-        view.removeAllViews(); sliders.clear(); if (t == null) return
+    private fun build(t: Any?, knobs: List<Knob>, says: String) {
+        view.removeAllViews(); sliders.clear(); dots.clear(); if (t == null) return
+        val whole = view
+        /** Puts the button for a keyframe beside a setting. */
+        fun beside(k: Knob, v: View) {
+            if (keys == null) { whole.addView(v, MATCH_PARENT, WRAP_CONTENT); return }
+            val b = a.button("◇") { keys.press(k, it) }.apply { textSize = 13f; minimumHeight = 0; minimumWidth = 0; setPadding(0, 0, 0, 0); contentDescription = "Keyframe for ${k.label}" }; dots += b to k
+            whole.addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(b, LinearLayout.LayoutParams(a.dp(38), a.dp(34)).apply { marginEnd = a.dp(10) }) }, MATCH_PARENT, WRAP_CONTENT)
+        }
         fun slider(k: Knob, name: String, i: Int) = Slider(a, name, k.from, k.to, k.start[i], { words(k, it) }) { x, end -> put(k.name, now.getValue(k.name).mapIndexed { n, o -> if (n == i) x else o }, end) }
-            .also { sliders += Triple(it, k, i); view.addView(it, MATCH_PARENT, WRAP_CONTENT) }
-        fun row() = column(a).apply { setPadding(a.dp(10), 0, a.dp(10), 0) }.also { view.addView(it, MATCH_PARENT, WRAP_CONTENT) }
-        for (k in t.knobs) when (k.kind) {
+            .also { sliders += Triple(it, k, i); if (i == 0) beside(k, it) else view.addView(it, MATCH_PARENT, WRAP_CONTENT) }
+        fun row(k: Knob? = null) = column(a).apply { setPadding(a.dp(10), 0, a.dp(10), 0) }.also { if (k == null) view.addView(it, MATCH_PARENT, WRAP_CONTENT) else beside(k, it) }
+        for (k in knobs) when (k.kind) {
             Knob.Kind.NUMBER -> slider(k, k.label, 0)
             Knob.Kind.POINT -> { slider(k, "${k.label}, across", 0); slider(k, "${k.label}, down", 1); if (onPoint != null) a.options(listOf(Triple("${k.label}: tap it in the picture", false) { onPoint.invoke(k) }), row(), 1) }
             Knob.Kind.SWITCH -> { val on = now.getValue(k.name)[0] > .5f; a.options(listOf(Triple("${k.label}: ${if (on) "on" else "off"}", on) { put(k.name, listOf(if (on) 0f else 1f), true) }), row(), 1) }
             Knob.Kind.CHOICE -> { view.addView(a.words(k.label, 12f, Ui.DIM).apply { setPadding(a.dp(16), a.dp(6), a.dp(16), 0) }); val at = now.getValue(k.name)[0].roundToInt()
                 a.options(k.names.mapIndexed { i, n -> Triple(n, i == at) { put(k.name, listOf(i.toFloat()), true) } }, row(), if (k.names.maxOf { it.length } > 9) 2 else minOf(4, k.names.size)) }
-            Knob.Kind.COLOR -> { val c = now.getValue(k.name); row().addView(a.button("${k.label}  #%06X".format(c.color())) { colorDialog(a, k.label, c.color()) { v, done -> put(k.name, v.floats(), done) } }.apply {
+            Knob.Kind.COLOR -> { val c = now.getValue(k.name); row(k).addView(a.button("${k.label}  #%06X".format(c.color())) { colorDialog(a, k.label, c.color()) { v, done -> put(k.name, v.floats(), done) } }.apply {
                 textSize = 13f; background = a.shape(c.color() or 0xFF000000.toInt()); setTextColor(if (c[0] * .3f + c[1] * .6f + c[2] * .1f > .5f) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()) }, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(40)).apply { setMargins(a.dp(3), a.dp(4), a.dp(3), a.dp(4)) }) }
         }
-        view.addView(a.words(t.says, 12f, Ui.DIM).apply { setPadding(a.dp(16), a.dp(6), a.dp(16), a.dp(6)) })
+        if (says.isNotEmpty()) view.addView(a.words(says, 12f, Ui.DIM).apply { setPadding(a.dp(16), a.dp(6), a.dp(16), a.dp(6)) })
     }
 }
 
@@ -137,7 +153,7 @@ internal class EffectsPanel(private val a: MainActivity) {
         if (n.keys.isNotEmpty() && (a.playing || a.posUs != us)) a.seekTo(us)
         put(list.map { if (it.id == n.id) f(it) else it }, done) }
 
-    private val rows = EffectRows(a, null) { name, v, done -> edit(done) { it.used(name, v, file) } }
+    private val rows = EffectRows(a, null, null) { name, v, done -> edit(done) { it.used(name, v, file) } }
     private val strength = Slider(a, "Strength of the effect", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> edit(end) { it.copy(strength = v) } }
     private fun small(s: String, name: String, f: () -> Unit) = a.button(s) { f() }.apply { textSize = 13f; minimumHeight = 0; minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0); contentDescription = name }
     private val name = a.words("", 13f)

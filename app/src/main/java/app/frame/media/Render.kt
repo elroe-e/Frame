@@ -26,6 +26,8 @@ import app.frame.Made
 import app.frame.color.Cube
 import app.frame.color.Master
 import app.frame.color.Node
+import app.frame.comp.Composer
+import app.frame.comp.Scene
 import app.frame.gl.Box
 import app.frame.gl.Compositor
 import app.frame.gl.GlContext
@@ -110,6 +112,7 @@ class Drawing(private val shelf: Sources, d: Document, private val order: Order,
     // Engines are used again by later pieces, because each one holds a lot of graphics memory.
     private val spare = arrayListOf(first)
     private val reels = LinkedHashMap<String, Run>()
+    private val composers = HashMap<Sheet, Composer>()
     private val made = HashMap<Sheet, Renderer>(); private val texts = HashMap<Sheet, Letters>()
     private val steady = HashMap<String, java.util.Optional<Steadied>>()
     private var written = ""
@@ -120,6 +123,10 @@ class Drawing(private val shelf: Sources, d: Document, private val order: Order,
         if (order.clip) l.flatMap { it.leaves(t) }.lastOrNull()?.m?.name else null, if (order.time) frameTime(t, line.rate) else null).joinToString("   ").replace('<', ' ').replace('>', ' ')
     private fun Sheet.leaves(t: Long): List<Sheet> = if (s.line != null) inside.seen(t).flatMap { it.leaves(t) } else if (s.made) emptyList() else listOf(this)
 
+    /** The composite of a piece at a time. [shown] is the time in the file of the frame that is there. */
+    private fun scene(x: Sheet, t: Long): Scene? { val c = x.s.comp?.takeIf { it.on } ?: return null
+        return Scene(c, composers.getOrPut(x) { Composer(first).also { it.keep = 2 } }, x.s.mediaTime(t), (1e6 / x.t.rate.fps).toLong(), t, x.ownFrom, x.ownTo, x.shape, shelf::motion) }
+
     private fun picture(x: Sheet, t: Long): Picture {
         val s = x.s; val m = x.m; val (wide, high) = x.shape
         val cube = { name: String -> shelf.cube(name) ?: throw IOException("The LUT \"$name\" is missing.") }
@@ -127,18 +134,19 @@ class Drawing(private val shelf: Sources, d: Document, private val order: Order,
             val r = made.getOrPut(x, ::engine)
             s.paint?.let { r.load(it, wide, high) }
             return Picture(r, x.recipe(t, shelf::motion, s.mediaTime(t), kind, cube), 0, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, pose = s.posed(t), adjusts = s.adjusted, inside = if (s.line == null) null else x.inside.seen(t).map { picture(it, t) },
-                letters = x.title?.let { w -> texts.getOrPut(x) { Letters(x.canvas, w, x.ownFrom, x.ownTo) } }, us = t, turning = x.turning(t))
+                letters = x.title?.let { w -> texts.getOrPut(x) { Letters(x.canvas, w, x.ownFrom, x.ownTo) } }, us = t, turning = x.turning(t), scene = scene(x, t), row = x.row)
         }
         // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
         val reel = reels.getOrPut(s.id) { Run(shelf, s, m, engine()) }
         reel.show(t)
-        return Picture(reel.r, x.recipe(t, shelf::motion, reel.shown, kind, cube), m.info!!.rotation, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(shelf.steadied(s, m)) }.orElse(null)?.at(reel.shown), pose = s.posed(t), us = t, turning = x.turning(t))
+        return Picture(reel.r, x.recipe(t, shelf::motion, reel.shown, kind, cube), m.info!!.rotation, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(shelf.steadied(s, m)) }.orElse(null)?.at(reel.shown), pose = s.posed(t), us = t, turning = x.turning(t), scene = scene(x, t), row = x.row, of = m.id to reel.shown)
     }
     private val Segment.adjusted get() = media == Made.ADJUST
 
     /** Draws the moment at [t] once [bind] has set where to. Times only go forwards. */
     fun draw(t: Long, dither: Float, toSurface: Boolean, bind: () -> Unit) {
         reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
+        composers.keys.filter { it.s.endUs <= t }.forEach { composers.remove(it)!!.release() }
         made.keys.filter { it.s.endUs <= t }.forEach { spare += made.remove(it)!!; texts.remove(it) }
         val l = sheets.seen(t)
         if (stamped) l.lastOrNull { it.s.id == STAMP }?.let { x ->
