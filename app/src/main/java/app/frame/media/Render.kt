@@ -332,7 +332,7 @@ private fun one(c: Context, project: Project, d: Document, o: Order, name: Strin
                     if (chip) make(ChipMaker(fd.fileDescriptor, w, h, rate, o.bits(w, h, rate.fps), audio, kind, t.color.peak, f, o.deep || kind.hdr))
                     else {
                         val moving = if (f == Format.PRORES) Moving(f.codec, w, h, rate, AV_PIX_FMT_YUV422P10LE, kind, profile = o.prores, options = mapOf("vendor" to "fram"))
-                            else Moving(f.codec, w, h, rate, AV_PIX_FMT_YUV420P10LE, kind, o.bits(w, h, rate.fps), options = mapOf("preset" to "10"))
+                            else Moving(f.codec, w, h, rate, AV_PIX_FMT_YUV420P10LE, kind, o.bits(w, h, rate.fps), options = av1(w, h, android.app.ActivityManager.MemoryInfo().also { c.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it) }.availMem))
                         val m = if (heard) mix() else null
                         make(DeskMaker(w, h, rate, FfmpegOut(fd.fd, if (f == Format.PRORES) "mov" else "mp4", moving, if (heard) Sounding(if (f == Format.PRORES) "pcm_s24le" else "aac", if (f == Format.PRORES) 0 else 320_000) else null), m))
                         loud = m?.loudness

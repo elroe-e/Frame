@@ -36,7 +36,7 @@ class DeliverTest {
     @Test fun videoFilesKeepColorsLengthAndSound() {
         for ((name, by) in listOf("prores_ks" to 6, "libsvtav1" to 14)) for (kind in listOf(Master.SDR, Master.HDR10)) {
             val pro = name == "prores_ks"
-            val f = moving("$name-$kind.${if (pro) "mov" else "mp4"}", if (pro) "mov" else "mp4", if (pro) Moving(name, W, H, Rate(25), AV_PIX_FMT_YUV422P10LE, kind, profile = 3) else Moving(name, W, H, Rate(25), AV_PIX_FMT_YUV420P10LE, kind, 4_000_000, options = mapOf("preset" to "10")), Sounding(if (pro) "pcm_s24le" else "aac", if (pro) 0 else 320_000))
+            val f = moving("$name-$kind.${if (pro) "mov" else "mp4"}", if (pro) "mov" else "mp4", if (pro) Moving(name, W, H, Rate(25), AV_PIX_FMT_YUV422P10LE, kind, profile = 3) else Moving(name, W, H, Rate(25), AV_PIX_FMT_YUV420P10LE, kind, 4_000_000, options = av1(W, H, 8_000_000_000)), Sounding(if (pro) "pcm_s24le" else "aac", if (pro) 0 else 320_000))
             val says = probe(f, "stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space,color_range,nb_frames,duration"); assertTrue(says, "nb_frames=50" in says)
             assertTrue(says, (if (kind.hdr) listOf("color_space=bt2020nc", "color_transfer=smpte2084", "color_primaries=bt2020") else listOf("color_space=bt709", "color_transfer=bt709", "color_primaries=bt709")).all { it in says })
             Regex("duration=([0-9.]+)").findAll(says).forEach { assertEquals(2.0, it.groupValues[1].toDouble(), .03) }
@@ -50,6 +50,14 @@ class DeliverTest {
     private fun heard(f: File, late: Int, by: Double, sec: Int = 2) {
         val b = java.nio.ByteBuffer.wrap(run("ffmpeg", "-v", "error", "-i", f.path, "-f", "f32le", "-ac", "2", "-ar", "48000", "-")).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer(); val n = b.remaining() / 2
         assertEquals("$f", (sec * RATE).toDouble(), n.toDouble(), 1100.0); val t = tone(n, 0); var far = 0f; for (i in 4000 until (sec * RATE - 4000) * 2) far = max(far, abs(b[i + late * 2] - t[i])); assertTrue("$f is off by $far", far < by)
+    }
+    /** The encoder's own settings need 3.7 GB for this, which no phone gives an app for long. */
+    @Test fun av1In4KFitsIntoMemory() {
+        fun held() = File("/proc/self/status").readLines().first { it.startsWith("VmRSS") }.filter { it.isDigit() }.toLong() / 1000
+        val w = 3840; val h = 2160; val p = BytePointer(w * h * 4L); val b = p.asByteBuffer().asIntBuffer(); val r = java.util.Random(1); val before = held(); var most = 0L
+        written("large.mp4") { fd -> FfmpegOut(fd, "mp4", Moving("libsvtav1", w, h, Rate(24), AV_PIX_FMT_YUV420P10LE, Master.SDR, 60_000_000, options = av1(w, h, 4_000_000_000)), null).use { o ->
+            repeat(50) { n -> for (y in 0 until h step 2) { val k = r.nextInt(4096); for (x in 0 until w step 64) b.put(y * w + x, (x + n * 8 + k) and 0x3fffffff) }; o.picture(p); most = max(most, held()) }; o.finish(); most = max(most, held()) } }
+        p.deallocate(); assertTrue("AV1 took ${most - before} MB", most - before < 1900)
     }
     @Test fun soundFiles() {
         for ((codec, box, by) in listOf(Triple("flac", "flac", 1e-6), Triple("aac", "ipod", .02))) heard(written("sound.$box") { fd -> FfmpegOut(fd, box, null, Sounding(codec, if (codec == "aac") 320_000 else 0)).use { o -> var at = 0; while (at < 2 * RATE) { val k = min(1000, 2 * RATE - at); o.sound(tone(k, at), k); at += k }; o.finish() } }, 0, by)

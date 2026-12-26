@@ -213,6 +213,9 @@ class Project private constructor(private val dir: File, private val app: Contex
 
     companion object {
         private var one: Project? = null
+        // FFmpeg's wrapper gives up with an OutOfMemoryError when the whole app holds more than four times the size of
+        // Java's memory, 2 GB on most phones. Encoders alone may need that, and Android looks after the real limit.
+        init { System.setProperty("org.bytedeco.javacpp.maxPhysicalBytes", "0") }
         @Synchronized fun get(c: Context) = one ?: Project(File(c.applicationContext.filesDir, "project").apply { mkdirs() }, c.applicationContext).also { one = it }
 
         fun sound(open: () -> ParcelFileDescriptor): FfmpegAudio {

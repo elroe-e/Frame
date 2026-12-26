@@ -34,6 +34,13 @@ private fun Int.check(what: String): Int {
 class Moving(val codec: String, val width: Int, val height: Int, val rate: Rate, val format: Int, val kind: Master, val bitrate: Long = 0, val profile: Int = -1, val options: Map<String, String> = emptyMap())
 class Sounding(val codec: String, val bitrate: Long = 0)
 
+/**
+ * How AV1 is made on the processor, with [free] bytes of memory left. As it comes, the encoder keeps so many pictures
+ * that 4K takes 3.7 GB. Without looking ahead and with shorter groups it takes 2.4 GB, or 1.5 GB with fewer pictures
+ * at once, and files of the same quality are no larger.
+ */
+fun av1(w: Int, h: Int, free: Long) = mapOf("preset" to "10", "svtav1-params" to "lp=${if (w.toLong() * h > 1920 * 1200 && free < 5_000_000_000) 2 else 4}:lookahead=0:hierarchical-levels=3")
+
 /** Writes a file with FFmpeg's encoders into the open descriptor [fd]: ProRes, AV1 on the processor, and files that hold only sound. */
 class FfmpegOut(fd: Int, container: String, private val moving: Moving?, sounding: Sounding?) : Closeable {
     private inner class Line(name: String, set: (AVCodecContext) -> Unit, options: Map<String, String>) {

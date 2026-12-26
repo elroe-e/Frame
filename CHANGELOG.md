@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.15.1
+- AV1 files in 4K no longer stop with "The phone ran out of memory". The encoder kept so many pictures that it needed more than 3.5 GB, and Frame stopped itself at 2 GB. It now needs about 1.5 to 2.4 GB in 4K, and files of the same quality are no larger.
+
 ## 0.15
 - 37 effects that run on the graphics chip. Blur: even, box, motion, spin, zoom, lens, tilt and shift. Light: glow, rays, star points, halation, lens flare, vignette. Film: grain, wear, old film, video tape. Lens: distortion and color fringes, both ways. Repair: less noise, less noise over time, less flicker, dead pixels, patch, smooth skin, sharper edges, soft clip. Hide: mosaic. Warp: ripple, waves, twirl, bulge, mirror and kaleidoscope. Style: posterize, edges, emboss, newspaper.
 - On clips: the Effects tab of the Edit page puts up to 12 on a clip, one after the other, with an order, a switch and a strength for each. On an adjustment clip they work on everything below it. Effects can be copied to another clip.
