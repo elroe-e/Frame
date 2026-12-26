@@ -72,8 +72,8 @@ class Survey(media: String, val piece: String, val fromUs: Long, val toUs: Long)
 class Fetch : Job("")
 class AddFolder(val tree: String) : Job("")
 class CopyCard(val from: String, val to: String) : Job("")
-/** [side] is the shorter side of the finished video. */
-class Export(val side: Int, val kind: app.frame.color.Master = app.frame.color.Master.SDR, /** Whether subtitles go into the picture, and into a file of their own. */ val burn: Boolean = true, val asFile: Boolean = false) : Job("")
+/** Makes the files of an order in the queue. */
+class Export(val task: Task) : Job("")
 
 /** Slow work, one job at a time, that carries on when the app is in the background. */
 object Jobs {
@@ -84,6 +84,8 @@ object Jobs {
     @Volatile var onChange: () -> Unit = {}
     /** The last export's result, shown once. */
     @Volatile var message: String? = null
+    /** The order that the message is about, if its files are ready. */
+    @Volatile var finished: Task? = null
 
     /** The service is at work or about to be, so new jobs only have to join the queue. */
     private var running = false
@@ -244,7 +246,7 @@ class JobService : Service() {
                 if ((p * 100).toInt() != shown) {
                     shown = (p * 100).toInt()
                     notes.notify(1, note(when (j) {
-                        is Export -> "Exporting"
+                        is Export -> "Exporting ${j.task.name}"
                         is CopyCard -> "Copying the card"
                         is AddFolder -> "Looking through the folder"
                         is Sync -> "Matching sound"
@@ -275,10 +277,9 @@ class JobService : Service() {
                     is Fetch -> app.frame.ai.Subjects.model?.let { m -> m.fetch(this) { n -> progress(n.toFloat() / m.bytes); true } }
                     is AddFolder -> Jobs.message = addFolder(this, project, Uri.parse(j.tree))
                     is CopyCard -> Jobs.message = copy(this, Uri.parse(j.from), Uri.parse(j.to), progress)
-                    is Export -> Jobs.message = export(this, project, j, progress)
+                    is Export -> deliver(this, project, j.task, progress)
                 }
             } catch (e: CancellationException) {
-                if (j is Export) Jobs.message = "Export cancelled."
                 if (j is CopyCard) Jobs.message = "Copying stopped. The copy is not complete, so do not erase the card."
             } catch (e: Throwable) {
                 android.util.Log.e("Frame", "job failed", e)
@@ -287,7 +288,7 @@ class JobService : Service() {
                     // A new file that cannot be read goes again. A clip that was fine before stays: its card may just be out.
                     is Read -> { project.amendMedia(clip!!.id) { if (it.info == null) it.copy(error = why) else it }; Jobs.failed(j.media) }
                     is Prepare -> { Jobs.failed(j.media); Jobs.message = listOfNotNull(Jobs.message, "${clip!!.name}: $why").joinToString("\n\n") }
-                    is Export -> Jobs.message = "Export failed: $why"
+                    is Export -> {}
                     is Follow -> Jobs.message = "The subject could not be followed: $why"
                     is Trace -> Jobs.message = "The window could not be tracked: $why"
                     is Survey -> Jobs.message = "The camera's movement could not be found: $why"
@@ -305,7 +306,7 @@ class JobService : Service() {
     }
 }
 
-private fun open(c: Context, uri: String): ParcelFileDescriptor = try {
+internal fun open(c: Context, uri: String): ParcelFileDescriptor = try {
     c.contentResolver.openFileDescriptor(Uri.parse(uri), "r") ?: throw IOException("empty")
 } catch (e: Exception) {
     throw IOException("The original clip cannot be opened. It may have been moved or deleted.", e)
@@ -501,120 +502,6 @@ private fun copy(c: Context, from: Uri, to: Uri, progress: (Float) -> Unit): Str
     val r = copyCard(files, TreeShelf(c, to, name), progress)
     return if (r.safe) "Copied ${r.files} files (${"%.1f".format(r.bytes / 1e9)} GB) to \"$name\". Every copy was read back and matches the card."
     else "Do not erase the card. ${r.wrong.size} of ${r.files} files did not copy correctly:\n\n${r.wrong.take(12).joinToString("\n")}"
-}
-
-/** One piece being exported: its file, open at the right place, and the color engine that holds its current frame. */
-private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: Renderer) : java.io.Closeable {
-    private val fd = open(c, m.uri)
-    private val src = try { FfmpegSource("", fd.fd) } catch (e: Throwable) { fd.close(); throw e }
-    private val yuv = cameraYuv(src.info)
-    private val half = (500_000 / src.info.fps).toLong()
-    private var next: Planes? = null
-    init { r.mattes = { id -> p.matte(m, id, shown) }; r.spots = { id -> p.motions.spot(id, shown, m.info?.fps ?: 25.0) } }
-    private var at = Long.MIN_VALUE
-    /** The time in the file of the frame that is loaded. */
-    var shown = 0L
-        private set
-    private fun load(f: Planes) { r.load(f, yuv); shown = f.timeUs }
-    /** Loads the frame nearest to a timeline time: the same one again if the clip runs slower than the timeline. */
-    fun show(us: Long) {
-        run?.let { return it.show(us) }
-        val t = s.mediaTime(us)
-        // Hidden for a while: jump instead of decoding everything in between.
-        if (at == Long.MIN_VALUE || t - at > 2_000_000) {
-            src.seek(t.coerceIn(0, maxOf(0, src.info.durationUs - 4 * half)))
-            load(src.next() ?: throw IOException("${m.name} could not be read at the cut."))
-            next = src.next()
-        }
-        at = t
-        while (true) { val f = next?.takeIf { it.timeUs <= t + half } ?: break; load(f); next = src.next() }
-    }
-    private val run = s.speed?.let { Turned(src, s, it, ::load) { f, part -> r.mix(f, yuv, part) } }
-    override fun close() { run?.close(); src.close(); fd.close() }
-}
-
-/** Draws the whole edit, reading every frame from the original files. Returns false if the result is only 8-bit. */
-private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, w: Int, h: Int, kind: Master, out: java.io.FileDescriptor, bitrate: Int, audio: Aac?, progress: (Float) -> Unit): Boolean {
-    val line = d.timeline
-    val total = line.endUs.coerceAtLeast(1)
-    VideoWriter(out, w, h, line.rate.fps, bitrate, 1f, audio, kind, line.color.peak).use { v ->
-        GlContext(v.surface, v.tenBit).use { gl ->
-            val first = Renderer().also { it.keep = 0 }; val mixer = Compositor()
-            // Engines are used again by later pieces, because each one holds a lot of graphics memory.
-            val spare = arrayListOf(first)
-            val reels = LinkedHashMap<String, Reel>()
-            val sheets = d.sheets(); val made = HashMap<Sheet, Renderer>(); val texts = HashMap<Sheet, app.frame.text.Letters>()
-            val steady = HashMap<String, java.util.Optional<app.frame.motion.Steadied>>()
-            try {
-                var n = 0L
-                while (line.rate.us(n) < total) {
-                    val t = line.rate.us(n)
-                    reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
-                    made.keys.filter { it.s.endUs <= t }.forEach { spare += made.remove(it)!!; texts.remove(it) }
-                    fun engine() = spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }
-                    fun picture(x: Sheet): app.frame.gl.Picture {
-                        val s = x.s; val m = x.m; val (wide, high) = x.shape
-                        val cube = { name: String -> project.cube(name) ?: throw IOException("The LUT \"$name\" is missing.") }
-                        if (s.made) {
-                            val r = made.getOrPut(x, ::engine)
-                            s.paint?.let { r.load(it, wide, high) }
-                            return app.frame.gl.Picture(r, x.recipe(t, project.motions::get, s.mediaTime(t), kind, cube), 0, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, pose = s.posed(t), adjusts = s.adjusts, inside = if (s.line == null) null else x.inside.seen(t).map(::picture), letters = x.title?.let { w -> texts.getOrPut(x) { app.frame.text.Letters(x.canvas, w, x.ownFrom, x.ownTo) } }, us = t, turning = x.turning(t))
-                        }
-                        // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
-                        val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, engine()) }
-                        reel.show(t)
-                        return app.frame.gl.Picture(reel.r, x.recipe(t, project.motions::get, reel.shown, kind, cube), m.info!!.rotation, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown), pose = s.posed(t), us = t, turning = x.turning(t))
-                    }
-                    val pictures = sheets.seen(t).map(::picture)
-                    gl.bind(w, h)
-                    mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)
-                    v.check()
-                    gl.present(t)
-                    progress((t.toFloat() / total).coerceIn(0f, 1f))
-                    n++
-                }
-            } finally {
-                reels.values.forEach { it.close() }
-            }
-            v.finish()
-        }
-        return v.tenBit
-    }
-}
-
-private fun export(c: Context, project: Project, j: Export, progress: (Float) -> Unit): String {
-    val side = j.side; val kind = j.kind
-    val d = project.document.let { d -> if (j.burn) d else d.withTimeline(d.timeline.copy(lanes = d.timeline.lanes.filter { it.caps == null })) }
-    val line = d.timeline
-    if (line.endUs == 0L) throw IOException("The timeline is empty.")
-    if (line.width == 0) throw IOException("There is no picture on the timeline.")
-    val k = minOf(1.0, side.toDouble() / minOf(line.width, line.height))
-    val w = even(line.width * k); val h = even(line.height * k)
-    val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(java.util.Date())
-    val name = line.name.replace(Regex("[\\\\/:*?\"<>|]"), "_") + (if (kind.hdr) "_${kind.short}" else "") + "_$stamp.mp4"
-    val store = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-    val uri = c.contentResolver.insert(store, ContentValues().apply {
-        put(MediaStore.Video.Media.DISPLAY_NAME, name)
-        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-        put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/Frame")
-        put(MediaStore.Video.Media.IS_PENDING, 1)
-    }) ?: throw IOException("Android refused to create the file.")
-    try {
-        val began = android.os.SystemClock.elapsedRealtime()
-        progress(0f)
-        val (_, sounds, channels) = project.playables(c, line)
-        var loud: app.frame.sound.Loudness? = null
-        val audio = if (sounds.any { it.volume > 0 }) AacEncoder.encode { push -> loud = timelineSound(sounds, 0, line.endUs, true, channels) { push(it); progress(0f); true } } else null
-        val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (line.rate.fps / 30).coerceAtLeast(1.0)).toInt()
-        val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, d, w, h, kind, it.fileDescriptor, bitrate, audio, progress) }
-        c.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-        val took = (android.os.SystemClock.elapsedRealtime() - began) / 1000
-        val beside = if (!j.asFile) "" else project.document.timeline.let { t -> t.lanes.filter { it.caps != null && it.on && it.items.isNotEmpty() }.let { l -> l.joinToString("") { x -> "\nSubtitles: Download/Frame/" + app.frame.text.Subtitles.save(c, name.removeSuffix(".mp4") + (if (l.size > 1) " " + t.nameOf(x) else "") + ".srt", app.frame.text.Subtitles.srt(app.frame.text.Subtitles.of(t, x))) } } }
-        return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + (if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)") + (loud?.let { "\nLoudness: ${it.says}" } ?: "") + beside
-    } catch (e: Throwable) {
-        c.contentResolver.delete(uri, null, null)
-        throw e
-    }
 }
 
 /** What this phone can do, measured. Settles questions that spec sheets leave open. */

@@ -24,6 +24,8 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `Passing.kt` holds transitions, which `gl/` draws, and `Title.kt` text and its movement, which `text/Lettering.kt` turns into pictures. `text/Subtitles.kt` reads and writes SRT and VTT.
 
+`Order.kt` says what a finished file is to be like and keeps the queue. `Render.kt` makes it: `Drawing` draws the timeline frame by frame from the original files, and a maker for the phone's encoder, for FFmpeg or for single pictures takes them. `FfmpegOut.kt` writes ProRes, AV1, FLAC, AAC, PNG, TIFF and EXR.
+
 `sound/` is the sound engine, without anything from Android in it: `Strip.kt` names every effect and its settings, `Dsp.kt` does the arithmetic, and `Desk.kt` puts tracks and submixes together. `Mixdown` in `media/Media.kt` feeds it with the clips, for the playback and the exporter alike. `SoundPanel.kt` is the mixer page, `Voice.kt` and `Recorder.kt` record a voice-over.
 
 `ai/` holds the subject masks. `Tracker` finds a subject in one frame after another with the EdgeTAM model, and `Lite` runs its networks on the phone's AI chip. `Follower` keeps a close-up around the subject, so that the small masks of the model are sharp. `Mattes` follows a subject between the tapped frames, both ways, and keeps the masks in files named after the taps they came from, so undo finds the old ones again. `Subjects` is the one thread on which all of this runs. `Models.kt` downloads the model when it is first needed, and `MaskTest.kt` is a speed test for it. [MODELS.md](MODELS.md) lists the models and their licenses.

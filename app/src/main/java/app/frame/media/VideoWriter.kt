@@ -73,10 +73,10 @@ object AacEncoder {
     }
 }
 
-/** Writes an H.265 MP4 from pictures drawn on [surface]. 10-bit when the phone's encoder allows it, which HDR needs. [peak] is the brightness that HDR10 names. */
+/** Writes an H.265, H.264 or AV1 MP4 from pictures drawn on [surface]. 10-bit when the phone's encoder allows it, which HDR needs. [peak] is the brightness that HDR10 names. */
 class VideoWriter(
     out: FileDescriptor, width: Int, height: Int, fps: Double, bitrate: Int, keyframeSeconds: Float,
-    private val audio: Aac?, kind: Master = Master.SDR, peak: Int = 1000,
+    private val audio: Aac?, kind: Master = Master.SDR, peak: Int = 1000, format: Format = Format.H265, deep: Boolean = true,
 ) : Closeable {
     private val thread = HandlerThread("encoder").apply { start() }
     private val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -93,13 +93,16 @@ class VideoWriter(
 
     init {
         var c: MediaCodec? = null
-        val ways = when (kind) { Master.SDR -> listOf(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCProfileMain); Master.HLG -> listOf(CodecProfileLevel.HEVCProfileMain10)
+        val mime = when (format) { Format.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC; Format.AV1 -> MediaFormat.MIMETYPE_VIDEO_AV1; else -> MediaFormat.MIMETYPE_VIDEO_HEVC }
+        val flat = when (format) { Format.H264 -> CodecProfileLevel.AVCProfileHigh; Format.AV1 -> CodecProfileLevel.AV1ProfileMain8; else -> CodecProfileLevel.HEVCProfileMain }
+        val ways = if (format == Format.H264) listOf(flat) else if (format == Format.AV1) (if (kind == Master.HDR10) listOf(CodecProfileLevel.AV1ProfileMain10HDR10) else emptyList()) + (if (deep) listOf(CodecProfileLevel.AV1ProfileMain10) else emptyList()) + (if (kind.hdr) emptyList() else listOf(flat))
+            else if (!deep) listOf(flat) else when (kind) { Master.SDR -> listOf(CodecProfileLevel.HEVCProfileMain10, CodecProfileLevel.HEVCProfileMain); Master.HLG -> listOf(CodecProfileLevel.HEVCProfileMain10)
             // Some encoders only take the plain name for 10 bits. The file says what it is either way.
             Master.HDR10 -> listOf(CodecProfileLevel.HEVCProfileMain10HDR10, CodecProfileLevel.HEVCProfileMain10) }
         for (way in ways) try {
-            c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            c = MediaCodec.createEncoderByType(mime)
             c.setCallback(Callback(), Handler(thread.looper))
-            c.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
+            c.configure(MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_PROFILE, way)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -111,12 +114,12 @@ class VideoWriter(
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, when (kind) { Master.SDR -> MediaFormat.COLOR_TRANSFER_SDR_VIDEO; Master.HDR10 -> MediaFormat.COLOR_TRANSFER_ST2084; Master.HLG -> MediaFormat.COLOR_TRANSFER_HLG })
                 if (kind == Master.HDR10) setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(Hdr.about(peak)))
             }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            tenBit = way != CodecProfileLevel.HEVCProfileMain
+            tenBit = way != flat
             break
         } catch (e: Exception) {
             c?.release()
             c = null
-            if (way == ways.last()) { muxer.release(); thread.quit(); throw java.io.IOException("This phone's H.265 encoder refused ${width}×$height${if (kind.hdr) " in ${kind.short}" else ""}.", e) }
+            if (way == ways.last()) { muxer.release(); thread.quit(); throw java.io.IOException("This phone's ${format.label} encoder refused ${width}×$height${if (kind.hdr) " in ${kind.short}" else ""}.", e) }
         }
         codec = c!!
         surface = codec.createInputSurface()

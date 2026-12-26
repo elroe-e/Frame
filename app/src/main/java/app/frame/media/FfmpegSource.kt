@@ -100,7 +100,7 @@ private class Demux(path: String, fd: Int, type: Int) : Closeable {
 }
 
 /** Decodes any camera file, including the 4:2:2 formats phones often have no hardware decoder for. */
-class FfmpegSource(path: String, fd: Int = -1) : Closeable {
+class FfmpegSource(path: String, fd: Int = -1, private val onClose: () -> Unit = {}) : Closeable {
     private val d = Demux(path, fd, AVMEDIA_TYPE_VIDEO)
     private var sws: SwsContext? = null
     private var converted: AVFrame? = null
@@ -261,6 +261,7 @@ class FfmpegSource(path: String, fd: Int = -1) : Closeable {
         sws?.let { sws_freeContext(it) }
         converted?.let { av_frame_free(it) }
         d.close()
+        onClose()
     }
 }
 

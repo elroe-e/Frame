@@ -16,6 +16,7 @@ import app.frame.motion.Motions
 import app.frame.motion.Steadied
 import app.frame.text.Fonts
 import app.frame.media.FfmpegAudio
+import app.frame.media.Orders
 import app.frame.media.Playable
 import org.json.JSONObject
 import java.io.File
@@ -108,9 +109,9 @@ class Project private constructor(private val dir: File, private val app: Contex
     fun flush() { writer.submit(::save).get() }
 
     /** The pictures and the sounds of a timeline, for playing and exporting. Pieces whose file was not read yet are left out. */
-    fun playables(c: Context, t: Timeline): Triple<List<Playable>, List<Playable>, List<Channel>> {
+    fun playables(c: Context, t: Timeline): Triple<List<Playable>, List<Playable>, List<Channel>> = playables(c, doc, t)
+    fun playables(c: Context, d: Document, t: Timeline): Triple<List<Playable>, List<Playable>, List<Channel>> {
         val app = c.applicationContext
-        val d = doc
         fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && s.lengthUs > 0 }
         fun original(m: Media) = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
         val pictures = d.sheets(t).flatMap { it.files() }.mapIndexedNotNull { i, (x, covers, bare) ->
@@ -182,6 +183,8 @@ class Project private constructor(private val dir: File, private val app: Contex
     /** Small frames from all through the clip, in rows. */
     fun stripFile(id: String) = File(dir, "$id.frames.jpg")
     /** How loud the clip's sound is, a hundred times a second: see [app.frame.media.Waves]. */
+    /** What is to be made into files, and what was. */
+    val orders by lazy { Orders(File(dir, "queue.json")) }
     fun waveFile(id: String) = File(dir, "$id.wave")
 
     init { Fonts.dir = File(dir, "fonts") }

@@ -201,6 +201,28 @@ class ScreenTest {
     }
 
     /** The mixer: faders, mute and solo, submixes, effects of tracks and clips. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun setsUpFiles() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Deliver page").performClick(); idle(); shot(a, "deliver")
+            fun orders() = p.orders.tasks
+            fun words() = all(a.window.decorView).filterIsInstance<android.widget.TextView>().filter { it.isShown }.joinToString("\n") { it.text }
+            fun top() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            press(a, "TikTok"); idle(); assertTrue(words(), "1080×1920" in words()); shot(a, "deliver-tall")
+            press(a, "Add to the queue"); idle(); orders().single().order.let { assertEquals(app.frame.media.Format.H264, it.format); assertEquals(9 to 16, it.shape); assertEquals(20, it.mbps) }; assertTrue(orders()[0].name, orders()[0].name.endsWith("for TikTok"))
+            press(a, "ProRes"); idle(); press(a, "HLG"); idle(); press(a, "All of it, with bars"); idle(); press(a, "A file for each clip"); idle(); press(a, "Time"); idle(); press(a, "Clip name"); idle(); press(a, "At the top"); idle()
+            press(a, "Text…"); idle(); all(top().window!!.decorView).filterIsInstance<android.widget.EditText>().first().setText("Draft"); top().getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick(); idle()
+            find(a, "Edit page").performClick(); idle(); a.seekTo(1_000_000); idle(); find(a, "Deliver page").performClick(); idle(); press(a, "Start here"); idle(); shot(a, "deliver-prores")
+            press(a, "Add to the queue"); idle(); orders()[1].order.let { assertEquals(listOf(true, true, true, true, false), listOf(it.each, it.time, it.clip, it.top, it.fill)); assertEquals("Draft", it.note); assertEquals(1_000_000L, it.fromUs); assertEquals(Master.HLG, it.kind) }
+            press(a, "Keep these settings…"); idle(); all(top().window!!.decorView).filterIsInstance<android.widget.EditText>().first().setText("Dailies"); top().getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick(); idle(); assertTrue("Forget \"Dailies\"" in words()); assertEquals(0L, p.orders.own.single().second.fromUs)
+            // Two wait. Both are started, and one is stopped again.
+            press(a, "Start all 2"); idle(); assertEquals(orders(), Jobs.all().filterIsInstance<app.frame.media.Export>().filter { !it.cancelled }.map { it.task }); shot(a, "deliver-queue")
+            press(a, "Stop"); idle(); assertEquals(1, orders().count { it.state == app.frame.media.Task.State.STOPPED }); press(a, "Take off the list"); idle(); assertEquals(1, orders().size)
+            // Finished and failed ones say so.
+            Jobs.cancel { true }; idle(); orders()[0].let { it.state = app.frame.media.Task.State.DONE; it.files = listOf("content://media/1", "content://media/2"); it.says = "Saved to Movies/Frame in 0:12\nLoudness: -14.0 LUFS" }; p.orders.changed(); a.refreshJobs(); idle(); shot(a, "deliver-done")
+            press(a, "Share"); idle(); val i = org.robolectric.Shadows.shadowOf(a).nextStartedActivity; assertEquals(android.content.Intent.ACTION_CHOOSER, i.action); assertEquals(android.content.Intent.ACTION_SEND_MULTIPLE, i.getParcelableExtra(android.content.Intent.EXTRA_INTENT, android.content.Intent::class.java)!!.action)
+            press(a, "WAV sound"); idle(); assertFalse("Frame rate" in words()); shot(a, "deliver-sound"); press(a, "Take off the list"); idle(); assertTrue(orders().isEmpty()); p.orders.forget("Dailies")
+        }
+    }
     @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun mixesSound() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Audio page").performClick(); idle()
@@ -288,7 +310,7 @@ class ScreenTest {
             tab(a, "Use the key"); idle(); shot(a, "masks3")
             tab(a, "Look"); idle(); shot(a, "look")
             for (n in listOf("Media", "Cut", "Audio", "Deliver")) { find(a, "$n page").performClick(); idle(); shot(a, "page-$n") }
-            assertTrue(all(a.window.decorView).any { it is TextView && it.isShown && it.text == "Full size, 3840×2160" })
+            assertTrue(all(a.window.decorView).any { it is TextView && it.isShown && "3840×2160" in it.text })
             for (x in p.segments) assertEquals(x.grade, Grade.fromJson(org.json.JSONObject(x.grade.toJson().toString())))
         }
     }
@@ -653,7 +675,7 @@ class ScreenTest {
             c.pause().stop().start().resume(); idle(); assertEquals(emptyList<String>(), making()); assertFalse(Jobs.automatic(a)); assertTrue(Jobs.all().all { it.cancelled || it is app.frame.media.Wave })
             // Automatic takes every clip that needs one, and swiping Frame away ends it but not an export.
             find(a, "Automatic proxies off").performClick(); idle(); assertEquals(55, making().size); assertFalse("easy" in making()); shot(a, "proxies-automatic")
-            val e = app.frame.media.Export(1080); Jobs.add(a, e); Robolectric.buildService(app.frame.media.JobService::class.java).get().onTaskRemoved(null); idle()
+            val e = app.frame.media.Export(app.frame.media.Task("x", "x", "1", app.frame.media.Order(), null)); Jobs.add(a, e); Robolectric.buildService(app.frame.media.JobService::class.java).get().onTaskRemoved(null); idle()
             assertEquals(listOf(e), Jobs.all().filter { !it.cancelled }); p.change { it.withMedia("k5") { m -> m.copy(rating = 2) } }; idle(); assertEquals(emptyList<String>(), making())
             Jobs.cancel { true }; find(a, "Automatic proxies on").performClick(); idle(); Jobs.gone = false
         }

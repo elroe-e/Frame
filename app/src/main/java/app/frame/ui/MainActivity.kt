@@ -261,7 +261,7 @@ class MainActivity : Activity() {
     private lateinit var body: LinearLayout
     private lateinit var controls: FrameLayout
     private lateinit var pageBar: LinearLayout
-    private lateinit var deliverPage: LinearLayout
+    private val deliver by lazy { DeliverPage(this) }
     private lateinit var mediaPage: MediaPage
     private lateinit var addButton: View
     private lateinit var tracks: TimelineView
@@ -552,7 +552,6 @@ class MainActivity : Activity() {
             addView(grading.bar, MATCH_PARENT, dp(40))
             addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
-        deliverPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(13), dp(8), dp(13), dp(16)) }
         mediaPage = MediaPage(this, project, ::thumb, ::openClip, ::place, seek = { seekTo((it * total()).toLong()) }, mark = ::markSource)
         controls = FrameLayout(this).apply {
             setBackgroundColor(Ui.PANEL)
@@ -561,7 +560,7 @@ class MainActivity : Activity() {
                     Page.EDIT -> editPage()
                     Page.COLOR -> colorPage
                     Page.MEDIA -> mediaPage
-                    Page.DELIVER -> ScrollView(context).apply { addView(deliverPage) }
+                    Page.DELIVER -> ScrollView(context).apply { addView(deliver.root) }
                     Page.AUDIO -> mixer.root
                     else -> words(p.later, 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), dp(16), dp(32), dp(16)) }
                 }, MATCH_PARENT, MATCH_PARENT)
@@ -1074,10 +1073,10 @@ class MainActivity : Activity() {
         show()
     }
 
-    internal fun ask(title: String, start: String, done: (String) -> Unit) {
+    internal fun ask(title: String, start: String, empty: Boolean = false, done: (String) -> Unit) {
         val field = android.widget.EditText(this).apply { setText(start); isSingleLine = true; setSelection(start.length) }
         AlertDialog.Builder(this).setTitle(title).setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(field) })
-            .setPositiveButton("OK") { _, _ -> field.text.toString().trim().let { if (it.isNotEmpty()) done(it) } }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton("OK") { _, _ -> field.text.toString().trim().let { if (empty || it.isNotEmpty()) done(it) } }.setNegativeButton("Cancel", null).show()
         field.requestFocus()
     }
 
@@ -1854,7 +1853,7 @@ class MainActivity : Activity() {
                 if (it.made) it else it.copy(nodes = from.nodes, out = from.out).let { s -> if (s.shared) s.copy(shared = false, version = null, versions = emptyList()) else s } }) }) } }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun refreshJobs() {
+    internal fun refreshJobs() {
         val none = line.items.isEmpty()
         importButton.visibility = if (none && page != Page.MEDIA) View.VISIBLE else View.GONE
         status.text = when {
@@ -1870,12 +1869,16 @@ class MainActivity : Activity() {
         if (c != null && page == Page.MEDIA) { status.text = "Copying the card, ${(c.progress * 100).toInt()}%"; status.visibility = View.VISIBLE }
         exportButton.text = if (e != null) "${(e.progress * 100).toInt()}%" else "Export"
         exportButton.alpha = if (e != null || canExport()) 1f else .4f
-        fillDeliver()
+        deliver.fill()
         if (page == Page.COLOR && tab == MASKS && grade.layers.getOrNull(layerAt)?.shape == Shape.SUBJECT) { fillMasks(); subjects.tick(); preview.requestRender() }
         if (page == Page.COLOR && tab == MASKS) { fillMasks(); tracking.tick() }
         if (page == Page.COLOR && tab == STABILIZE) { steady.fill(); steady.tick() }
         if (page == Page.MEDIA) mediaPage.refresh()
-        Jobs.message?.let { if (!isFinishing && hasWindowFocus()) { Jobs.message = null; say(it) } }
+        Jobs.message?.let { if (!isFinishing && hasWindowFocus()) {
+            Jobs.message = null; val k = Jobs.finished; Jobs.finished = null
+            if (k == null || k.order.format.series || k.files.isEmpty()) say(it)
+            else AlertDialog.Builder(this).setMessage(it).setPositiveButton("Close", null).setNeutralButton("Share") { _, _ -> deliver.share(k) }.setNegativeButton("Play") { _, _ -> deliver.play(k) }.show()
+        } }
     }
 
     override fun onWindowFocusChanged(focus: Boolean) { super.onWindowFocusChanged(focus); if (focus) refreshJobs() }
@@ -1919,64 +1922,16 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private var deliverShown: Any? = null
-    /** The kind of video to export, or null for what the timeline is graded for. */
-    private var making: Master? = null
-    /** Where subtitles go: into the picture, and into a file beside the video. */
-    private var burn = true; private var asFile = false
-    private val exportProgress by lazy { words("", 15f) }
-
-    private fun fillDeliver() {
-        val e = Jobs.current as? Export
-        val (w, h) = frameSize()
-        exportProgress.text = if (e != null) "Exporting, ${(e.progress * 100).toInt()}%" else ""
-        val c = project.document.timeline.color; val kind = making ?: c.master
-        val lines = line.video.any { it.caps != null && it.items.isNotEmpty() }
-        val key = listOf(e, canExport(), w, h, c, kind, lines, burn, asFile)
-        if (key == deliverShown) return
-        deliverShown = key
-        deliverPage.removeAllViews()
-        if (e != null) {
-            deliverPage.addView(exportProgress.apply { setPadding(dp(3), dp(12), 0, dp(12)) })
-            deliverPage.addView(button("Stop") { e.cancelled = true }, LinearLayout.LayoutParams(MATCH_PARENT, dp(44)))
-            deliverPage.addView(words("You can leave Frame while this runs.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
-            return
-        }
-        if (!canExport()) {
-            deliverPage.addView(words("Add clips first. The finished video is made here.", 14f, Ui.DIM).apply { setPadding(dp(3), dp(12), 0, 0) })
-            return
-        }
-        section("Kind of video", deliverPage)
-        options(Master.entries.map { m -> Triple(m.label, kind == m) { making = m; fillDeliver() } }, deliverPage, 3)
-        deliverPage.addView(words(when (kind) {
-            Master.SDR -> if (c.master.hdr) "Made from the same grade, with highlights rolled off for normal screens. Nodes under \"only in SDR\" are used." else "Plays everywhere."
-            Master.HDR10 -> "Up to ${c.peak} nits, for HDR phones, TVs and YouTube. Set the brightness on the Look tab."
-            Master.HLG -> "For HDR phones, TVs and YouTube. Older screens show it too, a little flat."
-        } + if (kind != c.master && kind.hdr) " The timeline is graded for ${c.master.label}, so look at it in ${kind.short} first: Look tab, The timeline is graded for." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), 0, 0) })
-        if (lines) {
-            section("Subtitles", deliverPage)
-            options(listOf(Triple("In the picture", burn) { burn = !burn; fillDeliver() }, Triple("As an .srt file", asFile) { asFile = !asFile; fillDeliver() }), deliverPage)
-        }
-        section("Export the timeline", deliverPage)
-        val full = minOf(w, h)
-        for (side in listOf(full, 1080).filter { it <= full }.distinct()) deliverPage.addView(
-            button(if (side == full) "Full size, $w×$h" else "${side}p", side == full) { setPlaying(false); export(side, kind) },
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(46)).apply { topMargin = dp(6) })
-        if (line.video.any { l -> l.items.any { s -> !s.fill && project.of(s)?.shape?.let { (a, b) -> kotlin.math.abs(a.toDouble() * h / b / w - 1) > .002 } == true } })
-            deliverPage.addView(words("Some clips have another shape than the timeline and get black bars. Choose Fill the frame on the Edit page to crop them instead.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
-        deliverPage.addView(words("10-bit H.265 with sound, made from the original files and saved to Movies/Frame.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(10), 0, 0) })
-    }
-
-    /** Masks that follow a subject have to know where it is in every frame before the video is made. */
-    private fun export(side: Int, kind: Master) {
-        val t = project.document.timeline
-        val todo = project.unfollowed(t.copy(color = t.color.copy(master = kind))).distinctBy { (s, x) -> Triple(s.media, x.id, s.fromUs) }
-        if (todo.isEmpty()) return Jobs.add(this, Export(side, kind, burn, asFile))
+    /** Masks that follow a subject have to know where it is in every frame before the video is made. What is left to do for that goes to [then]. */
+    internal fun tracked(t: Timeline, picture: Boolean, then: (List<app.frame.media.Job>) -> Unit) {
+        val todo = if (!picture) emptyList() else project.unfollowed(t).distinctBy { (s, x) -> Triple(s.media, x.id, s.fromUs) }
+        if (todo.isEmpty()) return then(emptyList())
         val can = app.frame.ai.Subjects.known() && app.frame.ai.Subjects.ready(this)
         AlertDialog.Builder(this).setMessage("${if (todo.size == 1) "The subject of a mask has" else "The subjects of ${todo.size} masks have"} not been tracked all the way through ${todo.mapNotNull { project[it.first.media]?.name }.distinct().joinToString(", ")}. Without that the mask is empty in those frames.")
-            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.fromUs, s.toUs) } else emptyList()).toTypedArray(), Export(side, kind, burn, asFile)) }
-            .apply { if (can) setNeutralButton("Export anyway") { _, _ -> Jobs.add(this@MainActivity, Export(side, kind, burn, asFile)) } }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> then(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.fromUs, s.toUs) } else emptyList()) }
+            .apply { if (can) setNeutralButton("Export anyway") { _, _ -> then(emptyList()) } }.setNegativeButton("Cancel", null).show()
     }
+    internal fun halt() = setPlaying(false)
 
     private fun canExport() = project.document.timeline.let { it.width > 0 && it.endUs > 0 }
 

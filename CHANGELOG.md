@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14
+- The Deliver page makes files of many kinds: H.265, H.264 and AV1 video, ProRes for other programs, every frame as a PNG, TIFF or EXR picture, and only the sound as WAV, AAC or FLAC.
+- Ready-made settings for YouTube, TikTok, Instagram, X, a master file and a file for review. Your own can be kept under a name.
+- Queue: "Add to the queue" collects several files to make one after the other, each from the project as it was at that moment. A file can be stopped, started again, played and shared from its place in the list.
+- Size from 720p to 4K, another shape such as 9:16 or 1:1, cut to fill it or with bars, another frame rate, and the amount of data for each second. The page says how large the file will be.
+- Only a part: "Start here" and "End here" take the playhead. "A file for each clip" exports the clips of the lowest picture track one by one.
+- The time, the clip's name and a text of your own can be written into the picture.
+- Subtitles in a file beside the video start with the exported part.
+- When the phone gets warm, exporting slows down before Android does it, and waits when it gets hot. The list says so.
+- After an export the message offers to play or share the file.
+- Not in this version: in ProRes only 4:2:2, without transparency. AV1 is made by the processor on phones whose chip cannot, which takes long. A change of the frame rate repeats or leaves out frames.
+- The project format stays 17.
+
 ## 0.13
 - The Audio page is a mixer: a strip for every track and for the main mix, with a fader, a meter, mute and solo. The bar beside a meter shows how much a compressor or limiter turns down. Faders and effects can be changed while it plays.
 - Submixes: "+ Submix" makes one, and "Goes to" in a track's effects sends the track there, so that several tracks can be treated as one.
