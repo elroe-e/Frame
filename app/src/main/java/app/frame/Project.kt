@@ -111,13 +111,13 @@ class Project private constructor(private val dir: File, private val app: Contex
         val pictures = t.video.withIndex().filter { it.value.on }.flatMap { (i, l) -> l.items.mapNotNull { s ->
             val m = ready(s) ?: return@mapNotNull null
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
-                { shown(m, app) }, null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info))
+                { shown(m, app) }, null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info), s.speed)
         } }
         val sounds = t.heard.flatMap { l -> l.items.mapNotNull { s ->
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
             // A clip that was matched with a separate recording is heard through that.
             val link = m.sound?.let { l -> d[l.media]?.let { it to l } }
-            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0)
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed)
         } }
         return pictures to sounds
     }
@@ -140,9 +140,9 @@ class Project private constructor(private val dir: File, private val app: Contex
      */
     fun steadied(s: Segment, m: Media, wait: Boolean = false): Steadied? {
         val x = s.steady?.takeIf { it.on && it.track != 0 } ?: return null
-        val key = listOf(x, s.inUs, s.outUs, m.shape)
+        val key = listOf(x, s.fromUs, s.toUs, m.shape)
         synchronized(calm) { calm[key]?.let { latest[s.id] = it; return it } }
-        fun make(): Steadied? = motions[x.track]?.takeIf { it.media == m.id && it.move.isNotEmpty() }?.let { motion -> Steadied.of(motion, x, s.inUs, s.outUs, m.shape.let { (w, h) -> w / h.toDouble() }).also { r -> synchronized(calm) { calm[key] = r; latest[s.id] = r; working.remove(key) } } }
+        fun make(): Steadied? = motions[x.track]?.takeIf { it.media == m.id && it.move.isNotEmpty() }?.let { motion -> Steadied.of(motion, x, s.fromUs, s.toUs, m.shape.let { (w, h) -> w / h.toDouble() }).also { r -> synchronized(calm) { calm[key] = r; latest[s.id] = r; working.remove(key) } } }
         if (wait) return make()
         synchronized(calm) {
             if (working.add(key)) helper.execute { runCatching { make() }; main.post { listeners.toList().forEach { it() } } }
@@ -154,7 +154,7 @@ class Project private constructor(private val dir: File, private val app: Contex
     fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = t.video.filter { it.on }.flatMap { l -> l.items }.filter { it.on }.flatMap { s ->
         val m = doc[s.media]?.takeIf { it.info != null } ?: return@flatMap emptyList()
         val used = t.recipe(s, m, s.startUs) { null }.nodes.filter { it.on }.flatMap { n -> n.grade.layers.filter { it.shape == Shape.SUBJECT }.map { it.subject } }.toSet()
-        m.subjects.filter { it.id in used && mattes.missing(it, s.inUs, s.outUs, m.info!!.fps).isNotEmpty() }.map { s to it }
+        m.subjects.filter { it.id in used && mattes.missing(it, s.fromUs, s.toUs, m.info!!.fps).isNotEmpty() }.map { s to it }
     }
 
     fun listen(l: () -> Unit) { listeners += l }

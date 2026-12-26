@@ -46,7 +46,7 @@ internal class Grading(private val a: MainActivity) {
     private val canKey get() = seg != null && (scope == Scope.CLIP || scope == Scope.ALL) && node.tool == Tool.GRADE
     val grade get() = if (seg == null) Grade() else node.gradeAt(timeUs)
     /** Times of the timeline at which the node has keys. */
-    val marks: List<Long> get() { val s = seg ?: return emptyList(); return if (!canKey) emptyList() else if (scope == Scope.ALL) node.times else node.times.map { it - s.inUs + s.startUs }.filter { it >= s.startUs && it < s.endUs } }
+    val marks: List<Long> get() { val s = seg ?: return emptyList(); return if (!canKey) emptyList() else if (scope == Scope.ALL) node.times else node.times.map(s::timeOf).filter { it >= s.startUs && it < s.endUs } }
 
     /** A control moved. Once a node has keyframes, every change makes or moves one at the playhead. */
     fun change(g: Grade, done: Boolean) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.changed(g, timeUs, canKey && it.keys.isNotEmpty()) }, done) else a.toast("Choose a grade node first. This one is a ${node.tool.label.lowercase()} node.") }
@@ -158,18 +158,9 @@ internal class Grading(private val a: MainActivity) {
     private fun key(by: Int) { val t = a.line.rate.floor(a.posUs); (if (by < 0) marks.lastOrNull { it < t } else marks.firstOrNull { it > t })?.let(a::seekTo) }
 
     private fun chooseEase() {
-        val all = listOf("Even" to Ease.LINEAR, "Smooth" to Ease.SMOOTH, "Slow start" to Ease.IN, "Slow end" to Ease.OUT, "Hold, then jump" to Ease.HOLD)
         val t = timeUs
         val now = node.keys.values.firstNotNullOfOrNull { x -> x.keys.firstOrNull { it.us == t } }?.ease ?: return
-        AlertDialog.Builder(a).setTitle("From this keyframe to the next")
-            .setSingleChoiceItems((all.map { it.first } + "Own curve…").toTypedArray(), all.indexOfFirst { it.second == now }.let { if (it < 0) all.size else it }) { d, i ->
-                d.dismiss()
-                if (i < all.size) edit { it.eased(t, all[i].second) } else {
-                    val v = EaseView(a, if (now == Ease.HOLD) Ease.SMOOTH else now)
-                    AlertDialog.Builder(a).setTitle("Drag the two dots").setView(LinearLayout(a).apply { addView(v, MATCH_PARENT, dp(260)) })
-                        .setPositiveButton("Use") { _, _ -> edit { it.eased(t, v.value) } }.setNegativeButton("Cancel", null).show()
-                }
-            }.setNegativeButton("Cancel", null).show()
+        easeDialog(a, now) { e -> edit { it.eased(t, e) } }
     }
 
     private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu(graphView()) }

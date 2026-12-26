@@ -40,8 +40,30 @@ class Playable(
     val lane: Int = 0, val covers: Boolean = true,
     /** Set for a file that the phone's decoders cannot play. Frame decodes it by itself then, with these colors. */
     val soft: app.frame.color.YuvToCode? = null,
+    /** See [app.frame.Segment.speed]. */
+    val speed: app.frame.Speed? = null,
 ) {
     val endUs get() = startUs + outUs - inUs
+    /** The time of the timeline at which a frame of the file comes on, when the piece runs forwards. */
+    fun comes(fileUs: Long) = (speed?.clock(fileUs) ?: fileUs) - inUs + startUs
+    val backwards get() = (speed?.back ?: 0) > 0
+
+    /** The time to look for in the file: the frame less than half a frame away from it is the one that shows at [us] of the timeline. */
+    fun aim(us: Long) = aim(speed, startUs, inUs, outUs, fps, us)
+
+    companion object {
+        /** How far the time of a frame may be off. */
+        const val ROUNDING = 1000L
+
+        fun aim(s: app.frame.Segment, us: Long, fps: Double) = aim(s.speed, s.startUs, s.inUs, s.outUs, fps, us)
+        private fun aim(speed: app.frame.Speed?, startUs: Long, inUs: Long, outUs: Long, fps: Double, us: Long): Long {
+            val half = (500_000 / fps).toLong()
+            if (speed == null) return (inUs + us - startUs).coerceIn(inUs, maxOf(inUs, outUs - 2 * half))
+            val t = speed.file((us - startUs + inUs).coerceIn(inUs, maxOf(inUs, outUs - 1)))
+            // At another speed most moments fall between two frames. The one that came on last is still there.
+            return maxOf(0, if (speed.back > 0) t + half - ROUNDING else t - half + ROUNDING)
+        }
+    }
 }
 
 private fun frames(us: Long) = Math.floorDiv(us * FfmpegAudio.RATE, 1_000_000L)
@@ -56,9 +78,11 @@ private class Voice(private val p: Playable, fromUs: Long, private val smoothIn:
     private var have = ByteArray(0)
     private var haveAt = 0L
     private var over = false
+    private val tape = p.speed?.let { Tape(p, it) }
 
     /** Adds this piece's part of the [n] frames from [pos] to [mix]. */
     fun add(mix: FloatArray, pos: Long, n: Int) {
+        if (tape != null) return tape.add(mix, pos, n, first, end, start, if (smoothIn) EDGE else 0, if (smoothOut) EDGE else 0)
         for (i in maxOf(pos, first) until minOf(pos + n, end)) {
             val want = i + shift
             if (!reach(want)) return
@@ -89,9 +113,85 @@ private class Voice(private val p: Playable, fromUs: Long, private val smoothIn:
         }
     }
 
-    override fun close() { a?.close(); a = null; over = true }
+    override fun close() { a?.close(); a = null; over = true; tape?.close() }
 
     private companion object { const val EDGE = 240 /* 5 ms fades stop cuts from clicking */ }
+}
+
+/** Plays a sound the way a tape would, faster or slower, backwards too. It is silent while the picture stands still. */
+private class Tape(private val p: Playable, private val speed: app.frame.Speed) : java.io.Closeable {
+    private var a: FfmpegAudio? = null
+    private var over = false
+    /** The block read last and where it lies in the file, when the reading can go on from there. */
+    private var have = ByteArray(0)
+    private var haveAt = -1L
+    /** Seconds of the file, the one used last at the end. */
+    private val parts = LinkedHashMap<Long, ShortArray>(4, .75f, true)
+    private var last: Pair<Long, ShortArray>? = null
+    private var gain = 1f
+
+    fun add(mix: FloatArray, pos: Long, n: Int, first: Long, end: Long, start: Long, fadeIn: Int, fadeOut: Int) {
+        val from = maxOf(pos, first); val to = minOf(pos + n, end)
+        if (to <= from) return
+        fun place(i: Long): Double { val c = speed.at(p.inUs + (i - start) * 1e6 / RATE); return ((if (speed.back > 0) speed.back - c else c) + p.soundShiftUs) * RATE / 1e6 }
+        var x = place(from); var step = 0.0; var way = 0.0
+        for (i in from until to) {
+            // Worked out for a few samples at a time: speeds hardly change within a millisecond.
+            if ((i - from) % FEW == 0L) { val n = minOf(FEW, to - i); x = place(i); way = (place(i + n) - x) / n; step = kotlin.math.abs(way) }
+            val y = x + way
+            gain = if (step < STILL) maxOf(0f, gain - 1f / FADE) else minOf(1f, gain + 1f / FADE)
+            var g = p.volume * gain
+            if (fadeIn > 0) g *= minOf(1f, (i - first + 1f) / fadeIn)
+            if (fadeOut > 0) g *= minOf(1f, (end - i).toFloat() / fadeOut)
+            val o = ((i - pos) * 2).toInt()
+            if (g > 0) for (side in 0..1) mix[o + side] += (if (step <= 1.01) between(x, side) else mean(minOf(x, y), step, side)) * g
+            x = y
+        }
+    }
+
+    private fun between(x: Double, side: Int): Float { val k = kotlin.math.floor(x).toLong(); val f = (x - k).toFloat(); return sample(k, side) * (1 - f) + sample(k + 1, side) * f }
+    /** Faster than recorded, every sample passed on the way counts. Leaving some out would add whistling. */
+    private fun mean(x: Double, step: Double, side: Int): Float {
+        var sum = 0.0; var k = kotlin.math.floor(x).toLong(); val end = x + step
+        while (k < end) { sum += sample(k, side) * (minOf(end, k + 1.0) - maxOf(x, k.toDouble())); k++ }
+        return (sum / step).toFloat()
+    }
+
+    private fun sample(k: Long, side: Int): Short {
+        if (k < 0) return 0
+        val c = k / RATE; val l = last
+        val part = if (l != null && l.first == c) l.second else (parts[c] ?: read(c).also { parts[c] = it; if (parts.size > 3) parts.remove(parts.keys.first()) }).also { last = c to it }
+        return part[((k - c * RATE) * 2).toInt() + side]
+    }
+
+    private fun read(c: Long): ShortArray {
+        val out = ShortArray(RATE * 2)
+        if (over && a == null) return out
+        val from = c * RATE; val to = from + RATE
+        try {
+            val r = a ?: p.sound!!.invoke().also { a = it }
+            if (haveAt < 0 || haveAt > from || from - haveAt > 2L * RATE) {
+                r.seek(maxOf(0, c * 1_000_000 - 100_000))
+                val (b, t) = r.next() ?: return out.also { haveAt = -1 }
+                have = b; haveAt = frames(maxOf(0, t))
+            }
+            while (haveAt < to) {
+                val size = have.size / 4
+                for (k in maxOf(haveAt, from) until minOf(haveAt + size, to)) for (side in 0..1) {
+                    val i = ((k - haveAt) * 4).toInt() + side * 2
+                    out[((k - from) * 2).toInt() + side] = (have[i].toInt() and 255 or (have[i + 1].toInt() shl 8)).toShort()
+                }
+                if (haveAt + size >= to) break // the rest of the block belongs to the next second
+                haveAt += size
+                have = r.next()?.first ?: return out.also { haveAt = -1 }
+            }
+        } catch (e: java.io.IOException) { over = true; close() }
+        return out
+    }
+
+    override fun close() { a?.close(); a = null; over = true }
+
+    private companion object { const val RATE = FfmpegAudio.RATE; const val FADE = 240; const val STILL = .01; const val FEW = 32L }
 }
 
 /** Mixes the sound of [items] from [fromUs] until [endUs], exactly in step with the picture. [emit] returns false to stop. */
@@ -100,7 +200,7 @@ fun timelineSound(items: List<Playable>, fromUs: Long, endUs: Long = items.maxOf
     val end = frames(endUs)
     val all = items.filter { it.sound != null && it.volume > 0f && it.endUs > fromUs }
     // A cut that nobody hears, because the same recording simply runs on, needs no fade.
-    fun runsOn(a: Playable, b: Playable) = a !== b && a.file == b.file && a.endUs == b.startUs && a.outUs == b.inUs && a.soundShiftUs == b.soundShiftUs && a.volume == b.volume
+    fun runsOn(a: Playable, b: Playable) = a !== b && a.file == b.file && a.endUs == b.startUs && a.outUs == b.inUs && a.soundShiftUs == b.soundShiftUs && a.volume == b.volume && a.speed == b.speed
     val waiting = all.sortedBy { it.startUs }.map { p -> Voice(p, fromUs, p.startUs < fromUs || all.none { runsOn(it, p) }, all.none { runsOn(p, it) }) }.toMutableList()
     val voices = ArrayList<Voice>()
     val mix = FloatArray(BLOCK * 2)

@@ -70,10 +70,14 @@ class GuideView(c: Context) : Control(c) {
         set(v) { if (field != v) { field = v; invalidate() } }
     var bands: List<Exposure.Band> = emptyList()
         set(v) { if (field !== v) { field = v; invalidate() } }
+    /** The corners of a picture that fingers can move, one after another around it, or null. */
+    var outline: FloatArray? = null
+        set(v) { if (!field.contentEquals(v)) { field = v; invalidate() } }
     private val box = RectF()
 
     override fun onDraw(c: Canvas) {
         if (picture.isEmpty) return
+        outline?.let { o -> line.color = Ui.ACCENT; line.strokeWidth = 1.5f * d; for (i in 0..3) c.drawLine(o[i * 2], o[i * 2 + 1], o[(i * 2 + 2) % 8], o[(i * 2 + 3) % 8], line); fill.color = Ui.ACCENT; for (i in 0..3) c.drawCircle(o[i * 2], o[i * 2 + 1], 4 * d, fill) }
         fun frame(w: Float, h: Float, color: Int) { box.set(picture.centerX() - w / 2, picture.centerY() - h / 2, picture.centerX() + w / 2, picture.centerY() + h / 2)
             line.color = 0x90000000.toInt(); line.strokeWidth = 3 * d; c.drawRect(box, line); line.color = color; line.strokeWidth = d; c.drawRect(box, line) }
         if (safe) { // SMPTE ST 2046-1

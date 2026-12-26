@@ -136,7 +136,7 @@ class MaskSpeed(private val c: Context, private val m: Media, private val open: 
     companion object {
         const val FRAMES = 240
         /** Where the test starts in the clip's file: at the playhead, or earlier if too little would be left of the clip. */
-        fun from(s: Segment, playheadUs: Long, fps: Double): Long = minOf(s.inUs + playheadUs - s.startUs, s.outUs - ((FRAMES + 5) * 1e6 / fps).toLong()).coerceAtLeast(s.inUs)
+        fun from(s: Segment, playheadUs: Long, fps: Double): Long = minOf(s.mediaTime(playheadUs), s.toUs - ((FRAMES + 5) * 1e6 / fps).toLong()).coerceAtLeast(s.fromUs)
         fun file(c: Context) = File(c.filesDir, "mask-test.txt")
         /** How much two masks cover the same place, from 0 to 1. */
         fun likeness(a: BooleanArray, b: BooleanArray): Double { var both = 0; var any = 0; for (i in a.indices) { if (a[i] && b[i]) both++; if (a[i] || b[i]) any++ }; return if (any == 0) 1.0 else both.toDouble() / any }

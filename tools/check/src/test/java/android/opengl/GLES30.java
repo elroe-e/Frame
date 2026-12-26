@@ -52,6 +52,9 @@ public class GLES30 {
     public static String glGetString(int n) { return org.lwjgl.opengles.GLES30.glGetString(n); }
     public static void glGenVertexArrays(int n, int[] v, int o) { org.lwjgl.opengles.GLES30.glGenVertexArrays(v); }
     public static void glBindVertexArray(int v) { org.lwjgl.opengles.GLES30.glBindVertexArray(v); }
+    public static void glBlendFunc(int a, int b) { org.lwjgl.opengles.GLES30.glBlendFunc(a, b); }
+    public static void glBlendColor(float r, float g, float b, float a) { org.lwjgl.opengles.GLES30.glBlendColor(r, g, b, a); }
+    public static void glGenerateMipmap(int t) { org.lwjgl.opengles.GLES30.glGenerateMipmap(t); }
     public static void glEnable(int c) { org.lwjgl.opengles.GLES30.glEnable(c); }
     public static void glScissor(int x, int y, int w, int h) { org.lwjgl.opengles.GLES30.glScissor(x, y, w, h); }
     public static void glClear(int m) { org.lwjgl.opengles.GLES30.glClear(m); }

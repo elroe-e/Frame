@@ -104,7 +104,7 @@ fun Timeline.replace(m: Media, at: Long): Timeline {
         val sound = s.id != old.id && s.link != null && s.link == old.link
         if (s.id == old.id || (sound && m.hasSound && laneOf(s.id)?.locked == false)) (part.first + s.startUs - old.startUs).let { from ->
             // Keys stay at their place in the piece. Grades shared between pieces belong to the old clip.
-            s.copy(media = m.id, inUs = from, outUs = from + s.lengthUs, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
+            s.copy(media = m.id, inUs = from, outUs = from + s.lengthUs, speed = null, pose = s.pose.timed { it + from - s.inUs }, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
                 .let { if (it.shared) it.copy(shared = false, version = null, versions = emptyList()) else it } } else s
     }.let { t -> // sound that reached beyond the picture keeps only what the new file has, in whole frames
         val zero = part.first - old.startUs; val length = m.info?.durationUs ?: 0
@@ -249,7 +249,7 @@ fun Timeline.trim(ids: Set<String>, start: Boolean, byUs: Long, ripple: Boolean,
             hi = minOf(hi, s.lengthUs - frame)
         } else {
             lo = maxOf(lo, frame - s.lengthUs)
-            hi = minOf(hi, maxOf(0, length(s) - s.outUs), if (ripple) hi else (l.getOrNull(i + 1)?.takeIf { it.id !in ids }?.startUs ?: Long.MAX_VALUE / 2) - s.endUs)
+            hi = minOf(hi, maxOf(0, s.wholeUs(length(s)) - s.outUs), if (ripple) hi else (l.getOrNull(i + 1)?.takeIf { it.id !in ids }?.startUs ?: Long.MAX_VALUE / 2) - s.endUs)
         }
     }
     val edge = if (start) all.minOf { it.startUs } else all.maxOf { it.endUs }
@@ -271,6 +271,89 @@ fun Timeline.trim(ids: Set<String>, start: Boolean, byUs: Long, ripple: Boolean,
 }
 
 private fun Timeline.even() = lanes { it.evened(rate) }
+
+/** The nearest time of a frame to [edge] moved by [by], but within limits that are counted from [edge]. */
+private fun Timeline.within(edge: Long, by: Long, lo: Long, hi: Long): Long {
+    if (hi < lo) return 0
+    var to = rate.snap(edge + by.coerceIn(lo, hi))
+    if (to - edge > hi) to = rate.us(rate.frame(to) - 1)
+    if (to - edge < lo) to = rate.us(rate.frame(to) + 1)
+    return if (to - edge in lo..hi) to - edge else 0
+}
+
+/** The neighbours that touch a piece on its track. */
+private fun Timeline.beside(s: Segment): Pair<Segment?, Segment?> { val l = laneOf(s.id)!!.items; val i = l.indexOfFirst { it.id == s.id }
+    return l.getOrNull(i - 1)?.takeIf { it.endUs == s.startUs } to l.getOrNull(i + 1)?.takeIf { it.startUs == s.endUs } }
+
+private fun Timeline.pick(ids: Set<String>): List<Segment> {
+    freeAll(ids)
+    if (lanes.any { l -> l.items.count { it.id in ids } > 1 }) throw Refused("Trim one clip on a track at a time.")
+    return items.filter { it.id in ids }
+}
+
+/** Moves the cut between pieces and the ones beside them. One gets longer by what the other gets shorter, and nothing else moves. */
+fun Timeline.roll(ids: Set<String>, start: Boolean, byUs: Long, length: (Segment) -> Long): Timeline {
+    val cuts = pick(ids).mapNotNull { s -> beside(s).let { (a, b) -> if (start) a?.let { it to s } else b?.let { s to it } } }
+    if (cuts.isEmpty()) throw Refused("There is no clip right beside this end.")
+    val frame = rate.us(1)
+    val by = within(cuts[0].second.startUs, byUs, cuts.maxOf { (a, b) -> maxOf(frame - a.lengthUs, -b.inUs) }, cuts.minOf { (a, b) -> minOf(maxOf(0, a.wholeUs(length(a)) - a.outUs), b.lengthUs - frame) })
+    if (by == 0L) return this
+    val left = cuts.mapTo(HashSet()) { it.first.id }; val right = cuts.mapTo(HashSet()) { it.second.id }
+    // A piece in the middle of three can be on both sides, when a cut on another track is linked to its other end.
+    return map { s -> s.let { if (it.id in left) it.copy(outUs = it.outUs + by) else it }.let { if (it.id in right) it.copy(startUs = it.startUs + by, inUs = it.inUs + by) else it } }.even()
+}
+
+/** Shows another part of the file in the same place. Keyframes of the picture's place stay where they are on the timeline. */
+fun Timeline.slip(ids: Set<String>, byUs: Long, length: (Segment) -> Long): Timeline {
+    val all = pick(ids).ifEmpty { return this }
+    val by = within(0, byUs, all.maxOf { -it.inUs }, all.minOf { maxOf(0, it.wholeUs(length(it)) - it.outUs) })
+    return if (by == 0L) this else map { s -> if (s.id !in ids) s else s.copy(inUs = s.inUs + by, outUs = s.outUs + by, pose = s.pose.timed { it + by }) }
+}
+
+/** Moves pieces between their neighbours, which get longer and shorter to make up for it. */
+fun Timeline.slide(ids: Set<String>, byUs: Long, length: (Segment) -> Long): Timeline {
+    val all = pick(ids).ifEmpty { return this }
+    val frame = rate.us(1); var lo = Long.MIN_VALUE / 4; var hi = Long.MAX_VALUE / 4
+    val left = HashSet<String>(); val right = HashSet<String>()
+    for (s in all) {
+        val (a, b) = beside(s); val l = laneOf(s.id)!!.items; val i = l.indexOf(s)
+        lo = maxOf(lo, if (a != null) frame - a.lengthUs else (l.getOrNull(i - 1)?.endUs ?: 0) - s.startUs, if (b != null) -b.inUs else lo)
+        hi = minOf(hi, if (b != null) b.lengthUs - frame else l.getOrNull(i + 1)?.let { it.startUs - s.endUs } ?: hi, if (a != null) maxOf(0, a.wholeUs(length(a)) - a.outUs) else hi)
+        a?.let { left += it.id }; b?.let { right += it.id }
+    }
+    val by = within(all.minOf { it.startUs }, byUs, lo, hi)
+    if (by == 0L) return this
+    return map { s -> when (s.id) { in ids -> s.copy(startUs = s.startUs + by); in left -> s.copy(outUs = s.outUs + by); in right -> s.copy(startUs = s.startUs + by, inUs = s.inUs + by); else -> s } }.even()
+}
+
+/** The piece at another speed. It shows the same part of its file, so its length changes. */
+private fun Segment.at(new: Speed?, rate: Rate): Segment {
+    val n = new?.takeIf { !it.plain }; val old = speed
+    /** Where a time of the old clock is on the new one. Within a hold it stays as far from the beginning of that. */
+    fun carry(c: Long): Long { val p = old?.place(c) ?: c; return (n?.clock(p) ?: p) + minOf(c - (old?.clock(p) ?: p), n?.holdAt(p) ?: 0).coerceAtLeast(0) }
+    val same = (old?.back ?: 0) > 0 == (n?.back ?: 0) > 0
+    val a = if (same) carry(inUs) else if (n != null && n.back > 0) n.clock(maxOf(0, n.back - toUs)) else n?.clock(fromUs) ?: fromUs
+    val b = if (same) carry(outUs) else if (n != null && n.back > 0) n.clock(maxOf(0, n.back - fromUs)) else n?.clock(toUs) ?: toUs
+    val length = maxOf(1, rate.frame(startUs + b - a) - rate.frame(startUs)).let { rate.us(rate.frame(startUs) + it) - startUs }
+    return copy(speed = n, inUs = a, outUs = a + length, pose = pose.timed { if (same) carry(it) else a + Math.round((it - inUs) * (length.toDouble() / lengthUs)) })
+}
+
+/**
+ * Gives pieces another speed. Each still starts where it did. With [ripple] what comes later moves along; without it a piece
+ * that gets longer ends at its neighbour.
+ */
+fun Timeline.retime(ids: Set<String>, ripple: Boolean, f: (Segment) -> Speed?): Timeline {
+    freeAll(ids)
+    return items.filter { it.id in ids }.groupBy { it.link ?: it.id }.values.sortedByDescending { l -> l.minOf { it.startUs } }.fold(this) { t, l ->
+        val group = l.mapTo(HashSet()) { it.id }
+        val new = l.associate { s -> s.id to s.at(f(s), rate) }
+        val by = new.values.maxOf { it.endUs } - l.maxOf { it.endUs }
+        val ends = l.associate { t.laneOf(it.id)!!.id to it.endUs }; val end = l.minOf { it.endUs }
+        val room = if (ripple && by > 0) t.ripple(end, by, group, ends) else t
+        val put = room.lanes { x -> x.copy(items = x.items.mapIndexed { i, s -> new[s.id]?.let { n -> val next = x.items.getOrNull(i + 1)?.startUs ?: Long.MAX_VALUE; if (n.endUs > next) n.copy(outUs = n.inUs + next - n.startUs) else n } ?: s }) }
+        (if (ripple && by < 0) put.ripple(end, by, group, ends) else put).even()
+    }
+}
 
 fun Timeline.link(ids: Set<String>, on: Boolean): Timeline {
     freeAll(ids)
@@ -315,7 +398,7 @@ fun Timeline.near(us: Long, reach: Long, without: Set<String>, playhead: Long): 
 
 /** Whether a piece hides everything under it. */
 fun Document.covers(s: Segment, t: Timeline = timeline): Boolean {
-    if (s.opacity < 1f || s.blend != Blend.NORMAL || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
+    if (s.opacity < 1f || !s.pose.plain || s.blend != Blend.NORMAL || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
     val (w, h) = get(s.media)?.shape ?: return false
     return s.fill || kotlin.math.abs(w.toDouble() * t.height / h / t.width - 1) < .002
 }

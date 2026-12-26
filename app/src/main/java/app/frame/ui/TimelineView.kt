@@ -36,6 +36,8 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         fun trim(id: String, start: Boolean, byUs: Long, done: Boolean) {}
         /** Moves by a time and a number of tracks from where the drag began. */
         fun move(id: String, byUs: Long, up: Int, done: Boolean) {}
+        /** Drags a chosen piece itself, see [whole]. */
+        fun shift(id: String, byUs: Long, done: Boolean) {}
         fun lane(l: Lane, x: Float, y: Float) {}
         fun marker(m: Marker) {}
         fun gap(l: Lane, us: Long) {}
@@ -47,6 +49,8 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         set(v) { field = v; invalidate() }
     var timeUs = 0L
         set(v) { field = v; contentDescription = "Timeline at ${timecode(v, shown.rate.fps)}"; invalidate() }
+    /** Whether a finger on a chosen piece drags what is inside of it at once, and its edges do nothing. */
+    var whole = false
     /** Keyframes to show in the slim form. */
     var marks: List<Long> = emptyList()
         set(v) { if (field == v) return; field = v; invalidate() }
@@ -64,7 +68,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
     private var held: Segment? = null
     private var heldRows: List<Row> = emptyList()
     private var moved = false
-    private enum class Mode { NONE, SCROLL, START, END, PINCH, MOVE }
+    private enum class Mode { NONE, SCROLL, START, END, PINCH, MOVE, SHIFT }
 
     private val ink = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val photo = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -112,6 +116,9 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
             c.restore()
         }
         if (!slim) write(c, name(s), from + (if (s.id in chosen) 12 else 6) * d, top + 14 * d, box.right - from - (if (s.id in chosen) 24 else 10) * d, 11f, Ui.TEXT)
+        if (!slim && s.id in chosen) for (t in s.pose.keys.values.flatMap { it.keys }.map { it.us - s.inUs + s.startUs }.distinct()) if (t in s.startUs..s.endUs) {
+            val x = x(t); val y = bottom - 7 * d; fill.color = Ui.ACCENT; round.reset(); round.moveTo(x, y - 4 * d); round.lineTo(x + 4 * d, y); round.lineTo(x, y + 4 * d); round.lineTo(x - 4 * d, y); round.close(); c.drawPath(round, fill)
+        }
         if (!on || !s.on) { fill.color = Color.argb(150, 16, 16, 18); c.drawRoundRect(box, r, r, fill) }
         val picked = if (slim) now else s.id in chosen
         if (picked) {
@@ -211,9 +218,9 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
                 downX = e.x; downY = e.y; fromUs = timeUs; fromDown = down; moved = false; mode = Mode.SCROLL
                 held = null
                 if (!slim && e.y >= ruler && e.x >= head) {
-                    val edge = edgeAt(e.x, e.y)
+                    val edge = if (whole) null else edgeAt(e.x, e.y)
                     if (edge != null) { held = edge.first; mode = if (edge.second) Mode.START else Mode.END }
-                    else pieceAt(rowAt(e.y), e.x)?.let { held = it; postDelayed(longPress, 350) }
+                    else pieceAt(rowAt(e.y), e.x)?.let { held = it; if (whole && it.id in chosen) mode = Mode.SHIFT else postDelayed(longPress, 350) }
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> { removeCallbacks(longPress); finish(by, e.y); mode = Mode.PINCH }
@@ -228,12 +235,13 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
                     }
                     Mode.START, Mode.END -> hands.trim(held!!.id, mode == Mode.START, by, false)
                     Mode.MOVE -> hands.move(held!!.id, by, up(e.y), false)
+                    Mode.SHIFT -> hands.shift(held!!.id, by, false)
                     else -> {}
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
-                if (moved) finish(by, e.y) else if (e.actionMasked == MotionEvent.ACTION_UP && mode == Mode.SCROLL) tap(e.x, e.y)
+                if (moved) finish(by, e.y) else if (e.actionMasked == MotionEvent.ACTION_UP && (mode == Mode.SCROLL || mode == Mode.SHIFT)) tap(e.x, e.y)
                 mode = Mode.NONE
             }
         }
@@ -244,6 +252,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         if (!moved) return
         if (mode == Mode.START || mode == Mode.END) hands.trim(held!!.id, mode == Mode.START, by, true)
         if (mode == Mode.MOVE) hands.move(held!!.id, by, up(y), true)
+        if (mode == Mode.SHIFT) hands.shift(held!!.id, by, true)
         moved = false
     }
 

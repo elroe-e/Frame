@@ -60,13 +60,14 @@ class Program(vararg stages: Pair<Int, String>) {
 }
 
 /** An off-screen image that can be drawn into and then read as a texture. */
-class Target(val width: Int, val height: Int, format: Int) {
+class Target(val width: Int, val height: Int, format: Int, /** Also holds smaller copies of the picture, see [shrink]. */ small: Boolean = false) {
     /** Graphics chips need not blend between the pixels of 32-bit textures. */
     val texture = newTexture(GL.GL_TEXTURE_2D, if (format == GL.GL_RGBA32F) GL.GL_NEAREST else GL.GL_LINEAR)
     private val fbo = IntArray(1)
 
     init {
-        GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, format, width, height)
+        GL.glTexStorage2D(GL.GL_TEXTURE_2D, if (small) 32 - Integer.numberOfLeadingZeros(maxOf(width, height)) else 1, format, width, height)
+        if (small) GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
         GL.glGenFramebuffers(1, fbo, 0)
         bind()
         GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, texture, 0)
@@ -77,6 +78,9 @@ class Target(val width: Int, val height: Int, format: Int) {
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo[0])
         GL.glViewport(0, 0, width, height)
     }
+
+    /** Makes the smaller copies from what was drawn. */
+    fun shrink() { GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, texture); GL.glGenerateMipmap(GL.GL_TEXTURE_2D) }
 
     fun release() {
         GL.glDeleteFramebuffers(1, fbo, 0)
@@ -180,8 +184,27 @@ class Renderer(with: Renderer? = null) {
         GL.glDisable(GL.GL_DITHER)
     }
 
+    /** The frame loaded last without what [mix] put over it. */
+    private var pure: Target? = null
+    private var isPure = false
+
+    /** Lays the frame that comes next over the one that was loaded, by [share]. Again for the same two frames when another share is needed. */
+    fun mix(f: Planes, y: YuvToCode, share: Float) {
+        val s = source ?: return
+        val p = pure?.takeIf { it.width == s.width && it.height == s.height } ?: Target(s.width, s.height, GL.GL_RGBA16F).also { pure?.release(); pure = it; isPure = false }
+        fun put(from: Target, to: Target) {
+            to.bind(); GL.glUseProgram(copy.id); texture(0, GL.GL_TEXTURE_2D, from.texture)
+            copy.set("uTex", 0); copy.set("uDither", 0f); draw(copy, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+        }
+        if (!isPure) put(s, p) else put(p, s)
+        GL.glBlendColor(0f, 0f, 0f, share); GL.glBlendFunc(CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA)
+        over = true
+        try { load(f, y) } finally { over = false; GL.glDisable(BLEND); isPure = true }
+    }
+    private var over = false
+
     private fun sourceOf(w: Int, h: Int): Target {
-        frame++
+        frame++; isPure = false
         source?.let { if (it.width == w && it.height == h) return it; it.release() }
         return Target(w, h, GL.GL_RGBA16F).also { source = it }
     }
@@ -240,6 +263,7 @@ class Renderer(with: Renderer? = null) {
         planar.set("uScale", 1f / ((1 shl f.depth) - 1))
         GL.glUniform2i(planar["uSub"], f.subX, f.subY)
         yuv(planar, y)
+        if (over) GL.glEnable(BLEND)
         draw(planar)
     }
 
@@ -784,6 +808,7 @@ class Renderer(with: Renderer? = null) {
 
     companion object {
         val WHOLE = listOf(0f, 0f, 1f, 1f)
+        private const val BLEND = 0x0BE2; private const val CONSTANT_ALPHA = 0x8003; private const val ONE_MINUS_CONSTANT_ALPHA = 0x8004
         /** How far the looks for the edge of a subject reach, in pixels of the model's mask. Looking further finds more hair, but on moving clips it dropped parts of people and lit walls of a similar color. */
         private val LOOKS = floatArrayOf(1f, .5f, .25f)
     }

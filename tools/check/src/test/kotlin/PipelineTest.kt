@@ -1,3 +1,6 @@
+import app.frame.Posed
+import app.frame.Segment
+import app.frame.Speed
 import app.frame.color.*
 import app.frame.gl.*
 import app.frame.media.*
@@ -492,6 +495,87 @@ class PipelineTest {
         // Zoomed in, a stack shows the same detail as the matching part of the whole.
         val z = draw(480, 270) { m.draw(listOf(pic(r, 1920, 1080, g = g), pic(e, 64, 36, o = 0f)), 3840 to 2160, Box(-960f, -270f, 1920f, 1080f), 0f, true) }
         var worst = 0f; for (y in 2 until 268) for (x in 2 until 478) for (c in 0..2) worst = max(worst, abs(z[(y * 480 + x) * 4 + c] - old[((1080 - 270 - 270 + y) * 1920 + 960 + x) * 4 + c])); assertEquals(0f, worst, 1.5f / 1023)
+    }
+
+    /** Frame n of this clip has the brightness 100 + n. Every speed shows the frames that its numbers say, in the export and for the players. */
+    @Test fun otherSpeedsShowTheRightFrames() {
+        FfmpegSource(File(clips, "counter.mp4").path).use { s ->
+            fun frames(speed: Speed, from: Long = 0, n: Int): List<Double> {
+                val p = Segment("s", "m", from, from + 60_000_000).copy(startUs = 1_000_000, speed = speed); var now = 0.0; var alone = 0.0
+                fun value(f: Planes) = Math.round(f.timeUs / 40_000.0).also { k -> val l = f.data[0].duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort(f.strides[0] * 20 + 40).toInt() and 0xffff; assertEquals("the picture of frame $k", (100.0 + k) * 4, l.toDouble(), 3.0) }.toDouble()
+                return Turned(s, p, speed, { now = value(it); alone = now }) { f, part -> now = alone + (value(f) - alone) * part }.use { t -> List(n) { i -> t.show(p.startUs + i * 40_000L); now } }
+            }
+            assertEquals(List(30) { it / 2.0 }, frames(Speed(.5f), n = 30)); assertEquals(List(30) { (it / 2).toDouble() }, frames(Speed(.5f).copy(mix = false), n = 30))
+            assertEquals(List(16) { it * 3.0 }, frames(Speed(3f), n = 16)); assertEquals(List(50) { 49.0 - it }, frames(Speed(1f).turned(2_000_000, 25.0), n = 50))
+            assertEquals(List(60) { 49 - it / 2.0 }, frames(Speed(.5f).turned(2_000_000, 25.0), n = 60)); assertEquals(List(9) { 49.0 - 5 * it }, frames(Speed(5f).turned(2_000_000, 25.0), n = 9))
+            assertEquals("a freeze", List(10) { it.toDouble() } + List(25) { 10.0 } + List(10) { 10.0 + it }, frames(Speed(1f).hold(400_000, 1_000_000), n = 45))
+            assertEquals("from the middle", List(20) { 20 + it / 4.0 }, frames(Speed(.25f), 3_200_000, 20))
+            // The players look for the frame that is less than half of one away from this time.
+            for (v in listOf(Speed(.4f), Speed(2.5f), Speed(.4f).turned(2_000_000, 25.0), Speed(2.5f).turned(2_000_000, 25.0), Speed(1f).with(400_000) { it.copy(ramp = 300_000, speed = .3f) }.hold(480_000, 500_000))) {
+                val out = Playable("s", 1_000_000, 0, 1_600_000, 25.0, 0f, "", { error("") }, null, speed = v)
+                val want = frames(v.copy(mix = false), n = 18)
+                for (i in 0 until 18) { val at = out.aim(1_000_000 + i * 40_000L); val f = (0..49).first { it * 40_000L >= at - 20_000 }; assertEquals("$v at $i", want[i], f.toDouble(), 0.0) }
+            }
+        }
+    }
+
+    @Test fun otherSpeedsOfSound() {
+        // A tone of 1000 Hz that starts at 0.5 s.
+        fun play(v: Speed, sec: Double, start: Long = 0): Pair<Double, (Double, Double) -> Double> {
+            val o = java.io.ByteArrayOutputStream(); val p = Playable("s", start, 0, (sec * 1e6).toLong(), 25.0, 1f, "f", { error("") }, { FfmpegAudio(File(clips, "counter.mp4").path) }, speed = v)
+            timelineSound(listOf(p), start) { o.write(it); true }; val b = java.nio.ByteBuffer.wrap(o.toByteArray()).order(java.nio.ByteOrder.LITTLE_ENDIAN); val n = o.size() / 4; val x = FloatArray(n) { b.getShort(it * 4) / 32768f }
+            fun hz(a: Double, z: Double): Double { val i = (a * 48000).toInt(); val j = min(n - 1, (z * 48000).toInt()); return (i until j).count { x[it] <= 0 && x[it + 1] > 0 } / ((j - i) / 48000.0) }
+            assertEquals(sec, n / 48000.0, .001); return (0 until n).first { abs(x[it]) > .05f } / 48000.0 to ::hz
+        }
+        play(Speed(1f).with(1_900_000) { it.copy(speed = 1.01f) }, 1.8).let { (at, hz) -> assertEquals(.5, at, .002); assertEquals(1000.0, hz(.6, 1.6), 2.0) }
+        play(Speed(2f), .9).let { (at, hz) -> assertEquals(.25, at, .002); assertEquals(2000.0, hz(.3, .8), 5.0) }
+        play(Speed(.5f), 3.6).let { (at, hz) -> assertEquals(1.0, at, .002); assertEquals(500.0, hz(1.2, 3.4), 2.0) }
+        play(Speed(1f).turned(2_000_000, 25.0), 1.9).let { (at, hz) -> assertEquals(0.0, at, .01); assertEquals(1000.0, hz(.1, 1.3), 2.0); assertEquals("quiet before it began", 0.0, hz(1.52, 1.85), 0.0) }
+        play(Speed(1f).hold(1_000_000, 1_000_000), 2.8).let { (at, hz) -> assertEquals(.5, at, .002); assertEquals("silent in a freeze", 0.0, hz(1.02, 1.98), 1.0); assertEquals(1000.0, hz(2.05, 2.7), 2.0) }
+    }
+
+    /** Two frames laid over each other, and the first alone again. */
+    @Test fun blendsFrames() {
+        FfmpegSource(File(clips, "counter.mp4").path).use { s ->
+            fun shot() = draw(16, 9) { r.grade(Recipe(emptyList(), out = Output(Look.LOG)), 0f, false) }[64 * 4]
+            r.load(s.next()!!, std(s.info)); val a = shot(); s.seek(1_600_000); val f = s.next()!!; r.mix(f, std(s.info), .25f); val q = shot(); r.mix(f, std(s.info), .75f); val t = shot(); r.mix(f, std(s.info), 0f); val again = shot(); r.load(f, std(s.info)); val b = shot()
+            assertTrue(b > a + .1f); assertEquals(a + (b - a) * .25f, q, .002f); assertEquals(a + (b - a) * .75f, t, .002f); assertEquals(a, again, 5e-4f)
+        }
+    }
+
+    /** Pictures that were moved, zoomed, turned and cropped. */
+    @Test fun posesPictures() {
+        val a = Renderer(r); val b = Renderer(r); val m = Compositor(); flat(a, 64, 36, 700); flat(b, 64, 36, 300); val all = Box(0f, 0f, 160f, 90f); val c = 160 to 90; val va = 700 / 1023f; val vb = 300 / 1023f
+        fun pose(x: Float = 0f, y: Float = 0f, z: Float = 1f, turn: Float = 0f, l: Float = 0f, t: Float = 0f, soft: Float = 0f) = Posed(x, y, z, turn, l, t, 0f, 0f, soft, false, false)
+        fun of(e: Renderer, p: Posed?, o: Float = 1f) = Picture(e, Recipe(emptyList(), out = Output(Look.LOG)), 0, 64, 36, opacity = o, pose = p)
+        fun at(o: FloatArray, x: Int, y: Int) = o[(y * 160 + x) * 4]
+        val small = draw(160, 90) { m.draw(listOf(of(a, null), of(b, pose(.25f, .25f, .4f))), c, all, 0f, false) }
+        // 64 by 36 pixels around (120, 67.5): from 88 to 152 and from 49.5 to 85.5.
+        for ((x, y) in listOf(88 to 60, 151 to 60, 120 to 50, 120 to 84)) assertEquals("$x $y", vb, at(small, x, y), .002f)
+        for ((x, y) in listOf(87 to 60, 152 to 60, 120 to 48, 120 to 86, 5 to 5)) assertEquals("$x $y", va, at(small, x, y), .002f)
+        assertEquals("half a pixel at the edge", (va + vb) / 2, at(small, 120, 49), .01f)
+        val turned = draw(160, 90) { m.draw(listOf(of(a, null), of(b, pose(z = .5f, turn = 90f))), c, all, 0f, false) }
+        assertEquals(vb, at(turned, 80, 10), .002f); assertEquals(vb, at(turned, 60, 45), .002f); assertEquals(va, at(turned, 50, 45), .002f); assertEquals(va, at(turned, 110, 45), .002f)
+        val cut = draw(160, 90) { m.draw(listOf(of(a, null), of(b, pose(l = .5f, t = .2f))), c, all, 0f, false) }; assertEquals(va, at(cut, 79, 60), .002f); assertEquals(vb, at(cut, 81, 60), .002f); assertEquals(va, at(cut, 120, 17), .002f); assertEquals(vb, at(cut, 120, 19), .002f)
+        val soft = draw(160, 90) { m.draw(listOf(of(a, null), of(b, pose(l = .25f, soft = .4f))), c, all, 0f, false) }; assertEquals("a soft edge, in the middle of its way", (va + vb) / 2, at(soft, 40 + 18, 45), .03f)
+        assertEquals("alone it lies on black", 0f, at(draw(160, 90) { m.draw(listOf(of(b, pose(z = .5f))), c, all, 0f, true) }, 10, 10), 0f)
+        // A real picture: left where it is it stays the same, the view for the screen and the one for the file agree, and close up too.
+        FfmpegSource(File(clips, "hevc422.mp4").path).use { s -> r.load(s.next()!!, std(s.info)) }; val g = Recipe(serial(Grade(exposure = .4f, contrast = 1.2f))); val big = Box(0f, 0f, 1920f, 1080f); val hd = 1920 to 1080
+        fun one(p: Posed?) = listOf(Picture(r, g, 0, 1920, 1080, pose = p))
+        val old = draw(1920, 1080) { m.draw(one(null), hd, big, 0f, false) }; val same = draw(1920, 1080) { m.draw(one(pose()), hd, big, 0f, false) }
+        assertEquals(0f, old.indices.maxOf { abs(old[it] - same[it]) }, 1.5f / 1023)
+        val q = pose(.1f, -.05f, 1.6f, 20f); val file = draw(1920, 1080) { m.draw(one(q), hd, big, 0f, false) }; val screen = draw(1920, 1080) { m.draw(one(q), hd, big, 0f, true) }; val close = draw(480, 270) { m.draw(one(q), hd, Box(-960f, -270f, 1920f, 1080f), 0f, false) }
+        for (y in 0 until 1080 step 11) for (x in 0 until 1920 step 11) assertEquals(file[(y * 1920 + x) * 4], screen[((1079 - y) * 1920 + x) * 4], 1.5f / 1023)
+        for (y in 0 until 270 step 7) for (x in 0 until 480 step 7) assertEquals(file[((270 + y) * 1920 + 960 + x) * 4], close[(y * 480 + x) * 4], 1.5f / 1023)
+    }
+
+    /** Fine stripes do not turn into coarse ones when a picture is made very small. */
+    @Test fun smallPicturesStayClean() {
+        val e = Renderer(r); val m = Compositor(); val w = 1920; val h = 1080; val y = java.nio.ByteBuffer.allocateDirect(w * h * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val u = java.nio.ByteBuffer.allocateDirect(w * h).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until w * h) y.putShort(i * 2, (if (i % w / 3 % 2 == 0) 200 else 800).toShort()); for (i in 0 until w * h / 2) u.putShort(i * 2, 512)
+        e.load(Planes(w, h, 10, 2, 1, arrayOf(y, u, u), intArrayOf(w * 2, w, w), 0), YuvToCode(true, false, 10, false))
+        val o = draw(480, 270) { m.draw(listOf(Picture(e, Recipe(emptyList(), out = Output(Look.LOG)), 0, w, h, pose = Posed(0f, 0f, .4f, 0f, 0f, 0f, 0f, 0f, 0f, false, false))), 1920 to 1080, Box(0f, 0f, 480f, 270f), 0f, false) }
+        val l = (170 until 310).map { o[(135 * 480 + it) * 4] }; assertTrue("stripes of ${l.min()} to ${l.max()}", l.max() - l.min() < .15f)
     }
 
     /** A steadied picture is graded first and then warped. */

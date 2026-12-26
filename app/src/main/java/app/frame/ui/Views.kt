@@ -419,12 +419,45 @@ class Viewer(
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap(); return true }
         override fun onDoubleTap(e: MotionEvent): Boolean { onDoubleTap(e.x, e.y); return true }
         override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (b.pointerCount == 1 && !pinch.isInProgress) onZoom(1f, b.x, b.y, -dx, -dy)
+            if (onPlace == null && b.pointerCount == 1 && !pinch.isInProgress) onZoom(1f, b.x, b.y, -dx, -dy)
             return true
         }
     })
 
-    override fun dispatchTouchEvent(e: MotionEvent): Boolean { pinch.onTouchEvent(e); return super.dispatchTouchEvent(e) }
+    /**
+     * Set while fingers move the picture itself. Gets how many times as large it became, the way it went in pixels, how far it
+     * turned in degrees, all since the first finger came down, and whether the fingers are gone.
+     */
+    var onPlace: ((Float, Float, Float, Float, Boolean) -> Unit)? = null
+    /** What the fingers did before one was added or taken away. */
+    private var size = 1f; private var goneX = 0f; private var goneY = 0f; private var turn = 0f
+    private var start: FloatArray? = null
+    private var going = false
+    /** The middle of the fingers, and between the first two their distance and direction. */
+    private fun fingers(e: MotionEvent, without: Int = -1): FloatArray {
+        val l = (0 until e.pointerCount).filter { it != without }; val x = l.map { e.getX(it) }; val y = l.map { e.getY(it) }
+        return floatArrayOf(x.average().toFloat(), y.average().toFloat(), if (l.size > 1) kotlin.math.hypot(x[1] - x[0], y[1] - y[0]).coerceAtLeast(1f) else 0f, if (l.size > 1) Math.toDegrees(kotlin.math.atan2((y[1] - y[0]).toDouble(), (x[1] - x[0]).toDouble())).toFloat() else 0f)
+    }
+    private fun place(e: MotionEvent, f: (Float, Float, Float, Float, Boolean) -> Unit) {
+        val s = start
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { size = 1f; goneX = 0f; goneY = 0f; turn = 0f; going = false; start = fingers(e) }
+            MotionEvent.ACTION_POINTER_DOWN -> start = fingers(e)
+            MotionEvent.ACTION_POINTER_UP -> start = fingers(e, e.actionIndex)
+            MotionEvent.ACTION_MOVE -> if (s != null) {
+                val n = fingers(e); val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+                if (!going && e.pointerCount == 1 && kotlin.math.hypot(n[0] - s[0], n[1] - s[1]) < slop) return
+                going = true
+                goneX += n[0] - s[0]; goneY += n[1] - s[1]
+                if (s[2] > 0 && n[2] > 0) { size *= n[2] / s[2]; turn += ((n[3] - s[3] + 540) % 360) - 180 }
+                start = n
+                f(size, goneX, goneY, turn, false)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { if (going) f(size, goneX, goneY, turn, true); going = false; start = null }
+        }
+    }
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean { val f = onPlace; if (f != null) place(e, f) else pinch.onTouchEvent(e); return super.dispatchTouchEvent(e) }
     override fun onInterceptTouchEvent(e: MotionEvent) = e.pointerCount > 1
     override fun onTouchEvent(e: MotionEvent) = touch.onTouchEvent(e) || true
 }

@@ -70,7 +70,15 @@ import app.frame.overwrite
 import app.frame.removeLane
 import app.frame.replace
 import app.frame.rippleDelete
+import app.frame.roll
+import app.frame.set
+import app.frame.slide
+import app.frame.slip
 import app.frame.swap
+import app.frame.Posed
+import app.frame.Prop
+import app.frame.posed
+import app.frame.value
 import app.frame.trim
 import app.frame.visible
 import app.frame.color.Corner
@@ -119,6 +127,12 @@ private enum class Page(val label: String, val icon: Int, val later: String = ""
     DELIVER("Deliver", R.drawable.ic_deliver),
 }
 
+/** What dragging does to the chosen clip on the Edit page. */
+private enum class Trimming(val label: String, val says: String) {
+    TRIM("Trim", "Trim: drag an end of the clip"), ROLL("Roll", "Roll: drag an end, the clip beside it makes up for it"),
+    SLIP("Slip", "Slip: drag the clip to show another part of it"), SLIDE("Slide", "Slide: drag the clip along between its neighbours")
+}
+
 /** Ways to put a clip on the timeline. */
 enum class Placing(val label: String, val done: String) { INSERT("Insert", "Inserted"), OVER("Overwrite", "Placed"), REPLACE("Replace", "Replaced"), TOP("On top", "Placed on top"), APPEND("Append", "Added") }
 
@@ -129,11 +143,12 @@ class MainActivity : Activity() {
     internal var line = Timeline.empty("", "")
         private set
     /** Pieces chosen on the Edit page. */
-    private var chosen: Set<String> = emptySet()
+    internal var chosen: Set<String> = emptySet()
     /** How the tools on the Edit page behave. */
     private var snapping = true
     private var linking = true
-    private var rippling = true
+    internal var rippling = true
+    private var trimming = Trimming.TRIM
     internal var posUs = 0L
         private set
     /** The pool clip being looked at on the Media page, in place of the timeline. */
@@ -222,6 +237,8 @@ class MainActivity : Activity() {
     private lateinit var tools: LinearLayout
     private lateinit var inspector: LinearLayout
     private lateinit var opacity: Slider
+    private lateinit var clipPanel: ClipPanel
+    private lateinit var cutView: TrimView
     private lateinit var views: List<TextView>
     internal lateinit var preview: Preview
         private set
@@ -288,7 +305,7 @@ class MainActivity : Activity() {
         project.unlisten(refresh)
         Jobs.onChange = {}
         player?.release()
-        reader.shutdown()
+        reader.shutdown(); cutView.release()
         super.onDestroy()
     }
     override fun onConfigurationChanged(c: Configuration) { super.onConfigurationChanged(c); layoutFor(c) }
@@ -382,6 +399,7 @@ class MainActivity : Activity() {
             addView(row(*views.toTypedArray()), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
             addView(row(*switches.toTypedArray(), viewButton), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
             addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END))
+            cutView = TrimView(this@MainActivity); addView(cutView, MATCH_PARENT, MATCH_PARENT)
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 addView(status, WRAP_CONTENT, WRAP_CONTENT); addView(importButton, WRAP_CONTENT, dp(44))
@@ -393,7 +411,7 @@ class MainActivity : Activity() {
         deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
         val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
             .apply { setPadding(dp(4), 0, dp(4), 0) }
-        val name = { s: Segment -> project[s.media]?.name ?: "" }
+        val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (project[s.media]?.name ?: "") }
         track = TimelineView(this, true, { s -> thumb(s.media) }, name, object : TimelineView.Hands { override fun seek(us: Long) = seekTo(us) })
         tracks = TimelineView(this, false, { s -> thumb(s.media) }, name, hands)
         picture = LinearLayout(this).apply {
@@ -439,7 +457,7 @@ class MainActivity : Activity() {
         curveTabs = listOf("Master", "Red", "Green", "Blue", "Hue by hue", "Sat by hue", "Light by hue", "Sat by light", "Sat by sat").mapIndexed { i, s -> button(s) { channel = i; show() }.apply { minimumHeight = dp(34); textSize = 12f; setPadding(dp(12), 0, dp(12), 0) } }
         lookPage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(16)) }
         volume = Slider(this, "Volume", 0f, 2f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> val ids = sounds().map { it.id }; apply(line.map { if (it.id in ids) it.copy(volume = v) else it }, end) }
-        opacity = Slider(this, "Opacity", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> val ids = pictures().map { it.id }; apply(line.map { if (it.id in ids) it.copy(opacity = v) else it }, end) }
+        opacity = Slider(this, "Opacity", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> val ids = pictures().map { it.id }; apply(line.map { if (it.id in ids) it.set(Prop.OPACITY, v, line.rate.floor(posUs.coerceIn(it.startUs, maxOf(it.startUs, it.endUs - 1)))) else it }, end) }
         fun mask(n: String, lo: Float, hi: Float, rest: Float, show: (Float) -> String, get: (Layer) -> Float, on: (Layer) -> Boolean, set: Layer.(Float) -> Layer) =
             Triple(Slider(this, n, lo, hi, rest, show) { v, end -> layer(end) { it.set(v) } }, get, on)
         val percent = { v: Float -> "%.0f%%".format(v * 100) }
@@ -591,13 +609,16 @@ class MainActivity : Activity() {
         refreshJobs()
     }
 
-    private fun editPage() = LinearLayout(this).apply {
+    private fun editPage() = object : LinearLayout(this@MainActivity) {
+        override fun onMeasure(w: Int, h: Int) { clipPanel.room = View.MeasureSpec.getSize(h); super.onMeasure(w, h) }
+    }.apply {
         orientation = LinearLayout.VERTICAL
         addView(tracks, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         tools = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
         addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(tools, WRAP_CONTENT, MATCH_PARENT) }, MATCH_PARENT, dp(48))
         inspector = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
-        addView(inspector, MATCH_PARENT, WRAP_CONTENT)
+        clipPanel = ClipPanel(this@MainActivity, inspector)
+        addView(clipPanel.root, MATCH_PARENT, WRAP_CONTENT)
     }
 
     private fun tool(s: String, on: Boolean? = null, f: () -> Unit) = tools.addView(button(s) { f() }.apply {
@@ -613,13 +634,14 @@ class MainActivity : Activity() {
         val one = v.singleOrNull()
         val all = line.items.filter { it.id in chosen }
         val linked = all.any { s -> s.link != null && line.items.count { it.link == s.link } > 1 }
-        val key = listOf(snapping, linking, rippling, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty())
+        val key = listOf(trimming, snapping, linking, rippling, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty())
         if (key == toolsShown) return
         toolsShown = key
         tools.removeAllViews()
         tool("Snap", snapping) { snapping = !snapping; show() }
         tool("Linked", linking) { linking = !linking; show() }
         tool("Close gaps", rippling) { rippling = !rippling; show() }
+        tool("Dragging: ${trimming.label}", if (trimming == Trimming.TRIM) null else true) { chooseTrimming() }
         if (all.isNotEmpty()) {
             tool("Start here") { cutEdge(true) }
             tool("End here") { cutEdge(false) }
@@ -647,8 +669,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pictures() = line.video.flatMap { it.items }.filter { it.id in chosen }
-    private fun sounds() = line.audio.flatMap { it.items }.filter { it.id in chosen }
+    internal fun pictures() = line.video.flatMap { it.items }.filter { it.id in chosen }
+    internal fun sounds() = line.audio.flatMap { it.items }.filter { it.id in chosen }
 
     private val hands = object : TimelineView.Hands {
         override fun seek(us: Long) = seekTo(us)
@@ -662,8 +684,16 @@ class MainActivity : Activity() {
             val edge = if (start) s.startUs else s.endUs
             // With gaps closed, the start of a piece stays where it is on the timeline, so there is nothing to snap it to.
             val to = if (snapping && !(start && rippling)) from.near(edge + byUs, tracks.reachUs, group(id, from), posUs) ?: (edge + byUs) else edge + byUs
-            from.trim(group(id, from), start, to - edge, rippling) { project.of(it)?.info?.durationUs ?: it.outUs }
-                .also { t -> t[id]?.let { edgeAt = if (start) it.startUs else it.endUs - t.rate.us(1) } }
+            (if (trimming == Trimming.ROLL) from.roll(group(id, from), start, to - edge, fileLength) else from.trim(group(id, from), start, to - edge, rippling, fileLength))
+                .also { t -> showCut(t, id, start, done); t[id]?.let { edgeAt = if (start) it.startUs else it.endUs - t.rate.us(1) } }
+        }
+        override fun shift(id: String, byUs: Long, done: Boolean) = drag(done) { from ->
+            val ids = group(id, from); val s = from[id] ?: return@drag from
+            if (trimming == Trimming.SLIP) from.slip(ids, -byUs, fileLength) // the picture goes along with the finger
+            else {
+                val to = if (!snapping) byUs else listOfNotNull(from.near(s.startUs + byUs, tracks.reachUs, ids, posUs)?.minus(s.startUs), from.near(s.endUs + byUs, tracks.reachUs, ids, posUs)?.minus(s.endUs)).minByOrNull { kotlin.math.abs(it - byUs) } ?: byUs
+                from.slide(ids, to, fileLength)
+            }.also { showCut(it, id, true, done) }
         }
         override fun move(id: String, byUs: Long, up: Int, done: Boolean) = drag(done) { from ->
             val ids = if (id in chosen) chosen else group(id, from)
@@ -684,7 +714,28 @@ class MainActivity : Activity() {
         }
     }
     /** A piece with its partners, unless linking is off. */
-    private fun group(id: String, t: Timeline = line) = if (linking) t.linked(setOf(id)) else setOf(id)
+    internal fun group(id: String, t: Timeline = line) = if (linking) t.linked(setOf(id)) else setOf(id)
+
+    private fun chooseTrimming() {
+        AlertDialog.Builder(this).setTitle("What dragging does").setSingleChoiceItems(Trimming.entries.map { it.says }.toTypedArray(), trimming.ordinal) { d, i ->
+            trimming = Trimming.entries[i]; tracks.whole = trimming == Trimming.SLIP || trimming == Trimming.SLIDE; d.dismiss(); show()
+            if (tracks.whole && chosen.isEmpty()) toast("Tap a clip first, then drag it.")
+        }.setNegativeButton("Cancel", null).show()
+    }
+    private val fileLength: (Segment) -> Long = { s -> project.of(s)?.info?.durationUs ?: s.toUs }
+    /** Whether a piece plays together with others, such as its sound. */
+    internal fun linked(s: Segment) = linking && s.link != null
+
+    /** Shows the frames on both sides of a cut while it is being dragged. */
+    private fun showCut(t: Timeline, id: String, start: Boolean, done: Boolean) {
+        if (done) return cutView.hide()
+        val s = t.items.firstOrNull { it.id in group(id, t) && t.laneOf(it.id)?.kind == Kind.VIDEO } ?: return
+        val l = t.laneOf(s.id)!!.items; val i = l.indexOf(s); val frame = t.rate.us(1)
+        fun first(x: Segment?, what: String = "In") = x?.let { TrimView.Side(it, it.startUs, what) }
+        fun last(x: Segment?, what: String = "Out") = x?.let { TrimView.Side(it, it.endUs - frame, what) }
+        val before = l.getOrNull(i - 1)?.takeIf { it.endUs == s.startUs }; val after = l.getOrNull(i + 1)?.takeIf { it.startUs == s.endUs }
+        cutView.show(t, when (trimming) { Trimming.SLIP -> listOf(first(s, "First"), last(s, "Last")); Trimming.SLIDE -> listOf(last(before), first(after)); else -> if (start) listOf(last(before), first(s)) else listOf(last(s), first(after)) })
+    }
 
     private var edgeAt = -1L
 
@@ -692,7 +743,7 @@ class MainActivity : Activity() {
     private fun drag(done: Boolean, f: (Timeline) -> Timeline) {
         val from = dragFrom ?: line.also { dragFrom = it; setPlaying(false) }
         edgeAt = -1
-        val next = try { f(from) } catch (e: Refused) { if (done) toast(e.message!!); from }
+        val next = try { f(from) } catch (e: Refused) { if (done) { toast(e.message!!); cutView.hide() }; from }
         if (done) dragFrom = null
         val edge = edgeAt
         apply(next, done)
@@ -702,7 +753,7 @@ class MainActivity : Activity() {
     internal fun toast(s: String) = android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_LONG).show()
 
     /** One edit from a button. */
-    private fun edit(f: Timeline.() -> Timeline) {
+    internal fun edit(f: Timeline.() -> Timeline) {
         setPlaying(false)
         try { apply(line.f(), true) } catch (e: Refused) { toast(e.message!!) }
     }
@@ -1118,7 +1169,21 @@ class MainActivity : Activity() {
 
     internal fun toTop() { (maskPage.parent.parent as ScrollView).smoothScrollTo(0, 0) }
 
+    private fun showOpacity(s: Segment) { val v = s.value(Prop.OPACITY, line.rate.floor(posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1)))); if (opacity.value != v) opacity.value = v }
+
+    /** Draws a line around the picture that fingers can move on the Edit page. */
+    private fun placeOutline() {
+        val s = clipPanel.piece?.takeIf { page == Page.EDIT && !full && clipPanel.placing && it.on }; val m = project.of(s)
+        viewer.onPlace = if (s == null || m == null) null else { k, x, y, turn, done -> preview.zoom.place(viewer.width, viewer.height, viewSize()).let { clipPanel.placed(k, x / it.width(), y / it.height(), turn, done) } }
+        val us = line.rate.floor(posUs)
+        if (s == null || m == null || us !in s.startUs until s.endUs) { guides.outline = null; return }
+        val f = preview.zoom.place(viewer.width, viewer.height, viewSize()); guides.picture = f
+        val q = s.posed(us) ?: Posed.REST; val w = q.forth(Compositor.place(m.shape, viewSize(), s.fill), viewSize())
+        guides.outline = listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
+    }
+
     private fun placeShape() {
+        placeOutline()
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize())
         guides.picture = f
         val m = media ?: return
@@ -1130,8 +1195,13 @@ class MainActivity : Activity() {
         val us = shownUs(); val w = shapeOf()
         val back = project.steadied(seg!!, m)?.at(us)?.inverse() ?: Warp.NONE
         val l = shape.layer; val along = if (l == null || l.shape == Shape.SUBJECT || tracking.motion == null) Warp.NONE else l.middle(w).let { (x, y) -> tracking.motion!!.at(us, l.use, x, y) }
+        // A picture that was put somewhere else on the Edit page: from where it would lie by itself to where it is.
+        val moved = Matrix(); seg?.posed(line.rate.floor(posUs))?.let { q ->
+            val t = q.forth(b, viewSize()).even().m; val to = Matrix().apply { setValues(FloatArray(9) { t[it].toFloat() }) }
+            moved.setRectToRect(r, android.graphics.RectF(0f, 0f, 1f, 1f), Matrix.ScaleToFit.FILL); moved.postConcat(to); moved.postScale(f.width(), f.height()); moved.postTranslate(f.left, f.top)
+        }
         fun onScreen(q: Warp) = Matrix().apply { setValues((Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)) * q *
-            Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)).inverse()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }) }
+            Warp(doubleArrayOf(r.height().toDouble(), 0.0, r.left.toDouble(), 0.0, r.height().toDouble(), r.top.toDouble(), 0.0, 0.0, 1.0)).inverse()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }); postConcat(moved) }
         shape.place(onScreen(back), onScreen(back * along))
     }
 
@@ -1171,13 +1241,14 @@ class MainActivity : Activity() {
         val i = m.info ?: return
         if ((m.ready && !m.proxy) || detailShown == s.id to posUs) return
         val ticket = detailFor
-        val at = s.inUs + posUs - s.startUs
+        val frameAt = line.rate.floor(posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1)))
+        val at = Playable.aim(s, if (s.speed == null) posUs else frameAt, i.fps)
         val here = s.id to posUs
         reader.execute {
             runCatching {
                 contentResolver.openFileDescriptor(Uri.parse(m.uri), "r")!!.use { fd -> FfmpegSource("", fd.fd).use { src ->
                     if (ticket != detailFor) return@execute
-                    src.seek(at.coerceAtMost(s.outUs - (1_000_000 / i.fps).toLong()))
+                    src.seek(at)
                     val f = src.next() ?: return@execute
                     if (ticket != detailFor) return@execute
                     if (preview.still(s.id, f, cameraYuv(i))) runOnUiThread { if (ticket == detailFor) detailShown = here }
@@ -1263,7 +1334,7 @@ class MainActivity : Activity() {
     private var shownSize = 16 to 9
     private fun viewSize(): Pair<Int, Int> {
         val s = if (page == Page.COLOR) project.document.visible(posUs, line).singleOrNull() else null
-        return s?.takeIf { !it.fill && it.opacity == 1f && it.blend == Blend.NORMAL }?.let { project.of(it)?.shape } ?: frameSize()
+        return s?.takeIf { !it.fill && it.opacity == 1f && it.pose.plain && it.blend == Blend.NORMAL }?.let { project.of(it)?.shape } ?: frameSize()
     }
 
     /** What is left when every transform is off. Ordinary video is a finished picture already, and would turn flat as a log. */
@@ -1278,8 +1349,8 @@ class MainActivity : Activity() {
             // Fixed here, because the drawing thread reads them later.
             val steady = project.steadied(s, m)
             val t = line; val plain = comparing || !gradeOn; val log = !transformOn
-            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, s.opacity, s.blend,
-                { at -> t.rate.snap((at - s.inUs + s.startUs).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) }) { at, us ->
+            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() }, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
+                { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) }) { at, us ->
                 t.recipe(s, m, at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log) r.out else recorded(m)) }
             }
         }
@@ -1294,8 +1365,10 @@ class MainActivity : Activity() {
         if (page == Page.COLOR && tab == STABILIZE) steady.fill()
         chosen = chosen.filterTo(LinkedHashSet()) { line[it] != null }
         sounds().firstOrNull()?.let { if (volume.value != it.volume) volume.value = it.volume }
-        pictures().firstOrNull()?.let { if (opacity.value != it.opacity) opacity.value = it.opacity }
+        pictures().firstOrNull()?.let { showOpacity(it) }
         fillTools()
+        if (page == Page.EDIT) clipPanel.fill()
+        placeOutline()
         for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to line.items.isNotEmpty(), deleteButton to (chosen.isNotEmpty() || seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
         for (t in listOf(track, tracks)) { t.shown = if (peek == null) line else project.document.timeline; t.timeUs = if (peek == null) posUs else linePos }
         tracks.chosen = chosen
@@ -1360,13 +1433,16 @@ class MainActivity : Activity() {
     private fun syncPlayer() {
         val p = player ?: return
         val (v, a) = project.playables(this, line)
-        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.volume} ${it.soundShiftUs} ${it.lane} ${it.covers}" } + "${total()}"
+        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.volume} ${it.soundShiftUs} ${it.lane} ${it.covers} ${it.speed}" } + "${total()}"
         if (key == loaded) return
         loaded = key
         p.load(v, a, total(), posUs)
         detailShown = null
         wantDetail()
     }
+
+    /** Goes to where a moment of a piece's file is shown. */
+    internal fun seekFile(s: Segment, us: Long) = seekTo((s.timeOf(us) + if (s.speed != null) line.rate.us(1) - 1 else 0).coerceIn(s.startUs, s.endUs - 1))
 
     internal fun seekTo(us: Long) {
         if (player?.playing == true) setPlaying(false)
@@ -1379,8 +1455,9 @@ class MainActivity : Activity() {
     /** The playhead moved, which can change the selected piece. */
     private fun moveTo(us: Long) {
         val before = seg?.id
+        preview.playAt = line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1)))
         posUs = us
-        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) }
+        if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else { if (page == Page.EDIT && chosen.isNotEmpty()) { clipPanel.moved(); pictures().firstOrNull()?.let(::showOpacity); if (clipPanel.placing) placeOutline() }; preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) } }
     }
 
     private fun setPlaying(on: Boolean) {
@@ -1413,7 +1490,7 @@ class MainActivity : Activity() {
         if (all.none { at > it.startUs && at < it.endUs }) return toast("Put the playhead on the chosen clip first.")
         // With gaps closed the rest of the piece moves up to where it started, and the playhead stays on its frame.
         if (start && rippling) posUs = edge
-        edit { trim(chosen, start, at - edge, rippling) { project.of(it)?.info?.durationUs ?: it.outUs } }
+        edit { trim(chosen, start, at - edge, rippling, fileLength) }
         player?.seek(posUs)
     }
 
@@ -1533,11 +1610,11 @@ class MainActivity : Activity() {
     /** Masks that follow a subject have to know where it is in every frame before the video is made. */
     private fun export(side: Int, kind: Master) {
         val t = project.document.timeline
-        val todo = project.unfollowed(t.copy(color = t.color.copy(master = kind))).distinctBy { (s, x) -> Triple(s.media, x.id, s.inUs) }
+        val todo = project.unfollowed(t.copy(color = t.color.copy(master = kind))).distinctBy { (s, x) -> Triple(s.media, x.id, s.fromUs) }
         if (todo.isEmpty()) return Jobs.add(this, Export(side, kind))
         val can = app.frame.ai.Subjects.known() && app.frame.ai.Subjects.ready(this)
         AlertDialog.Builder(this).setMessage("${if (todo.size == 1) "The subject of a mask has" else "The subjects of ${todo.size} masks have"} not been tracked all the way through ${todo.mapNotNull { project[it.first.media]?.name }.distinct().joinToString(", ")}. Without that the mask is empty in those frames.")
-            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.inUs, s.outUs) } else emptyList()).toTypedArray(), Export(side, kind)) }
+            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.fromUs, s.toUs) } else emptyList()).toTypedArray(), Export(side, kind)) }
             .apply { if (can) setNeutralButton("Export anyway") { _, _ -> Jobs.add(this@MainActivity, Export(side, kind)) } }.setNegativeButton("Cancel", null).show()
     }
 

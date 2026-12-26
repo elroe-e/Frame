@@ -14,11 +14,11 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 ## The project
 
-`color/Grade.kt` has the settings of a node and its masks, `color/More.kt` the tools that most nodes do without, `color/Graph.kt` has the nodes and every way to change a graph, and `color/Anim.kt` the keyframes, for nodes now and for other settings later. `Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
+`color/Grade.kt` has the settings of a node and its masks, `color/More.kt` the tools that most nodes do without, `color/Graph.kt` has the nodes and every way to change a graph, and `color/Anim.kt` the keyframes, for nodes and for the motion of clips. `Document.kt` is the whole project: media, timelines, tracks, pieces and their grade nodes. It never changes in place. `History` keeps the documents before and after each edit, so undo is always exact, and `amend` applies news about files (a finished proxy) to every step. `Project.kt` saves after every change on its own thread, reads files from every earlier version, and goes back to a backup if the file is damaged.
 
 `MediaPage.kt` shows the pool. `Card.kt` reads folders and copies cards with checksums, and `SoundSync.kt` lines up two recordings by how their loudness rises and falls, which is exact to about 1/100 second. The camera files stay where they are.
 
-`Edits.kt` holds every edit command as a function from one timeline to the next, on whole frames. `TimelineView.kt` draws the tracks and turns touches into those commands.
+`Edits.kt` holds every edit command as a function from one timeline to the next, on whole frames. `TimelineView.kt` draws the tracks and turns touches into those commands. `Speed.kt` says which moment of a file a clip shows when it runs at other speeds, and `Pose.kt` where its picture goes. `ClipPanel.kt` has the controls for both, `Turned.kt` finds the frames for the exporter, and `TrimView.kt` shows the two frames at a cut.
 
 `Player` plays the timeline on up to six decoders: one for each picture in view, and the next ones waiting on their first frame, so cuts are gapless. The sound of all tracks is mixed and is the clock. `Compositor` stacks the graded pictures, for the screen and the exporter alike. `Jobs.kt` makes proxies and exports in the background.
 

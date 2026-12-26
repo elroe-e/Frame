@@ -32,7 +32,7 @@ internal class SteadyPanel(private val a: MainActivity) {
         val motion = x?.let { a.project.motions[it.track] }?.takeIf { it.media == m?.id }
         val now: Steadied? = if (s != null && m != null) a.project.steadied(s, m) else null
         val slack = (1_500_000 / (m?.info?.fps ?: 25.0)).toLong()
-        val short = motion != null && s != null && (motion.from > s.inUs + slack || motion.to < s.outUs - slack)
+        val short = motion != null && s != null && (motion.from > s.fromUs + slack || motion.to < s.toUs - slack)
         val key = listOf(s?.id, x?.copy(smooth = 0f, strength = 0f), motion == null, now?.let { (it.zoom * 1000).toInt() to (it.held * 100).toInt() }, s?.let(::job) != null, short)
         sliders.forEach { (v, get) -> v.visibility = if (motion != null && x!!.on && (v !== smooth.first || !x.lock)) android.view.View.VISIBLE else android.view.View.GONE; if (x != null && v.value != get(x)) v.value = get(x) }
         if (key == shown) return
@@ -41,7 +41,7 @@ internal class SteadyPanel(private val a: MainActivity) {
         fun say(t: String, bright: Boolean = false) = a.words(t, if (bright) 13f else 12f, if (bright) Ui.TEXT else Ui.DIM).also { it.setPadding(a.dp(3), a.dp(8), a.dp(3), a.dp(4)); head.addView(it) }
         fun wide(t: String, strong: Boolean, f: () -> Unit) = head.addView(a.button(t, strong) { f() }, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(44)).apply { setMargins(a.dp(3), a.dp(5), a.dp(3), a.dp(3)) })
         if (s == null || m?.info == null) { say("Move the playhead onto a clip to steady it."); return }
-        fun survey() { val i = m.info; Jobs.add(a, Survey(m.id, s.id, maxOf(0, s.inUs - 1_000_000), minOf(i.durationUs, s.outUs + 1_000_000))); a.show() }
+        fun survey() { val i = m.info; Jobs.add(a, Survey(m.id, s.id, maxOf(0, s.fromUs - 1_000_000), minOf(i.durationUs, s.toUs + 1_000_000))); a.show() }
         if (job(s) != null) { progress = say("", true); wide("Stop", false) { Jobs.cancel { it is Survey && it.piece == s.id }; a.show() }; tick(); if (motion == null) return }
         else if (motion == null) {
             say("Takes the shaking out of handheld shots. Frame first looks through the clip to find how the camera moved.")

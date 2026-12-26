@@ -87,7 +87,7 @@ data class Still(val id: String, val name: String, val nodes: List<Node>, val ou
 enum class Blend(val label: String) { NORMAL("Normal"), MULTIPLY("Multiply"), SCREEN("Screen"), OVERLAY("Overlay"), SOFT("Soft light"), ADD("Add"), DARKEN("Darken"), LIGHTEN("Lighten"), DIFFERENCE("Difference") }
 
 /**
- * A piece of a file on a track, from [startUs] of the timeline. [inUs] and [outUs] are times in the file. All times are whole
+ * A piece of a file on a track, from [startUs] of the timeline. [inUs] and [outUs] are times in the file, unless it has a [speed]. All times are whole
  * microseconds that stand for exact frames: see [Rate]. A picture's [nodes] are the graph of its grade. Pieces with the same
  * [link], such as a clip's picture and its sound, are chosen, moved and cut together.
  */
@@ -109,13 +109,26 @@ data class Segment(
     val steady: Steady? = null,
     /** Nodes after its own that only one kind of video gets, so that HDR and normal video can be finished differently. */
     val trims: Map<Master, List<Node>> = emptyMap(),
+    /** How fast it runs, or null for the speed it was recorded at. [inUs] and [outUs] are then times of the clip as it runs. */
+    val speed: Speed? = null,
+    /** Where the picture goes in the frame. */
+    val pose: Pose = Pose(),
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
     val lengthUs get() = maxOf(0L, outUs - inUs)
     val endUs get() = startUs + lengthUs
     /** The moment of the file that is on screen at a time of the timeline. Keys count from the start of the file. */
-    fun mediaTime(us: Long) = us - startUs + inUs
+    fun mediaTime(us: Long) = clock(us).let { speed?.file(it) ?: it }
+    /** The time of the clip as it runs, see [Speed]. */
+    fun clock(us: Long) = us - startUs + inUs
+    /** The time of the timeline at which a moment of the file shows. */
+    fun timeOf(fileUs: Long) = (speed?.clockOf(fileUs) ?: fileUs) - inUs + startUs
+    /** The stretch of the file that is used. */
+    val fromUs get() = speed?.let { if (it.back > 0) maxOf(0, it.back - it.place(outUs)) else it.place(inUs) } ?: inUs
+    val toUs get() = speed?.let { maxOf(fromUs + 1, if (it.back > 0) it.back - it.place(inUs) else it.place(outUs)) } ?: outUs
+    /** How long the whole clip is as it runs, for a file of that length. */
+    fun wholeUs(fileUs: Long) = speed?.clock(fileUs) ?: fileUs
 }
 
 fun newId() = UUID.randomUUID().toString()
@@ -318,11 +331,12 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                         .put("link", it.link).put("on", it.on).put("opacity", it.opacity.toDouble()).put("blend", it.blend.name).put("fill", it.fill)
                         .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group).put("trims", JSONObject().also { o -> it.trims.forEach { (m, n) -> o.put(m.name, graph(n)) } })
                         .put("steady", it.steady?.let { x -> JSONObject().put("track", x.track).put("how", x.how.name).put("smooth", x.smooth.toDouble()).put("strength", x.strength.toDouble()).put("zoom", x.zoom.toDouble()).put("lock", x.lock).put("on", x.on) })
+                        .put("speed", it.speed?.toJson()).put("pose", if (it.pose.plain) null else it.pose.toJson())
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 13
+        const val VERSION = 14
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -366,7 +380,8 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     if (version >= 6) it.optJSONObject("output")?.let(Output::fromJson) else output(nodes.getJSONObject(nodes.length() - 1).getJSONObject("grade"), version),
                     versions(it.optJSONArray("versions")), it.optString("version").ifEmpty { null }, it.optBoolean("shared"), it.optString("group").ifEmpty { null },
                     it.optJSONObject("steady")?.let { x -> Steady(x.getInt("track"), Calm.valueOf(x.getString("how")), x.getDouble("smooth").toFloat(), x.getDouble("strength").toFloat(), x.getDouble("zoom").toFloat(), x.getBoolean("lock"), x.getBoolean("on")) },
-                    it.optJSONObject("trims")?.let { o -> Master.entries.filter { m -> o.has(m.name) }.associateWith { m -> graph(o.getJSONArray(m.name)) } } ?: emptyMap())
+                    it.optJSONObject("trims")?.let { o -> Master.entries.filter { m -> o.has(m.name) }.associateWith { m -> graph(o.getJSONArray(m.name)) } } ?: emptyMap(),
+                    it.optJSONObject("speed")?.let(Speed::fromJson), it.optJSONObject("pose")?.let(Pose::fromJson) ?: Pose())
             }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"))
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),

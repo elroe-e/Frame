@@ -103,15 +103,34 @@ precision highp float;
 uniform highp sampler2D uTex;
 uniform mat3 uWarp;
 uniform float uDither;
+// Where the picture was put by hand: from the timeline's frame to the picture, both in shares, what is cut off at the left, top, right and bottom, and how soft those edges are.
+uniform bool uPosed;
+uniform mat3 uPose;
+uniform vec4 uCrop;
+uniform vec2 uSoft;
+// How much larger the picture is than the place it goes to, as a power of two.
+uniform float uLess;
+// Whether it goes on black right away. Otherwise the next step blends it by its alpha.
+uniform bool uAlone;
 out vec4 o;
 $UV
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 void main() {
-    vec3 q = uWarp * vec3(uv(), 1.0);
+    vec2 at = uv(); float seen = 1.0;
+    if (uPosed) {
+        at = (uPose * vec3(at, 1.0)).xy;
+        vec2 e = max(vec2(length(vec2(dFdx(at.x), dFdy(at.x))), length(vec2(dFdx(at.y), dFdy(at.y)))), 1e-9);
+        vec2 lo = at - uCrop.xy; vec2 hi = 1.0 - uCrop.zw - at; vec2 edge = min(lo, hi);
+        vec2 hard = clamp(edge / e + 0.5, 0.0, 1.0);
+        vec2 soft = smoothstep(vec2(0.0), max(uSoft, 1e-6), edge);
+        seen = hard.x * hard.y * (uSoft.x > 0.0 ? soft.x * soft.y : 1.0);
+        at = clamp(at, 0.0, 1.0); // half a pixel beyond the edge still belongs to it
+    }
+    vec3 q = uWarp * vec3(at, 1.0);
     vec2 size = vec2(textureSize(uTex, 0));
     vec2 p = q.xy / q.z * size;
     vec2 d = min(p, size - p);
-    float a = q.z > 0.0 ? clamp(min(d.x, d.y) + 1.0, 0.0, 1.0) : 0.0;
+    float a = seen * (q.z > 0.0 ? clamp(min(d.x, d.y) + 1.0, 0.0, 1.0) : 0.0);
     // Four by four pixels, read as three by three because the chip blends the two in the middle.
     vec2 c = floor(p - 0.5) + 0.5; vec2 f = p - c;
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f); vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)); vec2 w3 = f * f * (-0.5 + 0.5 * f);
@@ -120,7 +139,8 @@ void main() {
     vec3 s = (texture(uTex, x0).rgb * w0.x + texture(uTex, vec2(x1.x, x0.y)).rgb * w.x + texture(uTex, vec2(x2.x, x0.y)).rgb * w3.x) * w0.y
         + (texture(uTex, vec2(x0.x, x1.y)).rgb * w0.x + texture(uTex, x1).rgb * w.x + texture(uTex, vec2(x2.x, x1.y)).rgb * w3.x) * w.y
         + (texture(uTex, vec2(x0.x, x2.y)).rgb * w0.x + texture(uTex, vec2(x1.x, x2.y)).rgb * w.x + texture(uTex, x2).rgb * w3.x) * w3.y;
-    o = vec4((clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * a, a);
+    if (uLess > 0.2) s = textureLod(uTex, p / size, uLess).rgb;
+    o = vec4((clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * (uAlone ? a : 1.0), a);
 }
 """
 

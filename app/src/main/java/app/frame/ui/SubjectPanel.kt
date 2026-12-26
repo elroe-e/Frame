@@ -28,7 +28,7 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
     private val here: Triple<Segment, Media, Double>? get() { val s = a.seg ?: return null; val m = a.media ?: return null; return Triple(s, m, m.info?.fps ?: return null) }
     private val subject: Subject? get() = layer()?.takeIf { it.shape == Shape.SUBJECT }?.let { l -> a.media?.subjects?.firstOrNull { it.id == l.subject } }
     /** The mask of this frame is there and nothing is being worked on, so that its spots can be mended. */
-    val tracked: Boolean get() { val (s, m, fps) = here ?: return false; val x = subject ?: return false; return m.id == s.media && job() == null && looking == 0 && a.project.mattes.missing(x, s.inUs, s.outUs, fps).isEmpty() }
+    val tracked: Boolean get() { val (s, m, fps) = here ?: return false; val x = subject ?: return false; return m.id == s.media && job() == null && looking == 0 && a.project.mattes.missing(x, s.fromUs, s.toUs, fps).isEmpty() }
     private fun job(): Follow? = subject?.let { s -> Jobs.all().filterIsInstance<Follow>().firstOrNull { it.subject == s.id && !it.cancelled } }
     private val fetch get() = Jobs.all().firstOrNull { it is Fetch && !it.cancelled }
 
@@ -54,10 +54,10 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
         val (s, m, fps) = here ?: return 0
         val x = subject
         return listOf(Subjects.known(), Subjects.ready(a), fetch != null, leave, looking > 0, m.subjects.map { it.id }, x, taps.size, asked.size, job() != null,
-            x?.let { a.project.mattes.missing(it, s.inUs, s.outUs, fps).size }, x?.let { lost(it, s).size })
+            x?.let { a.project.mattes.missing(it, s.fromUs, s.toUs, fps).size }, x?.let { lost(it, s).size })
     }
 
-    private fun lost(x: Subject, s: Segment) = a.project.mattes.lost(x, s.inUs, s.outUs - 1)
+    private fun lost(x: Subject, s: Segment) = a.project.mattes.lost(x, s.fromUs, s.toUs - 1)
 
     fun fill(to: LinearLayout) {
         progress = null
@@ -85,17 +85,17 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
         })
         a.options(listOf(Triple("Add to the mask", !leave) { leave = false; a.show() }, Triple("Not this", leave) { leave = true; a.show() }), to)
         if (x == null) return list()
-        val missing = a.project.mattes.missing(x, s.inUs, s.outUs, fps); val gone = lost(x, s)
+        val missing = a.project.mattes.missing(x, s.fromUs, s.toUs, fps); val gone = lost(x, s)
         if (job() != null) { progress = say("", true); wide("Stop", false) { Jobs.cancel { it is Follow && it.subject == x.id }; a.show() }; tick() }
         else if (looking > 0) say("Looking at this frame…", true)
         else if (missing.isNotEmpty()) wide(if (a.project.mattes.older(x)) "Track again for a better mask" else if (x.marks.size == 1 && a.project.mattes.at(x, x.marks[0].us + (1_500_000 / fps).toLong(), fps) == null) "Track through the clip" else "Track the rest", true) { track(x, s) }
         else say(if (gone.isEmpty()) "Tracked through this whole clip." else "Tracked through this whole clip. The subject was out of sight or lost in ${gone.size} ${if (gone.size == 1) "frame" else "frames"}.", true)
         // Frames that may need a look.
         val stops = ArrayList<Triple<String, Boolean, () -> Unit>>()
-        fun go(us: Long) = a.seekTo((us - s.inUs + s.startUs).coerceIn(s.startUs, s.endUs - 1))
+        fun go(us: Long) = a.seekFile(s, us)
         if (n > 0) stops += Triple("Clear this frame", false) { write(x.without(markAt(at, fps)!!.us)) }
         if (gone.isNotEmpty()) stops += Triple("Go to where it is lost", false) { go(gone.withIndex().filter { (i, t) -> i == 0 || t - gone[i - 1] > 1_500_000 / fps }.map { it.value }.let { l -> l.firstOrNull { it > at + 1000 } ?: l[0] }) }
-        val other = x.marks.map { it.us }.filter { Math.abs(it - at) > 750_000 / fps && it in s.inUs until s.outUs }
+        val other = x.marks.map { it.us }.filter { Math.abs(it - at) > 750_000 / fps && it in s.fromUs until s.toUs }
         if (other.isNotEmpty()) stops += Triple(if (other.size == 1) "Go to the tapped frame" else "Next tapped frame", false) { go(other.firstOrNull { it > at } ?: other[0]) }
         if (stops.isNotEmpty()) a.options(stops, to)
         list()
@@ -108,7 +108,7 @@ internal class SubjectPanel(private val a: MainActivity, private val layer: () -
         t.text = if (Jobs.current !== j) "Waiting for other work to finish…" else (if (f != null) "Tracking" else "Downloading the model") + ", ${(j.progress * 100).toInt()}%"
     }
 
-    private fun track(x: Subject, s: Segment) { Jobs.add(a, Follow(s.media, x.id, s.inUs, s.outUs)); a.show() }
+    private fun track(x: Subject, s: Segment) { Jobs.add(a, Follow(s.media, x.id, s.fromUs, s.toUs)); a.show() }
 
     /** Keeps a subject's new marks as one undo step. What is being tracked for the old ones is not needed any more. */
     private fun write(x: Subject) {

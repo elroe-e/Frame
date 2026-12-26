@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11
+- Edit page: under the tracks, a chosen clip now has three tabs: Clip, Motion and Speed.
+- Trimming: the "Dragging" button chooses what a finger does. Trim works as before. Roll moves a cut between two clips, Slip shows another part of a clip in the same place, and Slide moves a clip along between its neighbours. While you drag, the two frames at the cut are shown side by side.
+- Speed: from 5% to 1600%, with as many parts of different speed in a clip as you like. The change from one to the next can be spread out and follow a curve of your own. Freeze frames, and clips that run backwards.
+- The sound follows the speed, higher or lower, as on a tape. It is silent in a freeze.
+- Slow parts blend neighbouring frames in the export. This can be switched off.
+- Motion: zoom, position, turn, crop with soft edges, mirror and opacity, with sliders or with fingers on the picture. Picture in picture puts a clip into a corner over the one below.
+- Keyframes for every one of these, with a curve editor: drag keys, double-tap to add one, and choose how one leads to the next.
+- Where a clip that was moved had soft or turned edges over another one, they are blended cleanly. This also mends a thin dark line around steadied clips on upper tracks.
+- Not in this version: compound clips, adjustment clips, plain colors and gradients as clips, and trimming while playing. They come in 0.11.1. The preview shows slow parts without blended frames, and fewer frames of clips that run backwards.
+- Project format 14. Older projects open as before.
+
 ## 0.10
 - HDR: a timeline can be graded for HDR10, with highlights up to 600, 1000, 2000 or 4000 nits, or for HLG (Color page, Look tab, "The timeline is graded for"). On a phone with an HDR screen the picture is shown in HDR.
 - HLG and HDR10 clips keep their own highlights. Log clips get highlights up to the peak. Normal video, LUTs and pictures without a transform are laid in as normal video, with their white at 203 nits.

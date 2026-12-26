@@ -60,6 +60,9 @@ class SoundClock {
     }
 }
 
+/** Whether a frame lies after the end of a piece that runs forwards. */
+private fun over(p: Playable, t: Long, half: Long) = if (p.speed == null) t >= p.outUs - half else p.comes(t) >= p.endUs - Playable.ROUNDING
+
 /** Shows one piece's pictures at a time. */
 private interface Deck {
     var playing: Boolean
@@ -92,6 +95,8 @@ private class HardDeck(private val out: Surface, private val clock: SoundClock, 
     private var seekingTo = -1L
     private var shownUs = -1L
     private var item: Playable? = null
+    /** When the last picture of a piece that runs fast came on. */
+    private var cameUs = Long.MIN_VALUE
 
     @Volatile private var next: Pair<Playable, Long>? = null
     @Volatile override var playing = false
@@ -154,7 +159,7 @@ private class HardDeck(private val out: Surface, private val clock: SoundClock, 
             // Flushing before the first output can lose the codec's set-up data, so that waits too.
             next?.let { (p, at) ->
                 if (codec != null && p.file == file && (seekingTo >= 0 || (fed && !gotFormat))) return@let
-                next = null
+                next = null; cameUs = Long.MIN_VALUE
                 val half = (500_000 / p.fps).toLong()
                 val same = codec != null && p.file == file
                 item = p
@@ -171,6 +176,14 @@ private class HardDeck(private val out: Surface, private val clock: SoundClock, 
             val e = ex ?: return
             val p = item ?: return
             val half = (500_000 / p.fps).toLong()
+            if (p.backwards && seekingTo < 0) {
+                // Files only run forwards, so each picture is looked up by itself, as many as the phone can find in time.
+                val now = clock.now()
+                if (!playing || next != null || now >= p.endUs) return
+                p.aim(now).let { if (now >= p.startUs && abs(it - shownUs) > half) next = p to it }
+                if (next != null) handler.post(pumper) else handler.postDelayed(pumper, 5)
+                return
+            }
             while (!inputDone) {
                 val i = c.dequeueInputBuffer(0)
                 if (i < 0) break
@@ -198,14 +211,18 @@ private class HardDeck(private val out: Surface, private val clock: SoundClock, 
                         if (end) { val back = seekingTo - 4 * half; seekingTo = -1; if (next == null && back > 0) next = p to back }
                     }
                 } else if (!playing) return
-                else if (info.size == 0 || t >= p.outUs - half) return // the item is over; keep its last frame
+                else if (info.size == 0 || over(p, t, half)) return // the item is over; keep its last frame
                 else {
-                    val early = p.startUs + t - p.inUs - clock.now()
+                    val comes = p.comes(t); val early = comes - clock.now()
                     if (early > 2_000) pause = (early / 1000).coerceIn(1, 10)
+                    // Too far behind to catch up by decoding everything in between.
+                    else if (p.speed != null && early < -400_000 && next == null && clock.now() + 500_000 < p.endUs) next = p to p.aim(clock.now() + 150_000)
+                    // More pictures than a screen can show.
+                    else if (p.speed != null && comes - cameUs in 0..<11_000) { c.releaseOutputBuffer(held, false); held = -1 }
                     else {
                         val i = held
                         held = -1
-                        if (early < -3 * half) c.releaseOutputBuffer(i, false) else show(i, p, t)
+                        if (early < -3 * half) c.releaseOutputBuffer(i, false) else { cameUs = comes; show(i, p, t) }
                     }
                 }
             }
@@ -288,14 +305,21 @@ private class SoftDeck(private val clock: SoundClock, private val showing: (Play
             val p = item ?: return
             if (!playing) return
             val half = (500_000 / p.fps).toLong()
+            if (p.backwards) {
+                val now = clock.now()
+                if (now >= p.endUs) return
+                p.aim(now).let { if (now >= p.startUs && abs(it - shownUs) > half) { s.seek(it); s.next()?.let { f -> show(p, f) } } }
+                handler.postDelayed(pumper, 5)
+                return
+            }
             val f = ahead ?: s.next() ?: return
             ahead = null
-            if (f.timeUs >= p.outUs - half) { ahead = f; return } // the item is over; keep its last frame
-            val early = p.startUs + f.timeUs - p.inUs - clock.now()
+            if (over(p, f.timeUs, half)) { ahead = f; return } // the item is over; keep its last frame
+            val early = p.comes(f.timeUs) - clock.now()
             if (early > 2_000) { ahead = f; handler.postDelayed(pumper, (early / 1000).coerceIn(1, 10)); return }
             // Left out when late, but never so many that the picture seems to stand still.
             if (early > -3 * half || android.os.SystemClock.uptimeMillis() - shownAt > 300) show(p, f)
-            if (early < -1_500_000) s.seek((f.timeUs - early + 200_000).coerceAtMost(maxOf(p.inUs, p.outUs - 4 * half)))
+            if (early < -1_500_000) s.seek(if (p.speed != null) p.aim(clock.now() + 200_000) else (f.timeUs - early + 200_000).coerceAtMost(maxOf(p.inUs, p.outUs - 4 * half)))
             handler.post(pumper)
         } catch (x: Exception) {
             shut()
@@ -359,7 +383,7 @@ class Player(
         s.piece = p.id; s.cuedUs = us
         val deck = if (p.soft == null) s.hard else s.soft
         if (deck !== s.deck) { s.deck.playing = false; s.deck.rest(); s.deck = deck }
-        s.deck.cue(p, (p.inUs + us - p.startUs).coerceIn(p.inUs, maxOf(p.inUs, p.outUs - (1_000_000 / p.fps).toLong())))
+        s.deck.cue(p, p.aim(us))
     }
 
     /** A deck that is not [used]: best one that has the file open, then any that has a decoder already. */

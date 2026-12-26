@@ -20,7 +20,7 @@ class DocumentTest {
         val ids = if (q.nextInt(4) > 0) t.linked(setOf(s)) else setOf(s)
         val lane = t.lanes[q.nextInt(t.lanes.size)]
         val long = { x: Segment -> d[x.media]!!.info!!.durationUs }
-        if (q.nextInt(28) == 0) d.withMedia(m.id) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)], rating = q.nextInt(6)) } else d.withTimeline(when (q.nextInt(27)) {
+        if (q.nextInt(28) == 0) d.withMedia(m.id) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)], rating = q.nextInt(6)) } else d.withTimeline(when (q.nextInt(38)) {
             0, 1 -> t.insert(m, at); 2, 3 -> t.overwrite(m, at); 4 -> t.append(m); 5 -> t.replace(m, at); 6, 7 -> t.onTop(m, at)
             8 -> t.lift(ids); 9 -> t.rippleDelete(ids); 10 -> t.cut(at); 11 -> t.cut(at, ids); 12, 13 -> t.move(ids, at - 15_000_000, q.nextInt(3) - 1, listOf(null, Kind.VIDEO, Kind.AUDIO)[q.nextInt(3)])
             14, 15 -> t.trim(ids, q.nextBoolean(), q.nextInt(4_000_000) - 2_000_000L, q.nextBoolean(), long); 16 -> t.swap(s, if (q.nextBoolean()) 1 else -1)
@@ -28,6 +28,10 @@ class DocumentTest {
             21 -> t.closeGap(lane.id, at); 22 -> t.copy(markers = t.markers + Marker(newId(), t.rate.snap(at), q.nextInt(6), "note")); 23 -> t.change(s) { it.with(it.grade.copy(exposure = q.nextFloat(), layers = List(q.nextInt(3)) { Layer(hue = q.nextFloat()) })) }
             24 -> t.change(s) { it.copy(opacity = q.nextFloat(), blend = Blend.entries[q.nextInt(9)], fill = q.nextBoolean(), volume = q.nextFloat(), on = q.nextBoolean()) }
             25 -> t.copy(lanes = t.lanes.map { if (it.id == lane.id) it.copy(locked = !it.locked && q.nextInt(3) == 0, on = q.nextBoolean(), solo = q.nextBoolean()) else it })
+            26, 27 -> t.roll(ids, q.nextBoolean(), q.nextInt(4_000_000) - 2_000_000L, long); 28, 29 -> t.slip(ids, q.nextInt(4_000_000) - 2_000_000L, long); 30 -> t.slide(ids, q.nextInt(4_000_000) - 2_000_000L, long)
+            31, 32, 33 -> t.retime(ids, q.nextBoolean()) { x -> val v = x.speed ?: Speed(1f); val p = v.place(x.inUs + (x.lengthUs * q.nextFloat()).toLong())
+                when (q.nextInt(6)) { 0 -> Speed(.1f + q.nextFloat() * 5); 1, 2 -> v.with(p) { it.copy(speed = .1f + q.nextFloat() * 5, ramp = q.nextInt(1_500_000).toLong()) }; 3 -> v.hold(p, q.nextInt(2_000_000).toLong()); 4 -> v.turned(long(x), 25.0); else -> null } }
+            34, 35 -> t.change(s) { x -> val at = x.startUs + (x.lengthUs * q.nextFloat()).toLong(); val p = Prop.entries[q.nextInt(Prop.entries.size)]; when (q.nextInt(3)) { 0 -> x.keyed(p, at); 1 -> x.set(p, q.nextFloat(), at); else -> x.copy(pose = x.pose.copy(flipX = q.nextBoolean())) } }
             else -> if (q.nextInt(5) == 0) t.at(Rate.ALL[q.nextInt(Rate.ALL.size)]) else t
         })
     } catch (e: Refused) { d }
@@ -41,7 +45,8 @@ class DocumentTest {
                 assertTrue("overlap, $say", s.startUs >= end); end = s.endUs; assertTrue("empty, $say", s.lengthUs > 0)
                 assertEquals("start on a frame, $say", t.rate.snap(s.startUs), s.startUs); assertEquals("end on a frame, $say", t.rate.snap(s.endUs), s.endUs)
                 // A little past the end is rounding, more after several changes of the frame rate. The last frame stays then.
-                assertTrue("in the file, $say", s.inUs >= 0 && s.outUs <= d[s.media]!!.info!!.durationUs + 100_000) } } }
+                assertTrue("in the file, $say", s.inUs >= 0 && s.outUs <= s.wholeUs(d[s.media]!!.info!!.durationUs) + 100_000 * maxOf(1f, 1 / (s.speed?.turns?.minOf { it.speed } ?: 1f)).toLong())
+                assertTrue("frames of the file, $say", s.fromUs >= 0 && s.toUs > s.fromUs && s.mediaTime(s.startUs) >= 0) } } }
 
     @Test fun thousandEditsUndoToTheByte() {
         for (k in 1..60) { var d = start; val r = Random(k.toLong()); for (i in 1..150) { d = edit(r, d).settled(); check(d, "run $k, edit $i") } }
@@ -81,8 +86,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(13, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 14)) }
+        val j = d.toJson(); assertEquals(14, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 15)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -192,6 +197,14 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-12.json")!!.readText())); check(d, "0.9.6"); val s = d.segments.first()
         assertEquals(Management(output = Output(Look.LUT, "a.cube", .5f)), d.timeline.color); assertEquals(Master.SDR, d.timeline.color.master); assertTrue(d.timeline.items.all { it.trims.isEmpty() })
         assertEquals(listOf(0, 1), s.nodes[0].grade.layers.map { it.spot }); assertEquals(Log.HLG, s.nodes[1].to); assertEquals(.25f, d.timeline.nodes.single().grade.exposure)
+        assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** A project that version 0.10 itself wrote. Clips ran at their own speed and filled the frame. */
+    @Test fun opensVersion010Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-13.json")!!.readText())); check(d, "0.10"); val s = d.segments.first()
+        assertEquals(Master.HDR10 to 2000, d.timeline.color.master to d.timeline.color.peak); assertEquals(setOf(Master.HDR10), s.trims.keys); assertEquals(.7f, s.opacity); assertEquals(Blend.SCREEN, s.blend)
+        assertTrue(d.timeline.items.all { it.speed == null && it.pose == Pose() }); assertEquals(s.inUs + 40_000, s.mediaTime(s.startUs + 40_000)); assertNull(s.posed(0)); assertEquals(.7f, s.value(Prop.OPACITY, 0))
         assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
     }
 

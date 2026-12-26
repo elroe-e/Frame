@@ -19,6 +19,9 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import app.frame.Media
 import app.frame.Project
+import app.frame.Prop
+import app.frame.posed
+import app.frame.value
 import app.frame.SoundLink
 import app.frame.newId
 import app.frame.R
@@ -497,10 +500,10 @@ private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: 
     var shown = 0L
         private set
     private fun load(f: Planes) { r.load(f, yuv); shown = f.timeUs }
-
     /** Loads the frame nearest to a timeline time: the same one again if the clip runs slower than the timeline. */
     fun show(us: Long) {
-        val t = s.inUs + us - s.startUs
+        run?.let { return it.show(us) }
+        val t = s.mediaTime(us)
         // Hidden for a while: jump instead of decoding everything in between.
         if (at == Long.MIN_VALUE || t - at > 2_000_000) {
             src.seek(t)
@@ -510,7 +513,8 @@ private class Reel(c: Context, p: Project, val s: Segment, val m: Media, val r: 
         at = t
         while (true) { val f = next?.takeIf { it.timeUs <= t + half } ?: break; load(f); next = src.next() }
     }
-    override fun close() { src.close(); fd.close() }
+    private val run = s.speed?.let { Turned(src, s, it, ::load) { f, part -> r.mix(f, yuv, part) } }
+    override fun close() { run?.close(); src.close(); fd.close() }
 }
 
 /** Draws the whole edit, reading every frame from the original files. Returns false if the result is only 8-bit. */
@@ -536,7 +540,7 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
                         val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
                         reel.show(t)
                         val recipe = line.recipe(s, m, t, project.motions::get, reel.shown, kind) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
-                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.opacity, s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown))
+                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown), pose = s.posed(t))
                     }
                     gl.bind(w, h)
                     mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)

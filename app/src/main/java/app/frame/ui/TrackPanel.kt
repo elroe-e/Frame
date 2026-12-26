@@ -25,7 +25,7 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
     private val now: Long get() = a.shownUs()
     private fun frame() = (1_000_000 / (a.media?.info?.fps ?: 25.0)).toLong()
     /** The parts of the piece before and after the tracked frames, or null where it is tracked to the end. */
-    private fun rest(m: Motion): Pair<Long?, Long?> { val s = a.seg!!; val f = frame() * 3 / 2; return m.from.takeIf { it > s.inUs + f } to m.to.takeIf { it < s.outUs - f } }
+    private fun rest(m: Motion): Pair<Long?, Long?> { val s = a.seg!!; val f = frame() * 3 / 2; return m.from.takeIf { it > s.fromUs + f } to m.to.takeIf { it < s.toUs - f } }
 
     fun key(): Any = listOf(here, job() != null, motion?.let { m -> val (x, y) = rest(m); listOf(m.from, m.to, x, y, now > m.to + Motion.SLACK || now < m.from - Motion.SLACK) }, layer?.track, layer?.use, g.scope)
 
@@ -49,8 +49,8 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
             return
         }
         val (before, after) = rest(m)
-        fun go(us: Long) { here = true; a.seekTo((us - s.inUs + s.startUs).coerceIn(s.startUs, s.endUs - 1)) }
-        fun time(us: Long) = "%.1f s".format((us - s.inUs) / 1e6)
+        fun go(us: Long) { here = true; a.seekFile(s, us) }
+        fun time(us: Long) = "%.1f s".format((us - s.fromUs) / 1e6)
         if (before == null && after == null) say("Goes along through the whole clip.", true)
         else {
             say("Not tracked ${listOfNotNull(before?.let { "before ${time(it)}" }, after?.let { "after ${time(it)}" }).joinToString(" and ")}. Go there, move the window back onto its place, and track on.", true)
@@ -75,7 +75,7 @@ internal class TrackPanel(private val a: MainActivity, private val g: Grading, p
         if (a.playing) return a.toast("Stop playing first, at the frame to track from.")
         g.settle()
         a.toTop()
-        Jobs.add(a, Trace(s.media, s.id, g.node.id, at(), placed(l), now, s.inUs, s.outUs - 1, ahead, back, if (motion == null) 0 else l.track))
+        Jobs.add(a, Trace(s.media, s.id, g.node.id, at(), placed(l), now, s.fromUs, s.toUs - 1, ahead, back, if (motion == null) 0 else l.track))
         a.show()
     }
 

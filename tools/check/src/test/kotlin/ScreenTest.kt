@@ -5,6 +5,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import app.frame.covers
+import app.frame.Prop
+import org.robolectric.shadows.ShadowAlertDialog
 import app.frame.gl.Meter
 import app.frame.gl.Meters
 import app.frame.Document
@@ -88,6 +90,39 @@ class ScreenTest {
             for (i in 0 until 100) { if (p.media[0].log != Log.SLOG3_CINE) break; Thread.sleep(50); idle() }
             assertEquals(Log.PQ, p.media[0].log); assertEquals("others stay", Log.SAMSUNG, p.media[1].log); shot(a, "recorded")
             find(a, "Undo").performClick(); idle(); assertEquals(Log.SLOG3_CINE, p.media[0].log)
+        }
+    }
+
+    /** Trims, speed and motion on the Edit page. */
+    @Test fun editPageTools() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); val d = a.resources.displayMetrics.density; val s = 60 * d
+            val was = p.document
+            val slider = { n: String -> all(a.window.decorView).filterIsInstance<Slider>().first { it.isShown && it.contentDescription.startsWith(n) } }
+            find(a, "Edit page").performClick(); idle()
+            val f = all(a.window.decorView).filterIsInstance<TimelineView>().first { it.isShown }; val mid = (38 * d + f.width) / 2; val v1 = 40 * d
+            fun tap(x: Float, y: Float) { f.dispatchTouchEvent(MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x, y, 0)); f.dispatchTouchEvent(MotionEvent.obtain(0L, 20L, MotionEvent.ACTION_UP, x, y, 0)); idle() }
+            tap(mid + s / 2, v1); assertEquals(2, f.chosen.size); shot(a, "clip")
+            // Half the speed: twice as long, sound included, and the next clip moves along.
+            tab(a, "Speed"); idle(); shot(a, "speed0"); tab(a, "50%"); idle(); assertEquals(6_000_000L, p.segments[0].endUs); assertEquals(6_000_000L, p.segments[1].startUs); assertEquals(6_000_000L, p.document.timeline.audio[0].items[0].endUs)
+            // A second part from 3 s on, twice as fast, and a freeze there.
+            drag(f, mid, 10 * d, mid - 3 * s, 10 * d); idle(); tab(a, "Change speed from here"); idle(); tab(a, "200%"); idle(); shot(a, "speed-ramp")
+            val v = p.segments[0].speed!!; assertEquals(2, v.turns.size); assertEquals(2f, v.turns[1].speed); assertTrue(p.segments[0].lengthUs in 3_500_000L..4_500_000L); assertEquals(p.segments[0].endUs, p.segments[1].startUs)
+            tab(a, "Freeze this frame"); idle(); assertTrue(p.segments[0].speed!!.holds.any { it.lengthUs == 2_000_000L }); assertTrue(slider("Stands still for").isShown); shot(a, "speed-freeze")
+            tab(a, "End the freeze"); idle(); assertTrue(p.segments[0].speed!!.holds.isEmpty())
+            tab(a, "Backwards"); idle(); assertTrue(p.segments[0].speed!!.back > 0); shot(a, "speed-back"); tab(a, "Back to normal speed"); idle(); assertNull(p.segments[0].speed); assertEquals(was.segments.map { it.endUs }, p.segments.map { it.endUs })
+            // Motion: a zoom with two keyframes, a picture in the corner, and fingers on the picture.
+            tab(a, "Motion"); idle(); shot(a, "motion"); find(a, "Keyframe for Zoom").performClick(); idle(); drag(f, mid, 10 * d, mid + s, 10 * d); idle()
+            slider("Zoom").let { drag(it, 400f, 90f, 520f, 92f) }; idle(); val z = p.segments[0].pose.keys[Prop.ZOOM]!!; assertEquals(2, z.keys.size); assertTrue(z.keys[0].value[0] > 1.05f); assertEquals(1f, z.keys[1].value[0], 1e-4f)
+            tab(a, "Curve"); idle(); shot(a, "motion-curve"); val k = all(a.window.decorView).filterIsInstance<KeysView>().first { it.isShown }; assertNotNull(k.picked)
+            find(a, "Delete the keyframe").performClick(); idle(); assertEquals(1, p.segments[0].pose.keys[Prop.ZOOM]!!.keys.size); find(a, "Undo").performClick(); idle(); assertEquals(z, p.segments[0].pose.keys[Prop.ZOOM])
+            val view = all(a.window.decorView).filterIsInstance<Viewer>().first(); drag(view, view.width / 2f, view.height / 2f, view.width / 2f + 200, view.height / 2f + 60); idle()
+            assertTrue("fingers move the picture", p.segments[0].pose.values[Prop.X]!! > .1f); assertTrue(p.segments[0].pose.values[Prop.Y]!! > .02f); shot(a, "motion-moved")
+            find(a, "Undo").performClick(); idle(); assertNull("in one step", p.segments[0].pose.values[Prop.X])
+            tab(a, "Reset motion"); idle(); assertTrue(p.segments[0].pose.plain)
+            // Slip and roll by dragging.
+            tab(a, "Dragging: Trim"); idle(); (ShadowAlertDialog.getLatestAlertDialog() as android.app.AlertDialog).listView.let { it.performItemClick(it.adapter.getView(2, null, it), 2, 2) }; idle(); shot(a, "slip")
+            find(a, "Undo") // still there
         }
     }
 

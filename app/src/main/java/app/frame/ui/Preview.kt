@@ -11,6 +11,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.view.Surface
 import app.frame.Blend
+import app.frame.Posed
 import app.frame.color.Master
 import app.frame.color.Recipe
 import app.frame.color.YuvToCode
@@ -38,7 +39,14 @@ import javax.microedition.khronos.opengles.GL10
  */
 class PieceView(
     val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
-    val fill: Boolean, val opacity: Float, val blend: Blend, val timeOf: (Long) -> Long,
+    val fill: Boolean,
+    /** How strongly it shows and where it was put, at a time of the timeline. */
+    val opacity: (Long) -> Float, val pose: (Long) -> Posed?,
+    /** Whether one frame can stand for many moments, because the speed was changed. The clock says which one it is then. */
+    val clocked: Boolean,
+    /** Whether something changes from one moment to the next. */
+    val moves: Boolean, val startUs: Long, val lastUs: Long,
+    val blend: Blend, val timeOf: (Long) -> Long,
     /** Where a subject is in the frame at a time of the file. */
     val matte: (Int, Long) -> app.frame.ai.Mattes.Three?,
     /** What belongs to a subject around a spot, by the number of the spot's movement. */
@@ -251,6 +259,25 @@ class Preview(
         return fine
     }
 
+    private var side: Engine? = null
+    private var sideInto: Target? = null
+    /** Makes a small finished picture of a frame, as normal video. Waits like [frame]. */
+    fun develop(f: Planes, yuv: YuvToCode, recipe: Recipe, rotation: Int, w: Int, h: Int): Bitmap? {
+        var out: Bitmap? = null
+        lend { r ->
+            val e = side ?: Engine(r).also { side = it }
+            e.load(f, yuv, maxOf(1, minOf(f.width, f.height) / 540))
+            val t = sideInto?.takeIf { it.width == w && it.height == h } ?: Target(w, h, GLES30.GL_RGBA8).also { sideInto?.release(); sideInto = it }
+            t.bind()
+            e.grade(recipe.seenOn(false), 0f, false, rotation)
+            val b = ByteBuffer.allocateDirect(w * h * 4)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+            GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
+            out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { it.copyPixelsFromBuffer(b) }
+        }
+        return out
+    }
+
     /** Shows a frame read from the original file in place of the proxy's, until the next frame plays. Waits like [frame]. */
     fun still(piece: String, f: Planes, yuv: YuvToCode): Boolean = lend { slotOf(piece)?.takeIf { !it.fresh }?.let { it.r!!.load(f, yuv); requestRender() } }
 
@@ -262,7 +289,13 @@ class Preview(
     /** The moment of the file whose frame is on the screen for a piece. */
     fun shownUs(piece: String): Long? = slotOf(piece)?.mediaUs
 
-    private fun PieceView.now(s: Slot) = recipe(if (stillAt >= 0) stillAt else timeOf(s.mediaUs), s.mediaUs)
+    /** The start of the timeline's frame while it plays. Pieces with keyframes and another speed change with it. */
+    @Volatile var playAt = 0L
+        set(v) { if (field == v) return; field = v; if (shown.any { i -> pieces[slots[i].piece]?.let { it.clocked && it.moves } == true }) requestRender() }
+
+    /** The moment of the timeline that a piece's picture is drawn for. */
+    private fun PieceView.at(s: Slot) = if (stillAt >= 0) stillAt else if (clocked) playAt.coerceIn(startUs, lastUs) else timeOf(s.mediaUs)
+    private fun PieceView.now(s: Slot) = recipe(at(s), s.mediaUs)
 
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
     fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
@@ -288,7 +321,7 @@ class Preview(
         try {
             r = Engine()
             mixer = Compositor()
-            small = null; aside = null; counter = null; outside = null
+            small = null; aside = null; side = null; sideInto = null; counter = null; outside = null
             picker = null; stillTexture = 0; stillOf = null
         } catch (e: IllegalStateException) {
             r = null
@@ -359,7 +392,7 @@ class Preview(
         if (!take(s, p, close)) return@mapNotNull null
         s.r!!.mattes = { p.matte(it, s.mediaUs) }; s.r!!.spots = { p.spot(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
-        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity, p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs))
+        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)))
     }
 
     /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */
@@ -435,7 +468,7 @@ class Preview(
             val t = small ?: Target(SW, SH, GLES30.GL_RGBA16F).also { small = it }
             t.bind()
             // The scopes always measure the whole picture, as it will be exported.
-            if (whole && (l == made || made.size == 1 && made[0].warp == null)) mixer!!.again(made, toSurface = false)
+            if (whole && (l == made || made.size == 1 && made[0].let { it.warp == null && it.pose == null && it.opacity == 1f && it.blend == Blend.NORMAL })) mixer!!.again(made, toSurface = false)
             else mixer!!.draw(made, canvas, Box(0f, 0f, SW.toFloat(), SH.toFloat()), 0f, toSurface = false, chain = 1)
             c.start(t, meters, made[0].recipe.master)
             postDelayed(collect, 5)
