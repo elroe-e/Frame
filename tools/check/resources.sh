@@ -6,4 +6,4 @@ mkdir -p "$3/gen"
 sed 's|<manifest |<manifest package="app.frame" |' "$APP/AndroidManifest.xml" > "$3/AndroidManifest.xml"
 "$1" compile --dir "$APP/res" -o "$3/res.zip"
 "$1" link -I "$2" --manifest "$3/AndroidManifest.xml" --java "$3/gen" --min-sdk-version 34 --target-sdk-version 36 \
-  --version-code 22 --version-name 0.11 -o "$3/base.apk" "$3/res.zip"
+  --version-code 23 --version-name 0.11.1 -o "$3/base.apk" "$3/res.zip"

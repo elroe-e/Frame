@@ -11,6 +11,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.view.Surface
 import app.frame.Blend
+import app.frame.Paint
 import app.frame.Posed
 import app.frame.color.Master
 import app.frame.color.Recipe
@@ -38,7 +39,7 @@ import javax.microedition.khronos.opengles.GL10
  * moment of its file stands for.
  */
 class PieceView(
-    val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
+    val id: String, val width: Int, val height: Int, val yuv: YuvToCode, val videoRange: Boolean, val rotation: Int,
     val fill: Boolean,
     /** How strongly it shows and where it was put, at a time of the timeline. */
     val opacity: (Long) -> Float, val pose: (Long) -> Posed?,
@@ -52,8 +53,16 @@ class PieceView(
     /** What belongs to a subject around a spot, by the number of the spot's movement. */
     val spot: (Int, Long) -> app.frame.ai.Mattes.Three?,
     /** How the frame at a time of the file is steadied. */
-    val warp: (Long) -> app.frame.motion.Warp?, val recipe: (Long, Long) -> Recipe,
-)
+    val warp: (Long) -> app.frame.motion.Warp?,
+    /** What kind of piece without a file it is, if it is one, see [app.frame.Made]. */
+    val paint: Paint?, val adjusts: Boolean, val inside: List<PieceView>?,
+    /** Whether it hides everything under it at a time of the timeline. */
+    val hides: (Long) -> Boolean, val recipe: (Long, Long) -> Recipe,
+) {
+    val made get() = paint != null || adjusts || inside != null
+    fun all(): List<PieceView> = listOf(this) + (inside?.flatMap { it.all() } ?: emptyList())
+    fun at(us: Long) = us in startUs..lastUs
+}
 
 fun android.view.Display.showsHdr() = isHdr && android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 in mode.supportedHdrTypes
 
@@ -118,6 +127,11 @@ class Preview(
     /** The timeline's width and height. */
     @Volatile private var canvas = 16 to 9
     @Volatile private var pieces: Map<String, PieceView> = emptyMap()
+    /** The same from the lowest up, with those inside of others in there, and those without a file by themselves. */
+    @Volatile private var tree: List<PieceView> = emptyList()
+    @Volatile private var made: List<PieceView> = emptyList()
+    /** Color engines for pieces without a file. Only for the drawing thread. */
+    private val engines = HashMap<String, Engine>()
     @Volatile var zoom = Zoom()
         set(v) { field = v; requestRender() }
     @Volatile var compare: Compare? = null
@@ -199,7 +213,7 @@ class Preview(
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glViewport(0, 0, x.w, x.h); GLES30.glClearColor(0f, 0f, 0f, 1f); GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
             val f = Zoom().place(x.w, x.h, canvas)
-            mixer!!.draw(l.map { p -> p.with(p.recipe.seenOn(x.hdr)) }, canvas, Box(f.left, f.top, f.width(), f.height()), 1f / 1023, toSurface = true, chain = 2)
+            mixer!!.draw(l.map { it.seenOn(x.hdr) }, canvas, Box(f.left, f.top, f.width(), f.height()), 1f / 1023, toSurface = true, chain = 2)
             EGL14.eglSwapBuffers(d, x.surface)
         }
         EGL14.eglMakeCurrent(d, here, here, c)
@@ -222,8 +236,9 @@ class Preview(
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun setPieces(p: Map<String, PieceView>, canvas: Pair<Int, Int>, matte: Triple<String, String, Int>?) {
-        pieces = p; this.canvas = canvas; this.matte = matte
+    fun setPieces(p: List<PieceView>, canvas: Pair<Int, Int>, matte: Triple<String, String, Int>?) {
+        val all = p.flatMap { it.all() }
+        pieces = all.associateBy { it.id }; made = all.filter { it.made }; tree = p; this.canvas = canvas; this.matte = matte
         requestRender()
     }
 
@@ -291,22 +306,24 @@ class Preview(
 
     /** The start of the timeline's frame while it plays. Pieces with keyframes and another speed change with it. */
     @Volatile var playAt = 0L
-        set(v) { if (field == v) return; field = v; if (shown.any { i -> pieces[slots[i].piece]?.let { it.clocked && it.moves } == true }) requestRender() }
+        set(v) { if (field == v) return; val was = field; field = v; if (shown.any { i -> pieces[slots[i].piece]?.let { it.clocked && it.moves } == true } || made.any { it.at(v) != it.at(was) || it.at(v) && it.moves }) requestRender() }
 
     /** The moment of the timeline that a piece's picture is drawn for. */
+    private val now get() = if (stillAt >= 0) stillAt else playAt
     private fun PieceView.at(s: Slot) = if (stillAt >= 0) stillAt else if (clocked) playAt.coerceIn(startUs, lastUs) else timeOf(s.mediaUs)
     private fun PieceView.now(s: Slot) = recipe(at(s), s.mediaUs)
 
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
     fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent
-        val s = slotOf(piece) ?: return@queueEvent
-        val recipe = p.now(s)
+        val s = if (p.made) null else slotOf(piece) ?: return@queueEvent
+        val e = if (p.made) engines[piece] ?: return@queueEvent else s!!.r!!
+        val recipe = if (s == null) p.recipe(now, now) else p.now(s)
         val raw = node == app.frame.color.Node.START
         if (!raw && recipe.nodes.none { it.id == node }) return@queueEvent
         val t = picker ?: Target(SW, SH, GLES30.GL_RGBA16F).also { picker = it }
         t.bind()
-        if (raw) s.r!!.raw(p.rotation) else s.r!!.pick(recipe, node, p.rotation, plain, warper)
+        if (raw) e.raw(p.rotation) else e.pick(recipe, node, p.rotation, plain, warper)
         val n = 3
         val b = ByteBuffer.allocateDirect(n * n * 16).order(java.nio.ByteOrder.nativeOrder())
         GLES30.glReadPixels((x * SW).toInt().coerceIn(1, SW - 2) - 1, (y * SH).toInt().coerceIn(1, SH - 2) - 1, n, n, GLES30.GL_RGBA, GLES30.GL_FLOAT, b)
@@ -319,7 +336,7 @@ class Preview(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         try {
-            r = Engine()
+            r = Engine(); engines.clear()
             mixer = Compositor()
             small = null; aside = null; side = null; sideInto = null; counter = null; outside = null
             picker = null; stillTexture = 0; stillOf = null
@@ -370,7 +387,7 @@ class Preview(
         val w = (cw * k).toInt(); val h = (ch * k).toInt()
         val t = Target(w, h, GLES30.GL_RGBA8)
         t.bind()
-        mixer!!.draw(l.map { it.with(it.recipe.seenOn(false)) }, cw to ch, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, toSurface = false, chain = 1)
+        mixer!!.draw(l.map { it.seenOn(false) }, cw to ch, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, toSurface = false, chain = 1)
         val b = ByteBuffer.allocateDirect(w * h * 4)
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
         GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, b)
@@ -386,13 +403,28 @@ class Preview(
         post { done(cube) }
     }
 
-    private fun pictures(close: Boolean, matte: Triple<String, String, Int>?) = shown.mapNotNull { i ->
-        val s = slots[i]
-        val p = pieces[s.piece] ?: return@mapNotNull null
-        if (!take(s, p, close)) return@mapNotNull null
+    private fun pictures(close: Boolean, matte: Triple<String, String, Int>?): List<Picture> { val slots = shown.map { slots[it] }.associateBy { it.piece }; return pictures(tree, slots, now, close, matte) }
+
+    private fun pictures(l: List<PieceView>, slots: Map<String?, Slot>, us: Long, close: Boolean, matte: Triple<String, String, Int>?): List<Picture> {
+        val all = l.mapNotNull { p -> (if (p.made) made(p, slots, us, close, matte) else picture(p, slots[p.id], close, matte))?.let { p to it } }
+        return all.drop(maxOf(0, all.indexOfLast { (p, _) -> p.made && p.hides(us) })).map { it.second }
+    }
+
+    private fun made(p: PieceView, slots: Map<String?, Slot>, us: Long, close: Boolean, matte: Triple<String, String, Int>?): Picture? {
+        // The decoders can be a frame ahead or behind. What they show inside of a piece is not cut off for that.
+        val inside = p.inside?.let { pictures(it, slots, us, close, matte).ifEmpty { return null } }
+        if (inside == null && !p.at(us)) return null
+        val e = engines.getOrPut(p.id) { Engine(r) }; val t = us.coerceIn(p.startUs, p.lastUs)
+        p.paint?.let { e.load(it, p.width, p.height) }
+        return Picture(e, p.recipe(t, t), 0, p.width, p.height, p.fill, p.opacity(t), p.blend, if (matte?.first == p.id) matte.second to matte.third else null, null, p.pose(t), p.adjusts, inside)
+    }
+
+    private fun picture(p: PieceView, s: Slot?, close: Boolean, matte: Triple<String, String, Int>?): Picture? {
+        if (s == null) return null
+        if (!take(s, p, close)) return null
         s.r!!.mattes = { p.matte(it, s.mediaUs) }; s.r!!.spots = { p.spot(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
-        Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)))
+        return Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)))
     }
 
     /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */
@@ -430,8 +462,9 @@ class Preview(
         val canvas = canvas
         val matte = matte
         val made = pictures(z.scale > 1.2f, matte)
+        engines.keys.filter { id -> pieces[id]?.at(now) != true && this.made.none { it.id == id && it.at(now + 2_000_000) } }.forEach { engines.remove(it)!!.release() }
         // This screen may need another kind of picture than the one that is being made.
-        val l = made.map { it.with(it.recipe.seenOn(bright)) }
+        val l = made.map { it.seenOn(bright) }
         val watch = watch.takeIf { it.on }
         val view = if (watch == null) { aside?.release(); aside = null; null } else aside?.takeIf { it.width == viewW && it.height == viewH } ?: run { aside?.release(); Target(viewW, viewH, GLES30.GL_RGBA16F).also { aside = it } }
         if (view != null) view.bind() else GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -468,7 +501,7 @@ class Preview(
             val t = small ?: Target(SW, SH, GLES30.GL_RGBA16F).also { small = it }
             t.bind()
             // The scopes always measure the whole picture, as it will be exported.
-            if (whole && (l == made || made.size == 1 && made[0].let { it.warp == null && it.pose == null && it.opacity == 1f && it.blend == Blend.NORMAL })) mixer!!.again(made, toSurface = false)
+            if (whole && (l == made || made.size == 1 && made[0].let { !it.made && it.warp == null && it.pose == null && it.opacity == 1f && it.blend == Blend.NORMAL })) mixer!!.again(made, toSurface = false)
             else mixer!!.draw(made, canvas, Box(0f, 0f, SW.toFloat(), SH.toFloat()), 0f, toSurface = false, chain = 1)
             c.start(t, meters, made[0].recipe.master)
             postDelayed(collect, 5)

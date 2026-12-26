@@ -23,6 +23,7 @@ import app.frame.color.Ease
 import app.frame.keyAt
 import app.frame.keyed
 import app.frame.keys
+import app.frame.made
 import app.frame.retime
 import app.frame.set
 import app.frame.unkeyed
@@ -206,8 +207,9 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
     fun fill() {
         val s = piece
         if (part == Part.MOTION && picture == null || s == null) part = Part.CLIP
-        root.shown(a.pictures().isNotEmpty() || a.sounds().isNotEmpty())
-        head.shown(s != null); tabs[1].shown(picture != null)
+        if (part == Part.SPEED && s?.made == true) part = Part.CLIP
+        root.shown(!a.jogging && (a.pictures().isNotEmpty() || a.sounds().isNotEmpty()))
+        head.shown(s != null); tabs[1].shown(picture != null); tabs[2].shown(s?.made == false)
         tabs.forEachIndexed { i, t -> a.mark(t, i == part.ordinal) }
         pages.forEachIndexed { i, v -> v.shown(i == part.ordinal) }
         moved()
@@ -378,4 +380,34 @@ class SpeedView(c: Context, private val onSeek: (Long) -> Unit) : Control(c) {
         if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) onSeek((s.startUs + ((e.x - side) / (width - 2 * side) * s.lengthUs).toLong()).coerceIn(s.startUs, s.endUs - 1))
         return true
     }
+}
+
+/** Asks for a color of normal video, as 0xRRGGBB. [use] is called while it changes, and with true at the end. */
+fun colorDialog(a: MainActivity, title: String, now: Int, use: (Int, Boolean) -> Unit) {
+    val hsv = FloatArray(3).also { android.graphics.Color.colorToHSV(now or 0xFF000000.toInt(), it) }
+    val swatch = View(a); val code = android.widget.EditText(a).apply { isSingleLine = true; contentDescription = "Color code"; textSize = 14f }
+    var color = now; var writing = false
+    val sliders = ArrayList<Slider>()
+    fun show(typed: Boolean) { swatch.background = a.shape(color or 0xFF000000.toInt()); if (!typed) { writing = true; code.setText("#%06X".format(color)); writing = false } }
+    fun turn(i: Int, v: Float) { hsv[i] = v; color = android.graphics.Color.HSVToColor(hsv) and 0xFFFFFF; show(false); use(color, false) }
+    sliders += Slider(a, "Hue", 0f, 360f, 0f, { "%.0f°".format(it) }) { v, _ -> turn(0, v) }
+    sliders += Slider(a, "Saturation", 0f, 1f, 0f, { "%.0f%%".format(it * 100) }) { v, _ -> turn(1, v) }
+    sliders += Slider(a, "Brightness", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, _ -> turn(2, v) }
+    fun place() = sliders.forEachIndexed { i, s -> s.value = hsv[i] }
+    place(); show(false)
+    code.addTextChangedListener(object : android.text.TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        override fun afterTextChanged(s: android.text.Editable) {
+            val c = s.toString().trim().removePrefix("#").takeIf { it.length == 6 }?.toIntOrNull(16)
+            if (writing || c == null) return
+            color = c; android.graphics.Color.colorToHSV(c or 0xFF000000.toInt(), hsv); place(); show(true); use(color, false)
+        }
+    })
+    var kept = false
+    AlertDialog.Builder(a).setTitle(title).setView(LinearLayout(a).apply {
+        orientation = LinearLayout.VERTICAL; setPadding(a.dp(12), a.dp(8), a.dp(12), 0)
+        addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; addView(swatch, LinearLayout.LayoutParams(0, a.dp(44), 1f).apply { marginEnd = a.dp(12) }); addView(code, a.dp(110), WRAP_CONTENT) })
+        sliders.forEach { addView(it, MATCH_PARENT, WRAP_CONTENT) }
+    }).setPositiveButton("Use") { _, _ -> kept = true; use(color, true) }.setNegativeButton("Cancel", null).setOnDismissListener { if (!kept) use(now, false) }.show()
 }

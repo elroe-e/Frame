@@ -130,6 +130,7 @@ class Renderer(with: Renderer? = null) {
         val output = Program(Shaders.OUTPUT)
         val copy by lazy { Program(Shaders.COPY) }
         val planar by lazy { Program(Shaders.PLANAR) }
+        val paint by lazy { Program(Shaders.PAINT) }
     }
     private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
@@ -204,9 +205,38 @@ class Renderer(with: Renderer? = null) {
     private var over = false
 
     private fun sourceOf(w: Int, h: Int): Target {
-        frame++; isPure = false
+        frame++; isPure = false; painted = null
         source?.let { if (it.width == w && it.height == h) return it; it.release() }
         return Target(w, h, GL.GL_RGBA16F).also { source = it }
+    }
+
+    /** The source of another size that was used before, because views of two sizes can take turns in every frame. */
+    private var spare: Target? = null
+
+    /** Load a finished picture, one that was put together from others. */
+    fun load(t: Target) {
+        source?.let { if (it.width != t.width || it.height != t.height) { val old = spare; spare = it; source = old?.takeIf { o -> o.width == t.width && o.height == t.height }; if (source == null) old?.release() } }
+        sourceOf(t.width, t.height).bind()
+        GL.glUseProgram(shared.same.id); shared.same.set("uTex", 0)
+        texture(0, GL.GL_TEXTURE_2D, t.texture)
+        draw(shared.same, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+    }
+
+    private var painted: Triple<app.frame.Paint, Int, Int>? = null
+
+    /** Draw a picture that Frame makes itself, unless it is there already. */
+    fun load(p: app.frame.Paint, w: Int, h: Int) {
+        if (painted == Triple(p, w, h) && source != null) return
+        sourceOf(w, h).bind()
+        val s = shared.paint
+        GL.glUseProgram(s.id)
+        fun color(c: Int) = FloatArray(3) { (c shr (16 - 8 * it) and 255) / 255f }
+        val turn = Math.toRadians(p.angle.toDouble()); val x = Math.cos(turn); val y = Math.sin(turn); val aspect = w.toDouble() / h
+        // From one corner of the frame to the one across, whichever way it runs.
+        val far = Math.abs(x) * aspect + Math.abs(y)
+        s.set("uKind", p.fill.ordinal); s.set("uA", *color(p.a)); s.set("uB", *color(p.b)); s.set("uWay", (x / far).toFloat(), (y / far).toFloat()); s.set("uAspect", aspect.toFloat())
+        draw(s, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+        painted = Triple(p, w, h)
     }
 
     private val view = IntArray(4)
@@ -789,7 +819,7 @@ class Renderer(with: Renderer? = null) {
 
     /** Lets the graphics memory go. */
     fun release() {
-        source?.release(); source = null; graded = null; masked = null
+        source?.release(); source = null; spare?.release(); spare = null; painted = null; graded = null; masked = null
         for (c in chains) { c.steps.values.forEach { it.picture?.release(); it.free() }; c.spare.forEach { it.release() }; c.steps.clear(); c.spare.clear() }
         picker.free()
         GL.glDeleteTextures(planes.size + tables.size + 1, planes + tables.values + lut, 0)

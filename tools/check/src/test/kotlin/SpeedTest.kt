@@ -98,6 +98,13 @@ class SpeedTest {
         assertEquals(line, t.retime(t.ids(1), true) { it.speed!!.turned(long(it), 25.0) })
         assertEquals("the end of a clip that runs backwards is earlier in the file", "b 4-10 shows 0-6", t.trim(t.ids(1), false, s(50.0), true, long).says()[1])
     }
+    /** For trimming while it plays: the whole of a clip by itself, at any speed and either way. */
+    @Test fun loosePiecesPlayOnPastTheirEnds() {
+        val b = line.video[0].items[1]; val ids = line.ids(1)
+        for (n in listOf(1, 2, 4, -1, -2)) { val x = line.loose(ids, n, long, 25.0); val v = x[b.id]!!; assertEquals("$n", ids, x.items.map { it.id }.toSet()); assertEquals(0L, v.startUs)
+            assertEquals("$n times", long(b).toDouble() / kotlin.math.abs(n), v.lengthUs.toDouble(), 40_000.0); for (us in listOf(b.inUs, b.inUs + s(1.0))) { val t = v.timeOf(us); assertEquals(us.toDouble(), v.mediaTime(t).toDouble(), 2.0); if (n < 0) assertTrue(v.mediaTime(t + 40_000) < us) else assertTrue(v.mediaTime(t + 40_000) > us) } }
+        val slow = line.retime(ids, true) { Speed(.5f) }; val v = slow.loose(ids, 1, long, 25.0)[b.id]!!; assertEquals(long(b) * 2, v.lengthUs); assertEquals(slow[b.id]!!.speed, v.speed)
+    }
     @Test fun keysStayOnTheirPicture() {
         val id = line.video[0].items[1].id; val p = line.change(id) { it.keyed(Prop.ZOOM, s(4.0)).set(Prop.ZOOM, 2f, s(6.0)) }
         val t = p.retime(p.ids(1), true) { Speed(.5f) }; val b = t[id]!!

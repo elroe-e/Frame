@@ -17,8 +17,16 @@ class Picture(
     val warp: Warp? = null,
     /** Where it was put in the frame, if it was moved. */
     val pose: Posed? = null,
+    /** Has nothing of its own in the renderer: it is what lies below it, graded once more. */
+    val adjusts: Boolean = false,
+    /** Has nothing of its own in the renderer: it is made of these, in a frame of [width] by [height]. */
+    val inside: List<Picture>? = null,
 ) {
-    fun with(r: Recipe) = if (r == recipe) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose)
+    private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i)
+    /** The same picture on a screen that shows HDR, or one that does not. */
+    fun seenOn(hdr: Boolean): Picture = with(recipe.seenOn(hdr), inside?.let { l -> l.map { it.seenOn(hdr) }.let { n -> if (n.indices.all { n[it] === l[it] }) l else n } })
+    /** Whether it needs the others before it can be drawn. */
+    val made get() = adjusts || inside != null
 }
 
 /** What helps to judge a picture while working on it: [bands] of [Exposure] in place of its colors, and stripes from the level [zebra] on. */
@@ -41,6 +49,13 @@ class Compositor {
         while (flats.size > 3) flats.removeAt(0).first.release()
         return t.first.also { flat = it }
     }
+    private val veil by lazy { Program(Shaders.VEIL) }
+    /** Targets that are free, for putting pictures together before they are used. */
+    private val free = ArrayList<Target>()
+    private fun take(w: Int, h: Int) = free.indexOfLast { it.width == w && it.height == h }.let { if (it < 0) null else free.removeAt(it) } ?: Target(w, h, GL.GL_RGBA16F)
+    private fun give(t: Target) { free += t; while (free.size > 7) free.removeAt(0).release() }
+    /** The whole frame, when some of its pictures are made of others. */
+    private var all: Target? = null
     private val sums = arrayOfNulls<Target>(2)
     private var sum = -1
 
@@ -58,9 +73,20 @@ class Compositor {
         GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, bound, 0)
         val (x, y, w, h) = box
         val to = bound[0]
-        sum = -1
+        sum = -1; all?.let(::give); all = null
         fun back() { GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, to); GL.glViewport(x, y, w, h) }
         fun clear() { GL.glEnable(GL.GL_SCISSOR_TEST); GL.glScissor(x, y, w, h); GL.glClearColor(0f, 0f, 0f, 1f); GL.glClear(GL.GL_COLOR_BUFFER_BIT); GL.glDisable(GL.GL_SCISSOR_TEST) }
+        if (l.any { it.made }) {
+            // What lies below is needed in full, also outside of the view.
+            val k = minOf(1f, maxOf(w.toFloat(), frame.w) / canvas.first)
+            val exact = frame.x == 0f && frame.y == 0f && Math.round(frame.w) == w && Math.round(frame.h) == h
+            val t = if (exact) stack(l, canvas, w, h, 1f, chain) else stack(l, canvas, maxOf(2, Math.round(canvas.first * k)), maxOf(2, Math.round(canvas.second * k)), 1f, chain)
+            all = t
+            back(); clear()
+            if (exact) show(toSurface, dither, t) else still(t.texture, frame, frame, toSurface, dither)
+            back()
+            return
+        }
         val one = l.singleOrNull()?.takeIf { it.opacity == 1f && it.blend == Blend.NORMAL && it.pose == null }
         if (one != null || l.isEmpty()) {
             clear()
@@ -76,11 +102,7 @@ class Compositor {
             if (p.opacity <= 0f) continue
             top!!.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
             part(p, canvas, frame, 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false) }
-            sums[1 - at]!!.bind()
-            GL.glUseProgram(blend.id)
-            for ((i, t) in listOf(top!!, sums[at]!!).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, t.texture) }
-            blend.set("uTex", 0); blend.set("uUnder", 1); blend.set("uMode", p.blend.ordinal); blend.set("uOpacity", p.opacity)
-            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            lay(top!!, sums[at]!!, sums[1 - at]!!, p)
             at = 1 - at
         }
         sum = at
@@ -88,9 +110,45 @@ class Compositor {
         show(toSurface, dither)
     }
 
-    /** Grades the part [crop] of a picture into the viewport. */
-    private fun paint(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, chain: Int, canvas: Pair<Int, Int> = 1 to 1, alone: Boolean = true) {
-        if (p.warp == null && p.pose == null) return p.renderer.grade(p.recipe, dither, flip, p.rotation, p.matte, crop, chain)
+    /** Puts the picture in [t] over [under], into [to]. */
+    private fun lay(t: Target, under: Target, to: Target, p: Picture) {
+        to.bind()
+        GL.glUseProgram(blend.id)
+        for ((i, x) in listOf(t, under).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, x.texture) }
+        blend.set("uTex", 0); blend.set("uUnder", 1); blend.set("uMode", p.blend.ordinal); blend.set("uOpacity", p.opacity); blend.set("uAtop", if (p.adjusts) 1 else 0)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    }
+
+    /** Draws the frame of a timeline off screen, on a ground that is there by [ground]. Whoever gets it gives it back. */
+    private fun stack(l: List<Picture>, canvas: Pair<Int, Int>, w: Int, h: Int, ground: Float, chain: Int): Target {
+        var under = take(w, h)
+        under.bind(); GL.glClearColor(0f, 0f, 0f, ground); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        for (p in l) {
+            if (p.opacity <= 0f) continue
+            // How much of each place is there, when it is made of others.
+            var there: Target? = null
+            if (p.adjusts) p.renderer.load(under)
+            else if (p.inside != null) {
+                // About as large as it will be seen, in steps, and never larger than it is.
+                val wide = w * place(p.width to p.height, canvas, p.fill).w * (p.pose?.zoom ?: 1f)
+                val k = (kotlin.math.ceil(wide / p.width * 8 - .05) / 8).coerceIn(.125, 1.0)
+                val t = stack(p.inside, p.width to p.height, maxOf(2, Math.round(p.width * k).toInt()), maxOf(2, Math.round(p.height * k).toInt()), 0f, chain)
+                p.renderer.load(t); there = t
+            }
+            val top = take(w, h)
+            top.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            part(p, canvas, Box(0f, 0f, w.toFloat(), h.toFloat()), 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false, there) }
+            there?.let(::give)
+            val next = take(w, h)
+            lay(top, under, next, p)
+            give(top); give(under); under = next
+        }
+        return under
+    }
+
+    /** Grades the part [crop] of a picture into the viewport. [there] says how much is there of one made of others. */
+    private fun paint(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, chain: Int, canvas: Pair<Int, Int> = 1 to 1, alone: Boolean = true, there: Target? = null) {
+        if (p.warp == null && p.pose == null && there == null) return p.renderer.grade(p.recipe, dither, flip, p.rotation, p.matte, crop, chain)
         val b = IntArray(4); val f = IntArray(1)
         GL.glGetIntegerv(GL.GL_VIEWPORT, b, 0); GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, f, 0)
         // Masks and blurs belong to the camera's picture, so the warp comes last. It needs about as many pixels as will be seen, in steps so that zooming does not make a new texture for each frame.
@@ -98,16 +156,22 @@ class Compositor {
         val wide = b[2] / crop[2] * (p.pose?.let { place(p.width to p.height, canvas, p.fill).w * it.zoom } ?: 1f)
         val need = wide / p.width / near
         // Far smaller than the camera's picture, some of its pixels would be left out. So it is made at half its size at least, and shrunk after that.
-        val k = (kotlin.math.ceil(need * 8 - .05) / 8).coerceIn(if (p.pose != null) .5 else .125, 1.0)
+        val k = if (there != null) there.width / p.width.toDouble() else (kotlin.math.ceil(need * 8 - .05) / 8).coerceIn(if (p.pose != null) .5 else .125, 1.0)
         val less = if (p.pose != null && need < .43) kotlin.math.log2(k / need).toFloat() else 0f
-        flat(maxOf(2, Math.round(p.width * k).toInt()), maxOf(2, Math.round(p.height * k).toInt()), less > 0).bind()
+        flat(there?.width ?: maxOf(2, Math.round(p.width * k).toInt()), there?.height ?: maxOf(2, Math.round(p.height * k).toInt()), less > 0).bind()
         p.renderer.grade(p.recipe, 0f, false, p.rotation, p.matte, Renderer.WHOLE, chain)
+        if (there != null) {
+            GL.glEnable(BLENDS); GL.glBlendFunc(GL.GL_ZERO, SOURCE_ALPHA)
+            GL.glUseProgram(veil.id); GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, there.texture); veil.set("uTex", 0)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            GL.glDisable(BLENDS)
+        }
         if (less > 0) flat!!.shrink()
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, f[0]); GL.glViewport(b[0], b[1], b[2], b[3])
-        bent(p, dither, flip, crop, canvas, alone, less)
+        bent(p, dither, flip, crop, canvas, alone, less, there != null)
     }
 
-    private fun bent(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, canvas: Pair<Int, Int> = 1 to 1, alone: Boolean = true, less: Float = 0f) {
+    private fun bent(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, canvas: Pair<Int, Int> = 1 to 1, alone: Boolean = true, less: Float = 0f, veiled: Boolean = false) {
         GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
         GL.glUseProgram(bend.id)
         GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, flat!!.texture)
@@ -116,7 +180,7 @@ class Compositor {
         bend.mat("uUv", if (flip) floatArrayOf(w, 0f, 0f, 0f, -h, 0f, x, y + h, 1f) else floatArrayOf(w, 0f, 0f, 0f, h, 0f, x, y, 1f))
         GL.glUniform4f(bend["uView"], box[0].toFloat(), box[1].toFloat(), 1f / box[2], 1f / box[3])
         bend.mat("uWarp", (p.warp ?: Warp.NONE).shares(p.width / p.height.toDouble()))
-        bend.set("uLess", less); bend.set("uAlone", if (alone) 1 else 0); bend.set("uPosed", if (p.pose != null) 1 else 0)
+        bend.set("uLess", less); bend.set("uVeil", if (veiled) 1 else 0); bend.set("uAlone", if (alone) 1 else 0); bend.set("uPosed", if (p.pose != null) 1 else 0)
         p.pose?.let { q ->
             bend.mat("uPose", q.forth(place(p.width to p.height, canvas, p.fill), canvas).inverse().shares(1.0))
             GL.glUniform4f(bend["uCrop"], q.left, q.top, q.right, q.bottom)
@@ -128,7 +192,8 @@ class Compositor {
     /** Draws the frame made last into another viewport, such as the scopes', where [draw] was given the whole frame. */
     fun again(l: List<Picture>, toSurface: Boolean) {
         val one = l.singleOrNull()
-        if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
+        val whole = all
+        if (whole != null) show(toSurface, 0f, whole) else if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
     }
 
     /** Draws a view that was made off screen, with the help of [w]. The picture itself lies in [part]: left, bottom, right and top. */
@@ -142,10 +207,10 @@ class Compositor {
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
     }
 
-    private fun show(flip: Boolean, dither: Float) {
+    private fun show(flip: Boolean, dither: Float, t: Target = sums[sum]!!) {
         GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
         GL.glUseProgram(copy.id)
-        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, sums[sum]!!.texture)
+        GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, t.texture)
         copy.set("uTex", 0); copy.set("uDither", dither)
         copy.mat("uUv", if (flip) floatArrayOf(1f, 0f, 0f, 0f, -1f, 0f, 0f, 1f, 1f) else floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
         GL.glUniform4f(copy["uView"], box[0].toFloat(), box[1].toFloat(), 1f / box[2], 1f / box[3])
@@ -153,15 +218,15 @@ class Compositor {
     }
 
     /** Draws a kept picture over [part] of the viewport, both in pixels from its left top corner. [frame] is where the whole of it would lie. */
-    fun still(texture: Int, frame: Box, part: Box) {
+    fun still(texture: Int, frame: Box, part: Box, flip: Boolean = true, dither: Float = 0f) {
         GL.glGetIntegerv(GL.GL_VIEWPORT, box, 0)
         val (x, y, w, h) = box
         GL.glEnable(GL.GL_SCISSOR_TEST)
-        GL.glScissor(x + part.x.toInt(), y + h - (part.y + part.h).toInt(), part.w.toInt().coerceAtLeast(0), part.h.toInt().coerceAtLeast(0))
+        GL.glScissor(x + part.x.toInt(), if (flip) y + h - (part.y + part.h).toInt() else y + part.y.toInt(), part.w.toInt().coerceAtLeast(0), part.h.toInt().coerceAtLeast(0))
         GL.glUseProgram(copy.id)
         GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, texture)
-        copy.set("uTex", 0); copy.set("uDither", 0f)
-        copy.mat("uUv", floatArrayOf(w / frame.w, 0f, 0f, 0f, -h / frame.h, 0f, -frame.x / frame.w, (h - frame.y) / frame.h, 1f))
+        copy.set("uTex", 0); copy.set("uDither", dither)
+        copy.mat("uUv", if (flip) floatArrayOf(w / frame.w, 0f, 0f, 0f, -h / frame.h, 0f, -frame.x / frame.w, (h - frame.y) / frame.h, 1f) else floatArrayOf(w / frame.w, 0f, 0f, 0f, h / frame.h, 0f, -frame.x / frame.w, -frame.y / frame.h, 1f))
         GL.glUniform4f(copy["uView"], x.toFloat(), y.toFloat(), 1f / w, 1f / h)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
         GL.glDisable(GL.GL_SCISSOR_TEST)
@@ -185,6 +250,7 @@ class Compositor {
     }
 
     companion object {
+        private const val BLENDS = 0x0BE2; private const val SOURCE_ALPHA = 0x0302
         /** Where a picture lies in the timeline's frame, both from 0 to 1: as large as it fits, or with [fill] as small as it covers. */
         fun place(picture: Pair<Int, Int>, canvas: Pair<Int, Int>, fill: Boolean): Box {
             val kx = canvas.first.toFloat() / picture.first; val ky = canvas.second.toFloat() / picture.second

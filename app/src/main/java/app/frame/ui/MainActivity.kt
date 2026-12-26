@@ -49,6 +49,20 @@ import app.frame.Rate
 import app.frame.Refused
 import app.frame.Timeline
 import app.frame.Segment
+import app.frame.Sheet
+import app.frame.adjusts
+import app.frame.Made
+import app.frame.apart
+import app.frame.colored
+import app.frame.compound
+import app.frame.finished
+import app.frame.holds
+import app.frame.lay
+import app.frame.loose
+import app.frame.nested
+import app.frame.line
+import app.frame.made
+import app.frame.sheets
 import app.frame.newId
 import app.frame.addLane
 import app.frame.aim
@@ -176,12 +190,24 @@ class MainActivity : Activity() {
     private lateinit var viewButton: TextView
     /** The timeline as it was when a finger began to drag a piece. */
     private var dragFrom: Timeline? = null
+    /** Trimming while it plays: the edge of a piece, and the timeline with it as far as it is now. */
+    private class Jog(val id: String, val ids: Set<String>, val base: Timeline, var start: Boolean) {
+        var now = base
+        /** The clip by itself while it plays, and how fast. */
+        var run: Timeline? = null
+        var times = 0
+        /** The frame at the edge. */
+        val edge get() = now[id]!!.let { if (start) it.startUs else it.endUs - now.rate.us(1) }
+    }
+    private var jog: Jog? = null
+    internal val jogging get() = jog != null
     private var player: Player? = null
     private var loaded: List<String> = emptyList()
     private val thumbs = HashMap<String, Bitmap>()
 
     /** What the picture shows: the timeline, or the one clip opened on the Media page. */
     private fun current(): Timeline {
+        jog?.let { return it.run ?: it.now }
         val m = project[peek] ?: return project.document.timeline
         val i = m.info ?: return Timeline.empty("peek", m.name)
         val main = project.document.timeline
@@ -193,7 +219,7 @@ class MainActivity : Activity() {
     private fun openClip(id: String?) {
         val next = id?.takeIf { page == Page.MEDIA && project[it] != null }
         if (next == peek) return
-        setPlaying(false)
+        endJog(false); setPlaying(false)
         if (peek == null) linePos = posUs
         peek = next
         line = current()
@@ -411,9 +437,9 @@ class MainActivity : Activity() {
         deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
         val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
             .apply { setPadding(dp(4), 0, dp(4), 0) }
-        val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (project[s.media]?.name ?: "") }
-        track = TimelineView(this, true, { s -> thumb(s.media) }, name, object : TimelineView.Hands { override fun seek(us: Long) = seekTo(us) })
-        tracks = TimelineView(this, false, { s -> thumb(s.media) }, name, hands)
+        val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (s.paint?.fill?.label ?: project[s.media]?.name ?: "") }
+        track = TimelineView(this, true, ::thumb, name, object : TimelineView.Hands { override fun seek(us: Long) = seekTo(us) })
+        tracks = TimelineView(this, false, ::thumb, name, hands)
         picture = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar, MATCH_PARENT, dp(52))
@@ -593,6 +619,7 @@ class MainActivity : Activity() {
     internal fun pickForWarper() { grading.settle(); reading = false; forWhite = false; warping = !(shape.picking && warping); shape.picking = warping; shape.asks = "Tap a color to find it in the warper"; show() }
 
     private fun openPage(p: Page) {
+        endJog(false)
         page = p
         if (p != Page.MEDIA) openClip(null) else mediaPage.findMissing()
         Page.entries.forEach { q ->
@@ -622,9 +649,9 @@ class MainActivity : Activity() {
     }
 
     private fun tool(s: String, on: Boolean? = null, f: () -> Unit) = tools.addView(button(s) { f() }.apply {
-        textSize = 13f; setPadding(dp(11), 0, dp(11), 0)
+        textSize = 13f; dp(if (jogging) 8 else 11).let { setPadding(it, 0, it, 0) }
         if (on != null) mark(this, on)
-    }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { marginEnd = dp(5) })
+    }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { marginEnd = dp(if (jogging) 3 else 5) })
 
     private var toolsShown: Any? = null
 
@@ -634,10 +661,14 @@ class MainActivity : Activity() {
         val one = v.singleOrNull()
         val all = line.items.filter { it.id in chosen }
         val linked = all.any { s -> s.link != null && line.items.count { it.link == s.link } > 1 }
-        val key = listOf(trimming, snapping, linking, rippling, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty())
+        jog?.let { return jogTools(it) }
+        val inner = one?.line; val up = project.document.timeline.nest
+        val key = listOf(one?.media, one?.paint, up, trimming, snapping, linking, rippling, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty())
         if (key == toolsShown) return
         toolsShown = key
         tools.removeAllViews()
+        if (up) tool("‹ Back to ${parent()?.first?.name ?: "the timeline"}", true) { leaveInside() }
+        if (inner != null) { tool("Open") { openInside(one) }; tool("Take apart") { takeApart(one) } }
         tool("Snap", snapping) { snapping = !snapping; show() }
         tool("Linked", linking) { linking = !linking; show() }
         tool("Close gaps", rippling) { rippling = !rippling; show() }
@@ -645,28 +676,182 @@ class MainActivity : Activity() {
         if (all.isNotEmpty()) {
             tool("Start here") { cutEdge(true) }
             tool("End here") { cutEdge(false) }
+            if ((one ?: a.singleOrNull()?.takeIf { v.isEmpty() })?.let { it.paint == null && !it.adjusts } == true) tool("Trim while playing") { startJog() }
+            tool("Make compound") { compound() }
             tool("Lift") { edit { lift(chosen) } }
             tool("Duplicate") { edit { duplicate(chosen) } }
             if (v.size <= 1) { tool("Earlier") { edit { swap(all[0].id, -1) } }; tool("Later") { edit { swap(all[0].id, 1) } } }
             if (linked) tool("Unlink") { edit { link(chosen, false) } } else if (all.size > 1) tool("Link") { edit { link(chosen, true) } }
             tool(if (all.all { it.on }) "Turn off" else "Turn on") { val on = !all.all { it.on }; edit { map { if (it.id in chosen) it.copy(on = on) else it } } }
         }
+        tool("+ Adjustment") { lay(Segment(newId(), Made.ADJUST, nodes = listOf(Node("1")))) }
+        tool("+ Color") { lay(Segment(newId(), Made.PAINT, nodes = listOf(Node("1")), paint = app.frame.Paint())) }
         tool("Marker") { addMarker() }
         tool("+ Video track") { edit { addLane(Kind.VIDEO) } }
         tool("+ Audio track") { edit { addLane(Kind.AUDIO) } }
-        if (one != null) tool("Grade all like this") { gradeAll(one) }
+        if (one != null && !one.made) tool("Grade all like this") { gradeAll(one) }
         inspector.removeAllViews()
+        one?.paint?.let { fillPaint(one, it) }
+        if (one?.adjusts == true) inspector.addView(words("Its grade works on everything below it. Set it up on the Color page.", 12f, Ui.DIM).apply { setPadding(dp(8), dp(6), dp(8), dp(4)) })
         if (a.isNotEmpty()) inspector.addView(volume, MATCH_PARENT, WRAP_CONTENT)
         if (v.isNotEmpty()) {
             inspector.addView(opacity, MATCH_PARENT, WRAP_CONTENT)
-            options(listOf(
+            options(listOfNotNull(
                 Triple("Blend: ${one?.blend?.label ?: "…"}", false) {
                     val ids = v.map { it.id }
                     AlertDialog.Builder(this).setTitle("Blend with the tracks below").setSingleChoiceItems(Blend.entries.map { it.label }.toTypedArray(), one?.blend?.ordinal ?: -1) { d, i -> edit { map { if (it.id in ids) it.copy(blend = Blend.entries[i]) else it } }; d.dismiss() }.setNegativeButton("Cancel", null).show().let { }
                 },
-                Triple("Fill the frame", v.all { it.fill }) { val on = !v.all { it.fill }; val ids = v.map { it.id }; edit { map { if (it.id in ids) it.copy(fill = on) else it } } },
+                if (v.all { it.adjusts || it.paint != null }) null else Triple("Fill the frame", v.all { it.fill }) { val on = !v.all { it.fill }; val ids = v.map { it.id }; edit { map { if (it.id in ids) it.copy(fill = on) else it } } },
             ), inspector)
         }
+    }
+
+    private fun fillPaint(s: Segment, p: app.frame.Paint) {
+        fun set(done: Boolean, f: (app.frame.Paint) -> app.frame.Paint) = apply(line.change(s.id) { x -> x.copy(paint = f(x.paint ?: p)) }, done)
+        options(app.frame.Fill.entries.map { k -> Triple(k.label, p.fill == k) { set(true) { it.copy(fill = k) } } }, inspector, 3)
+        if (p.fill.colors > 0) inspector.addView(LinearLayout(this).apply {
+            for (i in 0 until p.fill.colors) { val c = if (i == 0) p.a else p.b; val n = if (p.fill.colors == 1) "Color" else if (i == 0) "From" else "To"
+                addView(button("$n  #%06X".format(c)) { colorDialog(this@MainActivity, n, c) { v, done -> if (line[s.id] != null) set(done) { if (i == 0) it.copy(a = v) else it.copy(b = v) } } }.apply { textSize = 13f; background = shape(c or 0xFF000000.toInt()); setTextColor(if ((c shr 8 and 255) + (c shr 16 and 255) / 2 > 190) Ui.BG else Ui.TEXT) }, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }) }
+        })
+        if (p.fill == app.frame.Fill.LINEAR) options(listOf(0f to "→", 90f to "↓", 180f to "←", 270f to "↑", 45f to "↘", 135f to "↙").map { (v, n) -> Triple(n, p.angle == v) { set(true) { it.copy(angle = v) } } }, inspector, 6)
+    }
+
+    // ---- Clips that Frame makes ----
+
+    /** An edit of more than one timeline, from a button. */
+    private fun act(f: (Document) -> Document) { endJog(false); setPlaying(false); try { document(f) } catch (e: Refused) { toast(e.message!!) } }
+
+    /** Lays an adjustment or a color over what is chosen, or for five seconds from the playhead on. */
+    private fun lay(s: Segment) {
+        if (s.adjusts && line.video.all { it.items.isEmpty() }) return toast("An adjustment works on the clips below it. Add some first.")
+        val all = pictures(); val from = all.minOfOrNull { it.startUs } ?: line.rate.floor(posUs); val to = all.maxOfOrNull { it.endUs } ?: (from + 5_000_000)
+        edit { lay(s, from, to) }
+        if (line[s.id] == null) return
+        chosen = setOf(s.id)
+        if (posUs !in from until to) seekTo(from)
+        show()
+    }
+
+    private fun compound() {
+        val n = project.document.timelines.count { it.nest } + 1; val ids = chosen
+        ask("Make one clip of these", "Compound $n") { name ->
+            val piece = newId()
+            act { it.compound(ids, newId(), name, piece) }
+            chosen = setOf(piece, "$piece.a").filter { line[it] != null }.toSet(); show()
+        }
+    }
+
+    private fun takeApart(s: Segment) {
+        val plain = s.nodes == listOf(Node("1")) && s.pose.plain && s.opacity == 1f && s.blend == Blend.NORMAL && !s.fill && s.trims.isEmpty()
+        val go = { act { it.apart(line.linked(setOf(s.id))) }; chosen = emptySet(); show() }
+        if (plain) go() else AlertDialog.Builder(this).setMessage("The clips inside come back with their own grades. What you did to the compound clip as a whole, such as its grade or motion, is lost.")
+            .setPositiveButton("Take apart") { _, _ -> go() }.setNegativeButton("Cancel", null).show()
+    }
+
+    /** The clips that were opened to get here. */
+    private val trail = ArrayList<String>()
+
+    private fun goTo(timeline: String, us: Long) {
+        endJog(false); setPlaying(false); chosen = emptySet(); posUs = maxOf(0, us)
+        project.change { it.copy(open = timeline) }; projectChanged(); seekTo(posUs.coerceIn(0, total()))
+    }
+
+    private fun openInside(s: Segment) { trail += s.id; goTo(s.line!!, if (posUs in s.startUs until s.endUs) s.clock(posUs) else s.inUs) }
+
+    /** Where the open timeline is used as a clip: by the clip it was opened with, if there are several. */
+    private fun parent(): Pair<Timeline, Segment?>? {
+        val d = project.document; val all = d.timelines.flatMap { t -> t.items.filter { it.line == d.open }.map { t to it } }
+        return all.firstOrNull { it.second.id == trail.lastOrNull() } ?: all.firstOrNull() ?: d.timelines.firstOrNull { !it.nest }?.let { it to null }
+    }
+
+    private fun leaveInside() {
+        val (t, s) = parent() ?: return; val at = posUs
+        trail.removeLastOrNull()
+        goTo(t.id, if (s == null) 0 else (s.startUs + at - s.inUs).coerceIn(s.startUs, s.endUs - 1))
+        s?.let { chosen = group(it.id); show() }
+    }
+    private val leaveClip = OnBackInvokedCallback { leaveInside() }
+    private var inClip = false
+    private fun watchBack() {
+        val now = project.document.timeline.nest && peek == null
+        if (now == inClip) return
+        inClip = now
+        if (now) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, leaveClip) else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(leaveClip)
+    }
+
+    // ---- Trimming while it plays ----
+
+    private fun startJog() {
+        val s = pictures().singleOrNull() ?: sounds().singleOrNull() ?: return
+        setPlaying(false)
+        val j = Jog(s.id, group(s.id), line, posUs - s.startUs < s.endUs - posUs)
+        jog = j; line = current(); seekTo(j.edge); show()
+    }
+
+    private fun jogTools(j: Jog) {
+        val key = listOf(j.start, j.times)
+        if (key == toolsShown) return
+        toolsShown = key
+        tools.removeAllViews()
+        fun step(by: Int) { if (j.run != null) setPlaying(false); jogTo(j, j.edge + line.rate.us(1) * by); line = current(); syncPlayer(); seekTo(j.edge); show() }
+        tool(if (j.start) "Start ⇄" else "End ⇄") { setPlaying(false); j.start = !j.start; seekTo(j.edge); show() }
+        tool("−1") { step(-1) }
+        tool(if (j.times < 0) "◀ ${-j.times}×" else "◀ J", j.times < 0) { runJog(-1) }
+        tool("■ K") { setPlaying(false) }
+        tool(if (j.times > 0) "▶ ${j.times}×" else "▶ L", j.times > 0) { runJog(1) }
+        tool("+1") { step(1) }
+        tool("Set", true) { endJog(true) }
+        tool("Cancel") { endJog(false) }
+    }
+
+    /** Plays the clip on from its edge, past where it ends now. Again in the same direction is twice as fast. */
+    private fun runJog(way: Int) {
+        val j = jog ?: return; val s = j.now[j.id] ?: return
+        val times = if (j.times * way > 0) (j.times * 2).coerceIn(-4, 4) else way
+        if (times != 1 && (s.speed != null || s.made)) return toast("This clip can only play forwards while you trim, because it ${if (s.made) "is a compound clip" else "has a speed of its own"}.")
+        val at = s.clock(j.edge)
+        val run = try { j.now.loose(j.ids, times, fileLength, project.of(s)?.info?.fps ?: 25.0) } catch (e: Refused) { return toast(e.message!!) }
+        val x = run[j.id]!!
+        j.run = run; j.times = times; line = run
+        posUs = run.rate.floor((if (s.speed != null || s.made) x.startUs + at - x.inUs else x.timeOf(at)).coerceIn(0, maxOf(0, run.endUs - 1)))
+        syncPlayer(); player?.seek(posUs)
+        setPlaying(true)
+        show()
+    }
+
+    /** Puts the edge at a frame of the timeline, as far as the clip and its neighbours allow. */
+    private fun jogTo(j: Jog, frame: Long) {
+        val by = frame - j.edge
+        if (by == 0L) return
+        j.now = try { if (trimming == Trimming.ROLL) j.now.roll(j.ids, j.start, by, fileLength) else j.now.trim(j.ids, j.start, by, rippling, fileLength) } catch (e: Refused) { return }
+    }
+
+    /** The clip played on to [us], and its edge goes along. */
+    private fun jogged(j: Jog, us: Long) {
+        val x = j.run!![j.id]!!; val s = j.now[j.id]!!
+        val t = x.startUs + (us - x.startUs).coerceIn(0, x.lengthUs - 1)
+        jogTo(j, j.now.rate.snap(s.startUs - s.inUs + if (s.speed != null || s.made) x.clock(t) else x.mediaTime(t)))
+        tracks.shown = j.now; tracks.timeUs = j.edge
+    }
+
+    private fun endJog(keep: Boolean) {
+        val j = jog ?: return
+        setPlaying(false)
+        jog = null; line = current()
+        val same = line == j.base
+        if (keep && !same) toast("The timeline changed in the meantime, so the clip stayed as it was.")
+        val at = j.edge
+        if (keep && same && j.now != j.base) apply(j.now, true)
+        toolsShown = null
+        seekTo((if (keep && same) at else posUs).coerceIn(0, maxOf(0, line.endUs - 1)))
+        syncPlayer(); show()
+    }
+
+    override fun dispatchKeyEvent(e: android.view.KeyEvent): Boolean {
+        val way = when (e.keyCode) { android.view.KeyEvent.KEYCODE_J -> -1; android.view.KeyEvent.KEYCODE_K -> 0; android.view.KeyEvent.KEYCODE_L -> 1; else -> null }
+        if (jog == null || way == null) return super.dispatchKeyEvent(e)
+        if (e.action == android.view.KeyEvent.ACTION_DOWN && e.repeatCount == 0) { if (way == 0) setPlaying(false) else runJog(way) }
+        return true
     }
 
     internal fun pictures() = line.video.flatMap { it.items }.filter { it.id in chosen }
@@ -675,6 +860,7 @@ class MainActivity : Activity() {
     private val hands = object : TimelineView.Hands {
         override fun seek(us: Long) = seekTo(us)
         override fun choose(id: String?, more: Boolean) {
+            endJog(false)
             val ids = if (id == null) emptySet() else group(id)
             chosen = if (!more) ids else if (id in chosen) chosen - ids else chosen + ids
             show()
@@ -730,6 +916,7 @@ class MainActivity : Activity() {
     private fun showCut(t: Timeline, id: String, start: Boolean, done: Boolean) {
         if (done) return cutView.hide()
         val s = t.items.firstOrNull { it.id in group(id, t) && t.laneOf(it.id)?.kind == Kind.VIDEO } ?: return
+        if (s.adjusts || s.paint != null) return // nothing in it changes from frame to frame
         val l = t.laneOf(s.id)!!.items; val i = l.indexOf(s); val frame = t.rate.us(1)
         fun first(x: Segment?, what: String = "In") = x?.let { TrimView.Side(it, it.startUs, what) }
         fun last(x: Segment?, what: String = "Out") = x?.let { TrimView.Side(it, it.endUs - frame, what) }
@@ -741,6 +928,7 @@ class MainActivity : Activity() {
 
     /** Shows an edit while the finger is still moving. The whole drag becomes one step for undo. */
     private fun drag(done: Boolean, f: (Timeline) -> Timeline) {
+        endJog(false)
         val from = dragFrom ?: line.also { dragFrom = it; setPlaying(false) }
         edgeAt = -1
         val next = try { f(from) } catch (e: Refused) { if (done) { toast(e.message!!); cutView.hide() }; from }
@@ -754,6 +942,7 @@ class MainActivity : Activity() {
 
     /** One edit from a button. */
     internal fun edit(f: Timeline.() -> Timeline) {
+        endJog(false)
         setPlaying(false)
         try { apply(line.f(), true) } catch (e: Refused) { toast(e.message!!) }
     }
@@ -801,14 +990,21 @@ class MainActivity : Activity() {
     private fun timelineMenu(at: View) = PopupMenu(this, at).apply {
         val d = project.document
         fun item(s: String, checked: Boolean? = null, f: () -> Unit) = menu.add(s).apply { if (checked != null) { isCheckable = true; isChecked = checked } }.setOnMenuItemClickListener { f(); true }
-        fun change(f: (Document) -> Document) { setPlaying(false); chosen = emptySet(); posUs = 0; project.change(f); projectChanged(); seekTo(0) }
-        if (d.timelines.size > 1) for (t in d.timelines) item(t.name, t.id == d.open) { change { it.copy(open = t.id) } }
+        val all = d.timelines.filter { !it.nest }
+        fun change(f: (Document) -> Document) { endJog(false); trail.clear(); setPlaying(false); chosen = emptySet(); posUs = 0; project.change(f); projectChanged(); seekTo(0) }
+        if (all.size > 1 || d.timeline.nest) for (t in all) item(t.name, t.id == d.open) { change { it.copy(open = t.id) } }
         item("Size and frame rate…") { settings() }
         item("Rename…") { ask("Rename timeline", d.timeline.name) { n -> project.change { it.withTimeline(it.timeline.copy(name = n)) } } }
         fun added(t: Timeline) = change { it.copy(timelines = it.timelines + t, open = t.id) }
-        item("New timeline…") { ask("New timeline", "Timeline ${d.timelines.size + 1}") { n -> added(Timeline.empty(newId(), n)) } }
-        item("Duplicate timeline") { added(d.timeline.copy(id = newId(), name = "${d.timeline.name} copy")) }
-        if (d.timelines.size > 1) item("Delete timeline") { change { x -> val left = x.timelines.filter { it.id != x.open }; x.copy(timelines = left, open = left[0].id) } }
+        val others = all.filter { it.id != d.open && it.endUs > 0 && !d.holds(it.id, d.open) }
+        if (others.isNotEmpty()) item("Put another timeline in here…") { AlertDialog.Builder(this@MainActivity).setTitle("Show as a clip at the playhead").setItems(others.map { it.name }.toTypedArray()) { _, i -> act { it.nested(others[i].id, posUs) } }.setNegativeButton("Cancel", null).show() }
+        item("New timeline…") { ask("New timeline", "Timeline ${all.size + 1}") { n -> added(Timeline.empty(newId(), n)) } }
+        item("Duplicate timeline") { added(d.timeline.copy(id = newId(), name = "${d.timeline.name} copy", nest = false)) }
+        if (all.size > 1 && !d.timeline.nest) item("Delete timeline") {
+            val used = d.timelines.firstOrNull { t -> t.items.any { it.line == d.open } }
+            if (used != null) toast("\"${used.name}\" shows this timeline as a clip. Delete that clip first.")
+            else change { x -> x.copy(timelines = x.timelines.filter { it.id != x.open }, open = all.first { it.id != x.open }.id) }
+        }
         show()
     }
 
@@ -971,7 +1167,7 @@ class MainActivity : Activity() {
         lookPage.removeAllViews()
         fun wide(t: String, f: () -> Unit) = lookPage.addView(button(t) { f() }, LinearLayout.LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) })
         fun note(t: String) = lookPage.addView(words(t, 12f, Ui.DIM).apply { setPadding(dp(3), dp(6), 0, 0) })
-        if (m != null) {
+        if (m != null && !m.made) {
             section("Recorded as")
             wide("${m.log.label}  ▾") { chooseLog(m) }
             note("Frame reads this from the file when it can. Change it if the picture looks far too flat or too harsh.")
@@ -979,7 +1175,8 @@ class MainActivity : Activity() {
         fun name(o: Output) = if (o.on) o.title() else "Off"
         fun own(l: Look) = s?.out?.let { it.on && it.look == l } == true
         val finished = recipe()?.finished == true
-        section("Color space transform of this clip, the last step on the Nodes tab")
+        if (s?.finished == true) note("This works on a picture that is finished already, so it has no color space transform of its own.")
+        else { section("Color space transform of this clip, the last step on the Nodes tab")
         options(listOf(
             Triple("As the timeline", s?.out == null) { output(null, true) },
             Triple("Rec.709", own(Look.SCREEN)) { output(Output(), true) },
@@ -988,8 +1185,9 @@ class MainActivity : Activity() {
             Triple("Off", s?.out?.converts == false) { output(Output(Look.LOG), true) },
         ) + luts.map { n -> Triple(n, own(Look.LUT) && s?.out?.lut == n) { output(o.copy(look = Look.LUT, lut = n, on = true), true) } }
             + Triple("Import LUT…", false) { pick(PICK_LUT, "*/*", false) })
-        if (finished) note("Not used right now: a Color space node already makes the finished picture.")
-        if (o.look == Look.LUT) {
+        if (finished && s?.finished != true) note("Not used right now: a Color space node already makes the finished picture.")
+        }
+        if (o.look == Look.LUT && s?.finished != true) {
             section("This LUT was made for")
             options(listOf(
                 Triple(m?.log?.label ?: "The clip's log", !o.lutSLog3) { output(o.copy(lutSLog3 = false), true) },
@@ -1018,7 +1216,7 @@ class MainActivity : Activity() {
             note((if (preview.canHdr) "" else "This screen cannot show HDR to Frame, so the picture is shown as normal video. The scopes and exports are HDR.\n") + "Highlights of log and HDR clips go up to the peak. Normal video, LUTs and pictures without a transform are laid in with their white at 203 nits.")
             note("The same grade makes normal video too. For differences, choose \"This clip, only in ${line.color.master.short}\" on the Nodes tab.")
         }
-        if (m != null) {
+        if (m != null && !m.made) {
             section("Levels")
             options(Levels.entries.map { l -> Triple(l.label, m.levels == l) { describe(m) { it.copy(levels = l) } } })
             section("What the camera recorded")
@@ -1104,16 +1302,17 @@ class MainActivity : Activity() {
         }
         if (l.spot != 0) return fillSpot(g, l)
         // Tapping and tracking come first, so that nothing has to be scrolled to while working on a subject.
-        if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar); if (subjects.tracked) spots(l) }
+        val own = seg?.made != true
+        if (!own) {} else if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar); if (subjects.tracked) spots(l) }
         else if (l.shape != Shape.NONE) { section("Follow motion", maskBar); tracking.fill(maskBar) }
         section("Area", maskBar)
-        options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().map { s -> Triple(s.label, l.shape == s) {
+        options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().filter { own || it != Shape.SUBJECT }.map { s -> Triple(s.label, l.shape == s) {
             // Seeing the mask is half the work with a subject, so it shows from the start.
             if (s == Shape.SUBJECT) showMask = true
             grading.mask(layerAt) { o -> o.shaped(s).let { if (s == Shape.SUBJECT && it.subject == 0) it.copy(subject = app.frame.Subject.newId()) else it } }
         } }, maskBar, 4)
         if (l.shape.free) maskBar.addView(words("Drag corners in the picture. Double-tap the line to add one, or a corner to remove it." + if (l.shape == Shape.CURVE) " Tap a corner to see the handles that bend the line." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
-        val hint = if (l.shape != Shape.NONE && l.shape != Shape.SUBJECT) tracking.hint else null
+        val hint = if (own && l.shape != Shape.NONE && l.shape != Shape.SUBJECT) tracking.hint else null
         if (hint != null) maskBar.addView(words(hint, 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
         section("Color key", maskBar)
         options(KeyKind.entries.map { k -> Triple(k.label, l.kind == k) { grading.mask(layerAt) { it.copy(kind = k) } } }, maskBar, 3)
@@ -1239,7 +1438,7 @@ class MainActivity : Activity() {
         val s = seg ?: return
         val m = media ?: return
         val i = m.info ?: return
-        if ((m.ready && !m.proxy) || detailShown == s.id to posUs) return
+        if (m.made || (m.ready && !m.proxy) || detailShown == s.id to posUs) return
         val ticket = detailFor
         val frameAt = line.rate.floor(posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1)))
         val at = Playable.aim(s, if (s.speed == null) posUs else frameAt, i.fps)
@@ -1309,7 +1508,7 @@ class MainActivity : Activity() {
     internal fun apply(t: Timeline, done: Boolean, graded: String? = null) {
         line = t
         if (done) {
-            if (peek == null) project.change { d -> d.withTimeline(t).let { if (graded != null) it.synced(graded) else it } }
+            if (peek == null) project.change { d -> d.withTimeline(t).let { if (t.color == d.timeline.color) it else it.colored(t.color) }.let { if (graded != null) it.synced(graded) else it } }
             line = current()
         }
         posUs = posUs.coerceIn(0, total())
@@ -1321,6 +1520,7 @@ class MainActivity : Activity() {
     internal fun document(f: (Document) -> Document) = step { change(f) }
 
     private fun step(f: Project.() -> Boolean) {
+        endJog(false)
         if (!project.f()) return
         line = current()
         posUs = posUs.coerceIn(0, total())
@@ -1342,18 +1542,19 @@ class MainActivity : Activity() {
 
     /** Puts the current grade on the picture and on every control. */
     internal fun show() {
-        val pieces = HashMap<String, PieceView>()
-        for (s in line.video.flatMap { it.items }) {
-            val m = project.of(s) ?: continue
-            val i = m.info ?: continue
+        val plain = comparing || !gradeOn; val log = !transformOn
+        fun view(x: Sheet): PieceView {
+            val s = x.s; val m = x.m; val i = m.info!!; val t = line
             // Fixed here, because the drawing thread reads them later.
-            val steady = project.steadied(s, m)
-            val t = line; val plain = comparing || !gradeOn; val log = !transformOn
-            pieces[s.id] = PieceView(i.width, i.height, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() }, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
-                { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) }) { at, us ->
-                t.recipe(s, m, at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log) r.out else recorded(m)) }
+            val steady = if (s.made) null else project.steadied(s, m)
+            val (w, h) = if (s.made) x.shape else i.width to i.height
+            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() }, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
+                { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) },
+                s.paint, s.adjusts, if (s.line == null) null else x.inside.map(::view), x::hides) { at, us ->
+                x.recipe(at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log || r.done) r.out else recorded(m)) }
             }
         }
+        val pieces = project.document.sheets(line).map(::view)
         arrange()
         showSwitches()
         showSight()
@@ -1363,14 +1564,15 @@ class MainActivity : Activity() {
         fillLook()
         fillMasks()
         if (page == Page.COLOR && tab == STABILIZE) steady.fill()
-        chosen = chosen.filterTo(LinkedHashSet()) { line[it] != null }
+        if (jog == null) chosen = chosen.filterTo(LinkedHashSet()) { line[it] != null }
+        watchBack()
         sounds().firstOrNull()?.let { if (volume.value != it.volume) volume.value = it.volume }
         pictures().firstOrNull()?.let { showOpacity(it) }
         fillTools()
         if (page == Page.EDIT) clipPanel.fill()
         placeOutline()
         for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to line.items.isNotEmpty(), deleteButton to (chosen.isNotEmpty() || seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
-        for (t in listOf(track, tracks)) { t.shown = if (peek == null) line else project.document.timeline; t.timeUs = if (peek == null) posUs else linePos }
+        for (t in listOf(track, tracks)) { t.shown = jog?.now ?: if (peek == null) line else project.document.timeline; t.timeUs = jog?.takeIf { it.run != null }?.edge ?: if (peek == null) posUs else linePos }
         tracks.chosen = chosen
         showTime()
     }
@@ -1392,11 +1594,12 @@ class MainActivity : Activity() {
 
     private fun showTime() {
         val fps = line.rate.fps
-        clock.text = if (line.items.isEmpty()) "" else "${timecode(posUs, fps)} / ${timecode(total(), fps)}"
+        val j = jog
+        clock.text = if (line.items.isEmpty()) "" else if (j != null) "${if (j.start) "Starts" else "Ends"} at ${timecode(if (j.start) j.edge else j.edge + line.rate.us(1), fps)}" else "${timecode(posUs, fps)} / ${timecode(total(), fps)}"
         title.text = if (page == Page.EDIT) "${line.name}  ▾" else project[peek]?.name ?: media?.name ?: "Frame"
         mediaPage.at(if (peek != null && total() > 0 && project[peek]?.info != null) posUs.toFloat() / total() else null)
         val p = Jobs.current as? Prepare
-        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
+        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else if (seg?.made == true) seg!!.let { if (it.adjusts) "Works on everything below it" else if (it.line != null) "Compound clip" else "Made by Frame" } else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
     }
 
     // ---- Clips ----
@@ -1417,6 +1620,27 @@ class MainActivity : Activity() {
         syncPlayer()
         show()
         refreshJobs()
+    }
+
+    /** What a piece shows small on the timeline. */
+    private fun thumb(s: Segment): Bitmap? {
+        if (!s.made) return thumb(s.media)
+        s.paint?.let { p -> return paints.getOrPut(p) { p.small() } }
+        fun first(id: String?): Bitmap? = project.document.timelines.firstOrNull { it.id == id }?.video?.flatMap { it.items }?.firstNotNullOfOrNull { if (it.line != null) first(it.line) else thumb(it) }
+        return s.line?.let(::first)
+    }
+    private val paints = HashMap<app.frame.Paint, Bitmap>()
+    private fun app.frame.Paint.small(): Bitmap {
+        val w = 32; val h = 18; val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); val c = android.graphics.Canvas(b); val p = Paint()
+        val x = a or 0xFF000000.toInt(); val y = this.b or 0xFF000000.toInt()
+        when (fill) {
+            app.frame.Fill.SOLID -> c.drawColor(x)
+            app.frame.Fill.LINEAR -> { val t = Math.toRadians(angle.toDouble()); val dx = (Math.cos(t) * w / 2).toFloat(); val dy = (Math.sin(t) * h / 2).toFloat(); p.shader = android.graphics.LinearGradient(w / 2 - dx, h / 2 - dy, w / 2 + dx, h / 2 + dy, x, y, android.graphics.Shader.TileMode.CLAMP); c.drawPaint(p) }
+            app.frame.Fill.ROUND -> { p.shader = android.graphics.RadialGradient(w / 2f, h / 2f, w * .57f, x, y, android.graphics.Shader.TileMode.CLAMP); c.drawPaint(p) }
+            app.frame.Fill.BARS -> listOf(0xBFBFBF, 0xBFBF00, 0x00BFBF, 0x00BF00, 0xBF00BF, 0xBF0000, 0x0000BF).forEachIndexed { i, v -> p.color = v or 0xFF000000.toInt(); c.drawRect(i * w / 7f, 0f, (i + 1) * w / 7f, h.toFloat(), p) }
+            app.frame.Fill.STEPS -> for (i in 0..10) { val v = i * 255 / 10; p.color = android.graphics.Color.rgb(v, v, v); c.drawRect(i * w / 11f, 0f, (i + 1) * w / 11f, h.toFloat(), p) }
+        }
+        return b
     }
 
     private fun thumb(id: String): Bitmap? = thumbs[id] ?: project.thumbFile(id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }?.also { thumbs[id] = it }
@@ -1457,10 +1681,13 @@ class MainActivity : Activity() {
         val before = seg?.id
         preview.playAt = line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1)))
         posUs = us
+        jog?.let { if (it.run != null) { jogged(it, us); showTime(); return } }
         if (seg?.id != before || viewSize() != shownSize) show() else { if (peek == null) { track.timeUs = us; tracks.timeUs = us }; showTime(); if (page == Page.COLOR) { fillControls(); if (tab == MASKS) fillMasks() } else { if (page == Page.EDIT && chosen.isNotEmpty()) { clipPanel.moved(); pictures().firstOrNull()?.let(::showOpacity); if (clipPanel.placing) placeOutline() }; preview.stillAt = if (player?.playing == true) -1 else line.rate.floor(us.coerceIn(0, maxOf(0, line.endUs - 1))) } }
     }
 
     private fun setPlaying(on: Boolean) {
+        val j = jog
+        if (on && j != null && j.run == null) return runJog(1)
         val p = player
         if (on) p?.play() else p?.pause()
         val now = p?.playing == true
@@ -1470,6 +1697,7 @@ class MainActivity : Activity() {
         playButton.setImageResource(if (now) R.drawable.ic_pause else R.drawable.ic_play)
         playButton.contentDescription = if (now) "Pause" else "Play"
         if (now) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (!now && j?.run != null) { j.run = null; j.times = 0; line = j.now; syncPlayer(); seekTo(j.edge); show() }
     }
 
     // ---- Editing ----
@@ -1498,7 +1726,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setMessage("Give every clip on the timeline this clip's grade?")
             .setPositiveButton("Apply to all") { _, _ -> edit { copy(lanes = lanes.map { l -> if (l.kind != Kind.VIDEO) l else l.copy(items = l.items.map {
                 // A shared version belongs to other pieces too. This grade is each piece's own.
-                it.copy(nodes = from.nodes, out = from.out).let { s -> if (s.shared) s.copy(shared = false, version = null, versions = emptyList()) else s } }) }) } }.setNegativeButton("Cancel", null).show()
+                if (it.made) it else it.copy(nodes = from.nodes, out = from.out).let { s -> if (s.shared) s.copy(shared = false, version = null, versions = emptyList()) else s } }) }) } }.setNegativeButton("Cancel", null).show()
     }
 
     private fun refreshJobs() {
@@ -1541,7 +1769,7 @@ class MainActivity : Activity() {
         item("Check this phone", Jobs.current == null) { checkPhone() }
         val models = app.frame.ai.Model.size(this@MainActivity)
         if (models > 0) item("Delete the mask model (${models / 1_000_000} MB)", Jobs.current == null) { app.frame.ai.Subjects.release(); app.frame.ai.Model.delete(this@MainActivity); show() }
-        item("Subject mask speed test", has && Jobs.current == null) { testMasks() }
+        item("Subject mask speed test", has && seg?.made == false && Jobs.current == null) { testMasks() }
         show()
     }
 

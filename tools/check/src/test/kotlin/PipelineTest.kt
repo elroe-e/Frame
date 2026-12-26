@@ -569,6 +569,48 @@ class PipelineTest {
         for (y in 0 until 270 step 7) for (x in 0 until 480 step 7) assertEquals(file[((270 + y) * 1920 + 960 + x) * 4], close[(y * 480 + x) * 4], 1.5f / 1023)
     }
 
+    /** Compound clips and adjustments: put together off screen, and still the same pictures. */
+    @Test fun picturesMadeOfOthers() {
+        val m = Compositor(); val c = 160 to 90; val all = Box(0f, 0f, 160f, 90f); val log = Recipe(emptyList(), out = Output(Look.LOG)); val done = Recipe(emptyList(), out = Output(Look.LOG), working = null, done = true)
+        val a = Renderer(r); val b = Renderer(r); val g = Renderer(r); val j = Renderer(r); flat(a, 64, 36, 700); flat(b, 64, 36, 300); val va = 700 / 1023f; val vb = 300 / 1023f
+        fun pose(x: Float = 0f, y: Float = 0f, z: Float = 1f) = Posed(x, y, z, 0f, 0f, 0f, 0f, 0f, 0f, false, false)
+        fun of(e: Renderer, p: Posed? = null, o: Float = 1f, blend: app.frame.Blend = app.frame.Blend.NORMAL) = Picture(e, log, 0, 64, 36, opacity = o, pose = p, blend = blend)
+        fun group(l: List<Picture>, p: Posed? = null, o: Float = 1f, x: Recipe = done, blend: app.frame.Blend = app.frame.Blend.NORMAL) = Picture(g, x, 0, 160, 90, opacity = o, pose = p, inside = l, blend = blend)
+        fun adjust(x: Recipe, p: Posed? = null, o: Float = 1f) = Picture(j, x, 0, 160, 90, opacity = o, pose = p, adjusts = true)
+        fun shot(l: List<Picture>, f: Box = all, up: Boolean = false, w: Int = 160, h: Int = 90) = draw(w, h) { m.draw(l, c, f, 0f, up) }
+        fun same(what: String, x: FloatArray, y: FloatArray, by: Float = 1.5f / 1023) = assertEquals(what, 0f, x.indices.maxOf { abs(x[it] - y[it]) }, by)
+        val small = of(b, pose(.25f, .25f, .4f)); val plain = shot(listOf(of(a), small))
+        same("one compound clip", plain, shot(listOf(group(listOf(of(a), small))))); same("over another clip", plain, shot(listOf(of(a), group(listOf(small))))); same("one inside of another", plain, shot(listOf(of(a), group(listOf(Picture(Renderer(r), done, 0, 160, 90, inside = listOf(small)))))))
+        same("for a screen", shot(listOf(of(a), small), up = true), shot(listOf(of(a), group(listOf(small))), up = true))
+        val near = Box(-100f, -60f, 320f, 180f); val close = shot(listOf(of(a), group(listOf(small))), near); val direct = shot(listOf(of(a), small), near); for ((x, y) in listOf(10 to 10, 100 to 50, 120 to 80, 60 to 30)) assertEquals("$x $y close up", direct[(y * 160 + x) * 4], close[(y * 160 + x) * 4], .002f)
+        same("again for the scopes", plain, draw(160, 90) { val l = listOf(of(a), group(listOf(small))); m.draw(l, c, all, 0f, false); m.again(l, false) })
+        // Half of it: each is a half of what is there, not a half of a half.
+        val half = shot(listOf(of(a), group(listOf(of(b), of(a, pose(z = .5f))), o = .5f))); assertEquals((va + vb) / 2, half[(5 * 160 + 5) * 4], .002f); assertEquals(va, half[(45 * 160 + 80) * 4], .002f)
+        // Moved, its empty parts stay empty and nothing dark comes in at the edges.
+        val moved = shot(listOf(of(a), group(listOf(small), pose(-.2f, -.2f, .77f)))); assertTrue(moved.indices.filter { it % 4 == 0 }.all { moved[it] in vb - .003f..va + .003f }); assertTrue(moved.any { abs(it - vb) < .003f })
+        val mult = shot(listOf(of(a), group(listOf(small), blend = app.frame.Blend.MULTIPLY))); assertEquals(va, mult[(5 * 160 + 5) * 4], .002f); assertEquals(va * vb, mult[(67 * 160 + 120) * 4], .002f)
+        // An adjustment does to all below it what its nodes would do to that picture.
+        val x = done.copy(nodes = serial(Grade(exposure = .5f, contrast = 1.1f))); val t = Target(160, 90, G.GL_RGBA16F); t.bind(); m.draw(listOf(of(a), small), c, all, 0f, false); val e = Renderer(r); e.load(t)
+        val want = draw(160, 90) { e.grade(x, 0f, false) }; assertTrue(want[0] > va + .05f); same("adjusted", want, shot(listOf(of(a), small, adjust(x)))); same("half as strong", FloatArray(want.size) { (want[it] + plain[it]) / 2 }, shot(listOf(of(a), small, adjust(x, o = .5f))))
+        val part = shot(listOf(of(a), adjust(x, pose().copy(left = .5f)))); assertEquals(va, part[(40 * 160 + 40) * 4], .002f); assertEquals(want[0], part[(40 * 160 + 120) * 4], .002f)
+        // Inside of a compound clip it leaves the empty places empty.
+        val held = shot(listOf(of(a), group(listOf(small, adjust(x))))); assertEquals(va, held[(5 * 160 + 5) * 4], .002f); assertEquals(want[(67 * 160 + 120) * 4], held[(67 * 160 + 120) * 4], .002f)
+        same("a grade on the whole of it", want, shot(listOf(group(listOf(of(a), small), x = x)))); same("switched off it is not there", plain, shot(listOf(of(a), small, adjust(done))))
+        listOf(a, b, g, j, e).forEach { it.release() }; t.release()
+    }
+
+    /** What Frame paints comes out with the colors that were chosen, through a timeline's usual color conversion. */
+    @Test fun paintsColors() {
+        val p = Renderer(r); val f = Footage(Log.REC709, Levels.AS_IS); fun shot(x: app.frame.Paint) = draw(160, 90) { p.load(x, 160, 90); p.grade(Recipe(serial(Grade()), f, Output()), 0f, false) }
+        fun at(o: FloatArray, x: Int, y: Int) = List(3) { (o[(y * 160 + x) * 4 + it] * 255).roundToInt() }
+        assertEquals(listOf(0x40, 0x80, 0xC0), at(shot(app.frame.Paint(app.frame.Fill.SOLID, 0x4080C0)), 50, 50))
+        val l = shot(app.frame.Paint(app.frame.Fill.LINEAR, 0x000000, 0xFFFFFF)); assertEquals(1, at(l, 0, 5)[0], 1); assertEquals(128, at(l, 80, 85)[1], 1); assertEquals(254, at(l, 159, 45)[2], 1)
+        val d = shot(app.frame.Paint(app.frame.Fill.LINEAR, 0x000000, 0xFFFFFF, 90f)); assertEquals(1, at(d, 80, 0)[0], 2); assertEquals(254, at(d, 5, 89)[0], 2)
+        val o = shot(app.frame.Paint(app.frame.Fill.ROUND, 0xFF0000, 0x0000FF)); assertEquals(listOf(255, 0, 0), at(o, 80, 45)); assertTrue(at(o, 0, 0)[2] > 250)
+        assertEquals(listOf(0, 0, 191), at(shot(app.frame.Paint(app.frame.Fill.BARS)), 155, 40)); assertEquals(listOf(128, 128, 128), at(shot(app.frame.Paint(app.frame.Fill.STEPS)), 80, 40)); p.release()
+    }
+    private fun assertEquals(a: Int, b: Int, by: Int) = assertEquals(a.toDouble(), b.toDouble(), by + .01)
+
     /** Fine stripes do not turn into coarse ones when a picture is made very small. */
     @Test fun smallPicturesStayClean() {
         val e = Renderer(r); val m = Compositor(); val w = 1920; val h = 1080; val y = java.nio.ByteBuffer.allocateDirect(w * h * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val u = java.nio.ByteBuffer.allocateDirect(w * h).order(java.nio.ByteOrder.LITTLE_ENDIAN)

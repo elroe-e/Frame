@@ -18,7 +18,7 @@ Needs Android 14 or newer on a 64-bit ARM phone. Open the folder in Android Stud
 
 `MediaPage.kt` shows the pool. `Card.kt` reads folders and copies cards with checksums, and `SoundSync.kt` lines up two recordings by how their loudness rises and falls, which is exact to about 1/100 second. The camera files stay where they are.
 
-`Edits.kt` holds every edit command as a function from one timeline to the next, on whole frames. `TimelineView.kt` draws the tracks and turns touches into those commands. `Speed.kt` says which moment of a file a clip shows when it runs at other speeds, and `Pose.kt` where its picture goes. `ClipPanel.kt` has the controls for both, `Turned.kt` finds the frames for the exporter, and `TrimView.kt` shows the two frames at a cut.
+`Edits.kt` holds every edit command as a function from one timeline to the next, on whole frames. `TimelineView.kt` draws the tracks and turns touches into those commands. `Speed.kt` says which moment of a file a clip shows when it runs at other speeds, and `Pose.kt` where its picture goes. `ClipPanel.kt` has the controls for both, `Turned.kt` finds the frames for the exporter, and `TrimView.kt` shows the two frames at a cut. `Stack.kt` has the clips without a file: compound clips, adjustments and colors. It opens compound clips into one stack of pictures, and the preview, the player and the exporter all draw from that.
 
 `Player` plays the timeline on up to six decoders: one for each picture in view, and the next ones waiting on their first frame, so cuts are gapless. The sound of all tracks is mixed and is the clock. `Compositor` stacks the graded pictures, for the screen and the exporter alike. `Jobs.kt` makes proxies and exports in the background.
 

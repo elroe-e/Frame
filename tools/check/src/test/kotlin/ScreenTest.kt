@@ -4,6 +4,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import app.frame.adjusts
+import app.frame.linked
+import app.frame.loose
+import app.frame.sheets
 import app.frame.covers
 import app.frame.Prop
 import org.robolectric.shadows.ShadowAlertDialog
@@ -123,6 +127,44 @@ class ScreenTest {
             // Slip and roll by dragging.
             tab(a, "Dragging: Trim"); idle(); (ShadowAlertDialog.getLatestAlertDialog() as android.app.AlertDialog).listView.let { it.performItemClick(it.adapter.getView(2, null, it), 2, 2) }; idle(); shot(a, "slip")
             find(a, "Undo") // still there
+        }
+    }
+
+    /** Compound clips, adjustments, colors, and trimming while it plays. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun madeClips() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Edit page").performClick(); idle()
+            fun <T> get(n: String): T { @Suppress("UNCHECKED_CAST") return MainActivity::class.java.getDeclaredField(n).apply { isAccessible = true }.get(a) as T }
+            fun call(n: String, v: Any?, k: Class<*>) { MainActivity::class.java.getDeclaredMethod(n, k).apply { isAccessible = true }.invoke(a, v); idle() }
+            fun pick(ids: Set<String>) { MainActivity::class.java.getDeclaredField("chosen").apply { isAccessible = true }.set(a, ids); MainActivity::class.java.declaredMethods.first { it.name.startsWith("show") && it.parameterCount == 0 && it.name.removePrefix("show").let { n -> n.isEmpty() || n.startsWith("$") } }.apply { isAccessible = true }.invoke(a); idle() }
+            fun ok() { org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getButton(-1).performClick(); idle() }
+            val start = p.document; val first = p.segments[0]; val all = start.timeline.items.map { it.id }.toSet()
+            // A color above everything, set up with buttons and the dialog.
+            press(a, "+ Color"); idle(); assertEquals(2, p.document.timeline.video.size); fun paint() = p.document.timeline.video[1].items.single().paint!!
+            press(a, "Gradient"); idle(); assertEquals(app.frame.Fill.LINEAR, paint().fill); press(a, "↓"); idle(); assertEquals(90f, paint().angle); shot(a, "made-color")
+            all(a.window.decorView).first { it is TextView && it.isShown && it.text.startsWith("From") }.performClick(); idle()
+            val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog(); val code = all(d.window!!.decorView).filterIsInstance<android.widget.EditText>().single(); code.setText("#3366cc"); idle(); d.window!!.decorView.let { w -> Bitmap.createBitmap(w.width, w.height, Bitmap.Config.ARGB_8888).let { b -> w.draw(Canvas(b)); File("/tmp/shots/made-dialog.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } }
+            ok(); assertEquals(0x3366CC, paint().a); find(a, "Undo").performClick(); idle(); assertEquals("one step for the dialog", app.frame.Paint().a, paint().a)
+            repeat(3) { find(a, "Undo").performClick(); idle() }; assertEquals(start, p.document)
+            // An adjustment over a chosen clip is as long as that.
+            pick(p.document.timeline.linked(setOf(first.id))); press(a, "+ Adjustment"); idle(); val j = p.document.timeline.video[1].items.single(); assertEquals(first.startUs to first.endUs, j.startUs to j.endUs); shot(a, "made-adjustment")
+            find(a, "Color page").performClick(); idle(); press(a, "Look"); idle(); assertFalse(has(a, "Recorded as")); shot(a, "made-look"); press(a, "Masks"); idle(); press(a, "+ Mask"); idle(); assertFalse(has(a, "Follow motion")); assertFalse(has(a, "Subject")); press(a, "Stabilize"); idle(); assertTrue(has(a, "Only clips from files"))
+            assertEquals("the mask went to the adjustment", 1, p.document.timeline[j.id]!!.nodes[0].grade.layers.size); find(a, "Edit page").performClick(); idle()
+            // All of it becomes one clip, is opened, changed and closed again.
+            val flat = p.document; pick(flat.timeline.items.map { it.id }.toSet()); press(a, "Make compound"); idle(); ok()
+            val t = p.document.timeline; val whole = t.video.flatMap { it.items }.single(); assertEquals(2, t.items.size); assertEquals(flat.timeline.endUs, whole.endUs); assertFalse(has(a, "Speed")); shot(a, "made-compound")
+            press(a, "Open"); idle(); assertTrue(p.document.timeline.nest); assertEquals(flat.timeline.items.map { it.id }.toSet(), p.document.timeline.items.map { it.id }.toSet()); shot(a, "made-inside")
+            pick(setOf(j.id)); press(a, "Turn off"); idle(); a.onBackInvokedDispatcher.let { all(a.window.decorView).first { v -> v is TextView && v.isShown && v.text.startsWith("‹ Back to") }.performClick() }; idle(); assertEquals(start.open, p.document.open)
+            assertFalse(p.document.sheets().single().inside.any { it.s.adjusts }); press(a, "Take apart"); idle(); assertEquals(1, p.document.timelines.size); assertEquals(flat.timeline.items.size, p.document.timeline.items.size); assertEquals(1, p.document.timeline.items.single { it.adjusts }.nodes[0].grade.layers.size)
+            // Trimming while it plays. There is no player here, so the clip is moved on by hand.
+            p.change { start }; idle(); val old = p.segments[0]; pick(p.document.timeline.linked(setOf(old.id))); press(a, "Start here"); idle(); org.robolectric.shadows.ShadowToast.reset()
+            call("seekTo${MainActivity::class.java.declaredMethods.first { it.name.startsWith("seekTo") }.name.removePrefix("seekTo")}", old.endUs - 400_000, Long::class.java)
+            press(a, "End here"); idle(); val now = p.segments[0]; assertEquals(old.endUs - 400_000, now.endUs); press(a, "Trim while playing"); idle(); assertTrue(has(a, "Ends at") || has(a, "End ⇄")); shot(a, "made-trim")
+            val jog = get<Any>("jog"); fun put(n: String, v: Any?) = jog.javaClass.getDeclaredField(n).apply { isAccessible = true }.set(jog, v)
+            val run = p.document.timeline.loose(p.document.timeline.linked(setOf(old.id)), 2, { p.document[it.media]!!.info!!.durationUs }, 25.0); put("run", run); put("times", 2); MainActivity::class.java.getDeclaredField("line").apply { isAccessible = true }.set(a, run)
+            call("moveTo", run[old.id]!!.timeOf(now.outUs + 160_000), Long::class.java); assertEquals("nothing is kept yet", now, p.segments[0]); press(a, "■ K"); idle(); press(a, "+1"); idle(); press(a, "Set"); idle()
+            assertEquals(now.endUs + 200_000 + 40_000, p.segments[0].endUs); assertEquals(p.segments[0].endUs, p.document.timeline.audio[0].items[0].endUs); find(a, "Undo").performClick(); idle(); assertEquals("one step to undo", now, p.segments[0])
+            pick(setOf(now.id)); press(a, "Trim while playing"); idle(); press(a, "−1"); idle(); press(a, "Cancel"); idle(); assertEquals(now, p.segments[0]); assertTrue(has(a, "Snap")); assertTrue(all.isNotEmpty())
         }
     }
 

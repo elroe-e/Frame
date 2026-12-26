@@ -192,9 +192,11 @@ data class Management(val working: Log? = Log.SLOG3_CINE, val output: Output = O
     val master: Master = Master.SDR, val peak: Int = 1000)
 
 /** Everything that turns one frame of a clip into its finished picture. The nodes' settings are those of one moment. */
-data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE, val master: Master = Master.SDR, val peak: Int = 1000) {
+data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Footage(), val out: Output = Output(), val cube: Cube? = null, val working: Log? = Log.SLOG3_CINE, val master: Master = Master.SDR, val peak: Int = 1000,
+    /** It begins with a finished picture of the kind [master] says, made from several others. */
+    val done: Boolean = false) {
     /** Ordinary video comes out as it went in, whichever way the picture leaves. */
-    val seen = if (footage.log != Log.REC709) footage else {
+    val seen = if (done) Footage(when (master) { Master.SDR -> Log.REC709_SCREEN; Master.HDR10 -> Log.PQ; Master.HLG -> Log.HLG }, Levels.AS_IS) else if (footage.log != Log.REC709) footage else {
         fun ends(l: Look, s: Log) = out.on && out.look == l || nodes.any { it.tool == Tool.SPACE && it.to == s }
         if (ends(Look.SCREEN, Log.REC709_SCREEN)) footage.copy(log = Log.REC709_SCREEN) else if (ends(Look.REC709, Log.REC709_DISPLAY)) footage.copy(log = Log.REC709_DISPLAY) else footage
     }
@@ -219,7 +221,7 @@ data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Fo
      */
     val rise get() = if (!master.hdr) 0 else if (look == Look.LOG && end == (if (master == Master.HLG) Log.HLG else Log.PQ)) 3 else if (footage.log == Log.REC709 || look == Look.LOG || look == Look.LUT && cube != null) 2 else 1
     /** The same picture on a screen that shows HDR, or one that does not. */
-    fun seenOn(hdr: Boolean) = if (!master.hdr) this else if (!hdr) copy(master = Master.SDR) else if (master == Master.HLG && rise != 3) copy(master = Master.HDR10, peak = 1000) else this
+    fun seenOn(hdr: Boolean) = if (!master.hdr) this else if (!hdr) copy(master = Master.SDR) else if (master == Master.HLG && (done || rise != 3)) copy(master = Master.HDR10, peak = 1000) else this
 }
 
 // ---- Building graphs ----

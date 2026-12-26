@@ -108,17 +108,17 @@ class Project private constructor(private val dir: File, private val app: Contex
         val d = doc
         fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && s.lengthUs > 0 }
         fun original(m: Media) = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
-        val pictures = t.video.withIndex().filter { it.value.on }.flatMap { (i, l) -> l.items.mapNotNull { s ->
-            val m = ready(s) ?: return@mapNotNull null
+        val pictures = d.sheets(t).flatMap { it.files() }.mapIndexedNotNull { i, (x, covers) ->
+            val s = x.s; val m = ready(s) ?: return@mapIndexedNotNull null
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
-                { shown(m, app) }, null, 0, i, d.covers(s, t), if (m.ready) null else cameraYuv(m.info), s.speed)
-        } }
-        val sounds = t.heard.flatMap { l -> l.items.mapNotNull { s ->
+                { shown(m, app) }, null, 0, i, covers, if (m.ready) null else cameraYuv(m.info), s.speed)
+        }
+        val sounds = d.heard(t).mapNotNull { s ->
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
             // A clip that was matched with a separate recording is heard through that.
             val link = m.sound?.let { l -> d[l.media]?.let { it to l } }
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed)
-        } }
+        }
         return pictures to sounds
     }
 
@@ -151,9 +151,9 @@ class Project private constructor(private val dir: File, private val app: Contex
     }
 
     /** What masks on a timeline follow but nobody followed yet, or only in part: the piece and the subject. */
-    fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = t.video.filter { it.on }.flatMap { l -> l.items }.filter { it.on }.flatMap { s ->
-        val m = doc[s.media]?.takeIf { it.info != null } ?: return@flatMap emptyList()
-        val used = t.recipe(s, m, s.startUs) { null }.nodes.filter { it.on }.flatMap { n -> n.grade.layers.filter { it.shape == Shape.SUBJECT }.map { it.subject } }.toSet()
+    fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = doc.sheets(t).flatMap { it.files() }.flatMap { (x, _) ->
+        val s = x.s; val m = x.m
+        val used = x.recipe(s.startUs, { null }, s.fromUs) { null }.nodes.filter { it.on }.flatMap { n -> n.grade.layers.filter { it.shape == Shape.SUBJECT }.map { it.subject } }.toSet()
         m.subjects.filter { it.id in used && mattes.missing(it, s.fromUs, s.toUs, m.info!!.fps).isNotEmpty() }.map { s to it }
     }
 

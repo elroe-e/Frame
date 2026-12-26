@@ -11,6 +11,11 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import app.frame.Media
 import app.frame.Segment
+import app.frame.adjusts
+import app.frame.line
+import app.frame.made
+import app.frame.seen
+import app.frame.sheets
 import app.frame.Timeline
 import app.frame.color.YuvToCode
 import app.frame.media.FfmpegSource
@@ -50,16 +55,26 @@ class TrimView(private val a: MainActivity) : LinearLayout(a) {
     }
 
     private fun read(t: Timeline, s: Side, m: Media): Bitmap? {
+        if (s.s.made) {
+            // What is on top inside of a compound clip.
+            fun top(l: List<app.frame.Sheet>): app.frame.Sheet? = l.seen(s.us).lastOrNull { !it.s.adjusts }?.let { if (it.s.line == null) it else top(it.inside) }
+            val x = a.project.document.sheets(t).firstOrNull { it.s.id == s.s.id }?.let { top(it.inside) }?.takeIf { !it.s.made } ?: return null
+            return read(x.s, x.m, s.us) { file -> x.recipe(s.us, a.project.motions::get, file, cube = a.project::cube) }
+        }
+        return read(s.s, m, s.us) { file -> t.recipe(s.s, m, s.us, a.project.motions::get, file, cube = a.project::cube) }
+    }
+
+    private fun read(s: Segment, m: Media, us: Long, recipe: (Long) -> app.frame.color.Recipe): Bitmap? {
         val key = "${m.id} ${m.proxy} ${m.proxySide}"
         val o = open.firstOrNull { it.media == key } ?: run {
             val fd = a.project.picture(m); val src = try { FfmpegSource("", fd.fd) } catch (e: Throwable) { fd.close(); throw e }
             Open(key, fd, src, if (m.proxy) PROXY_YUV else cameraYuv(src.info))
         }
         open.remove(o); open += o; while (open.size > 2) open.removeAt(0).close()
-        o.src.seek(Playable.aim(s.s, s.us, m.info!!.fps))
+        o.src.seek(Playable.aim(s, us, m.info!!.fps))
         val f = o.src.next() ?: return null
         val (w, h) = m.shape; val k = 640f / maxOf(w, h)
-        return a.preview.develop(f, o.yuv, t.recipe(s.s, m, s.us, a.project.motions::get, f.timeUs, cube = a.project::cube), m.info.rotation, (w * k).toInt(), (h * k).toInt())
+        return a.preview.develop(f, o.yuv, recipe(f.timeUs), m.info.rotation, (w * k).toInt(), (h * k).toInt())
     }
 
     private val leave = Runnable { visibility = View.GONE; cells.forEach { it.picture.setImageBitmap(null) }; val mine = ++ticket; reader.execute { if (mine == ticket) { open.forEach { it.close() }; open.clear() } } }

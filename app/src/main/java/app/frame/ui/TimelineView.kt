@@ -18,6 +18,7 @@ import app.frame.Lane
 import app.frame.Marker
 import app.frame.Segment
 import app.frame.Timeline
+import app.frame.made
 import app.frame.nameOf
 import app.frame.tops
 import kotlin.math.abs
@@ -102,7 +103,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         if (box.right < head || box.left > width) return
         if (box.width() < d) box.right = box.left + d
         val r = minOf(5 * d, box.width() / 2)
-        fill.color = if (kind == Kind.VIDEO) VIDEO else SOUND
+        fill.color = if (kind != Kind.VIDEO) SOUND else if (s.made) MADE else VIDEO
         c.drawRoundRect(box, r, r, fill)
         val from = maxOf(box.left, head)
         if (kind == Kind.VIDEO) thumb(s)?.let { t ->
@@ -272,6 +273,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
 
     companion object {
         private val VIDEO = Color.parseColor("#34506B")
+        private val MADE = Color.parseColor("#5A4A78")
         private val SOUND = Color.parseColor("#2F5E4E")
         val MARKS = listOf("#5B8DEF", "#5FD07A", "#F2A33A", "#FF6B5E", "#B58CFF", "#FF8AC4").map(Color::parseColor)
         val MARK_NAMES = listOf("Blue", "Green", "Orange", "Red", "Purple", "Pink")

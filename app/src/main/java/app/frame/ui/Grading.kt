@@ -86,7 +86,7 @@ internal class Grading(private val a: MainActivity) {
     /** The output is the last step after all nodes. Switched off together with them, it leaves the log picture. */
     private fun switchOutput() {
         val s = seg ?: return
-        if (a.recipe()?.finished == true) return a.toast("A Color space node already makes the finished picture. Switch that node off to see the log picture.")
+        if (a.recipe()?.finished == true) return a.toast(if (a.recipe()?.done == true) "This works on a picture that is finished already, so there is nothing to convert." else "A Color space node already makes the finished picture. Switch that node off to see the log picture.")
         val usual = a.line.color.output
         val next = if (out.converts) out.copy(on = false) else if (out.look != Look.LOG) out.copy(on = true) else if (s.out != null && usual.converts) usual else Output()
         set(next)
@@ -247,7 +247,7 @@ internal class Grading(private val a: MainActivity) {
             addView(LinearLayout(a).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(a.words("Color space transform  ▾", 13f, if (converts) Ui.TEXT else Ui.DIM))
-                addView(a.words(if (finished) "Not used, because a Color space node already makes the finished picture" else if (!converts) "Off. The picture is as the nodes leave it, in ${end.label}"
+                addView(a.words(if (finished) (if (r?.done == true) "Not needed, because this works on a finished picture" else "Not used, because a Color space node already makes the finished picture") else if (!converts) "Off. The picture is as the nodes leave it, in ${end.label}"
                     else if (!a.transformOn) "Hidden by the Transform switch over the picture" else if (a.line.color.master.hdr) (if (r?.rise == 1) "${end.label} to ${a.line.color.made()}" else "${out.title()}, laid into ${a.line.color.made()} as normal video, with white at 203 nits") else "${end.label} to ${out.title()}", 12f, Ui.DIM))
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(small(if (converts) "On" else "Off", "Color space transform ${if (converts) "on" else "off"}") { switchOutput() }.also { a.mark(it, converts); it.alpha = if (finished) .35f else 1f }, dp(52), dp(36))

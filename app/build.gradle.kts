@@ -10,8 +10,8 @@ android {
         applicationId = "app.frame"
         minSdk = 34
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.11"
+        versionCode = 23
+        versionName = "0.11.1"
         ndk { abiFilters += "arm64-v8a" }
     }
     // The key stays out of the repository. Point these at it in ~/.gradle/gradle.properties to build updates that

@@ -31,7 +31,7 @@ private class Cutter(val t: Timeline) {
     fun put(l: Lane, s: Segment): Lane = carve(l, s.startUs, s.endUs).let { c -> c.copy(items = (c.items + s).sortedBy { it.startUs }) }
 }
 
-private fun Timeline.lanes(f: (Lane) -> Lane) = copy(lanes = lanes.map(f))
+internal fun Timeline.lanes(f: (Lane) -> Lane) = copy(lanes = lanes.map(f))
 private fun Lane.shift(from: Long, by: Long) = copy(items = items.map { if (it.startUs >= from) it.copy(startUs = it.startUs + by) else it })
 
 private fun Timeline.free(l: Lane?) { if (l?.locked == true) throw Refused("Track ${nameOf(l)} is locked.") }
@@ -104,7 +104,7 @@ fun Timeline.replace(m: Media, at: Long): Timeline {
         val sound = s.id != old.id && s.link != null && s.link == old.link
         if (s.id == old.id || (sound && m.hasSound && laneOf(s.id)?.locked == false)) (part.first + s.startUs - old.startUs).let { from ->
             // Keys stay at their place in the piece. Grades shared between pieces belong to the old clip.
-            s.copy(media = m.id, inUs = from, outUs = from + s.lengthUs, speed = null, pose = s.pose.timed { it + from - s.inUs }, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
+            s.copy(media = m.id, paint = null, inUs = from, outUs = from + s.lengthUs, speed = null, pose = s.pose.timed { it + from - s.inUs }, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
                 .let { if (it.shared) it.copy(shared = false, version = null, versions = emptyList()) else it } } else s
     }.let { t -> // sound that reached beyond the picture keeps only what the new file has, in whole frames
         val zero = part.first - old.startUs; val length = m.info?.durationUs ?: 0
@@ -129,7 +129,7 @@ fun Timeline.onTop(m: Media, at: Long): Timeline = sized(m).run {
     t.lanes { l -> new[l.id]?.let { c.put(l, it) } ?: l }
 }
 
-private fun Timeline.freeAll(ids: Set<String>) = lanes.forEach { l -> if (l.locked && l.items.any { it.id in ids }) free(l) }
+internal fun Timeline.freeAll(ids: Set<String>) = lanes.forEach { l -> if (l.locked && l.items.any { it.id in ids }) free(l) }
 
 /** Takes pieces away and leaves a gap. */
 fun Timeline.lift(ids: Set<String>): Timeline { freeAll(ids); return lanes { l -> l.copy(items = l.items.filter { it.id !in ids }) } }
@@ -229,7 +229,7 @@ fun Timeline.swap(id: String, by: Int): Timeline {
 }
 
 /** Moving a piece can put its ends a microsecond beside their frames, because of rounding. This puts them back. */
-private fun Lane.evened(r: Rate) = copy(items = items.map { s -> val a = r.snap(s.startUs); val e = r.snap(s.endUs); if (a == s.startUs && e == s.endUs) s else s.copy(startUs = a, outUs = s.inUs + e - a) })
+internal fun Lane.evened(r: Rate) = copy(items = items.map { s -> val a = r.snap(s.startUs); val e = r.snap(s.endUs); if (a == s.startUs && e == s.endUs) s else s.copy(startUs = a, outUs = s.inUs + e - a) })
 
 /**
  * Moves one edge of pieces by [byUs]. With [ripple] whatever comes later moves along; without it the edge stops at the
@@ -344,6 +344,7 @@ private fun Segment.at(new: Speed?, rate: Rate): Segment {
  */
 fun Timeline.retime(ids: Set<String>, ripple: Boolean, f: (Segment) -> Speed?): Timeline {
     freeAll(ids)
+    if (items.any { it.id in ids && it.made }) throw Refused("Only clips from files can run at another speed.")
     return items.filter { it.id in ids }.groupBy { it.link ?: it.id }.values.sortedByDescending { l -> l.minOf { it.startUs } }.fold(this) { t, l ->
         val group = l.mapTo(HashSet()) { it.id }
         val new = l.associate { s -> s.id to s.at(f(s), rate) }
@@ -396,20 +397,6 @@ fun Timeline.near(us: Long, reach: Long, without: Set<String>, playhead: Long): 
     (listOf(0L, playhead) + markers.map { it.us } + items.filter { it.id !in without }.flatMap { listOf(it.startUs, it.endUs) })
         .minByOrNull { kotlin.math.abs(it - us) }?.takeIf { kotlin.math.abs(it - us) <= reach }
 
-/** Whether a piece hides everything under it. */
-fun Document.covers(s: Segment, t: Timeline = timeline): Boolean {
-    if (s.opacity < 1f || !s.pose.plain || s.blend != Blend.NORMAL || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
-    val (w, h) = get(s.media)?.shape ?: return false
-    return s.fill || kotlin.math.abs(w.toDouble() * t.height / h / t.width - 1) < .002
-}
-
-/** The pictures at a time, from the lowest that can be seen to the top one. After the end, the last frame stays. */
-fun Document.visible(us: Long, t: Timeline = timeline): List<Segment> {
-    val at = us.coerceIn(0, maxOf(0, t.endUs - 1))
-    val l = t.video.filter { it.on }.mapNotNull { v -> v.items.firstOrNull { it.on && at >= it.startUs && at < it.endUs } }
-    return l.drop(maxOf(0, l.indexOfLast { covers(it, t) }))
-}
-
 /** Puts a copy of the pieces right after them and makes room for it. */
 fun Timeline.duplicate(ids: Set<String>): Timeline {
     freeAll(ids)
@@ -439,4 +426,17 @@ fun Timeline.tops(): List<Triple<Segment, Long, Long>> {
         if (last != null && last.first === s && last.third == a) out[out.size - 1] = Triple(s, last.second, b) else out += Triple(s, a, b)
     }
     return out
+}
+
+/**
+ * Only these pieces, from the start of the timeline and with everything that their files hold before and after them, to play on past a
+ * cut. Pieces at their own speed can run [times] as fast, backwards below zero.
+ */
+fun Timeline.loose(ids: Set<String>, times: Int, length: (Segment) -> Long, fps: Double): Timeline {
+    val room = rate.snap(Made.LENGTH * 2)
+    val alone = copy(markers = emptyList(), lanes = lanes.map { l -> l.copy(locked = false, on = l.on || l.kind == Kind.VIDEO, items = l.items.filter { it.id in ids }.map { it.copy(startUs = it.startUs + room, on = true) }) })
+    val all = alone.trim(ids, true, -room, false, length).trim(ids, false, room, false, length)
+    val run = if (times == 1) all else all.retime(ids, false) { s -> Speed(kotlin.math.abs(times).toFloat()).let { if (times < 0) it.turned(length(s), fps) else it } }
+    val from = run.items.minOfOrNull { it.startUs } ?: 0
+    return run.map { it.copy(startUs = it.startUs - from) }
 }

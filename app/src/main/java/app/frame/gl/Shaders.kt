@@ -97,6 +97,35 @@ float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.
 void main() { o = vec4(texture(uTex, uv()).rgb + (noise(gl_FragCoord.xy) - 0.5) * uDither, 1.0); }
 """
 
+    /** Draws an [app.frame.Paint], see there. */
+    const val PAINT = """#version 300 es
+precision highp float;
+uniform int uKind;
+uniform vec3 uA, uB;
+uniform vec2 uWay;
+uniform float uAspect;
+out vec4 o;
+$UV
+const vec3 BARS[7] = vec3[7](vec3(1.0), vec3(1.0, 1.0, 0.0), vec3(0.0, 1.0, 1.0), vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0));
+void main() {
+    vec2 at = uv(); vec2 q = (at - 0.5) * vec2(uAspect, 1.0);
+    vec3 c = uA;
+    if (uKind == 1) c = mix(uA, uB, clamp(dot(q, uWay) + 0.5, 0.0, 1.0));
+    if (uKind == 2) c = mix(uA, uB, smoothstep(0.0, 1.0, length(q) / length(vec2(uAspect, 1.0)) * 2.0));
+    if (uKind == 3) c = BARS[clamp(int(at.x * 7.0), 0, 6)] * 0.75; // the usual 75% bars
+    if (uKind == 4) c = vec3(float(clamp(int(at.x * 11.0), 0, 10)) / 10.0);
+    o = vec4(c, 1.0);
+}
+"""
+
+    /** Only how much of each place is there, for multiplying another picture with. */
+    const val VEIL = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+out vec4 o;
+void main() { o = vec4(texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).a); }
+"""
+
     /** Takes each place from where [uWarp] says, with sharp Catmull-Rom sampling. Outside of the picture nothing is drawn. */
     const val BEND = """#version 300 es
 precision highp float;
@@ -110,6 +139,8 @@ uniform vec4 uCrop;
 uniform vec2 uSoft;
 // How much larger the picture is than the place it goes to, as a power of two.
 uniform float uLess;
+// Whether parts of it are missing. Its colors were multiplied with how much is there, so that nothing bleeds in at the edges.
+uniform bool uVeil;
 // Whether it goes on black right away. Otherwise the next step blends it by its alpha.
 uniform bool uAlone;
 out vec4 o;
@@ -136,11 +167,12 @@ void main() {
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f); vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)); vec2 w3 = f * f * (-0.5 + 0.5 * f);
     vec2 w = w1 + w2;
     vec2 x0 = (c - 1.0) / size; vec2 x1 = (c + w2 / w) / size; vec2 x2 = (c + 2.0) / size;
-    vec3 s = (texture(uTex, x0).rgb * w0.x + texture(uTex, vec2(x1.x, x0.y)).rgb * w.x + texture(uTex, vec2(x2.x, x0.y)).rgb * w3.x) * w0.y
-        + (texture(uTex, vec2(x0.x, x1.y)).rgb * w0.x + texture(uTex, x1).rgb * w.x + texture(uTex, vec2(x2.x, x1.y)).rgb * w3.x) * w.y
-        + (texture(uTex, vec2(x0.x, x2.y)).rgb * w0.x + texture(uTex, vec2(x1.x, x2.y)).rgb * w.x + texture(uTex, x2).rgb * w3.x) * w3.y;
-    if (uLess > 0.2) s = textureLod(uTex, p / size, uLess).rgb;
-    o = vec4((clamp(s, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * (uAlone ? a : 1.0), a);
+    vec4 s = (texture(uTex, x0) * w0.x + texture(uTex, vec2(x1.x, x0.y)) * w.x + texture(uTex, vec2(x2.x, x0.y)) * w3.x) * w0.y
+        + (texture(uTex, vec2(x0.x, x1.y)) * w0.x + texture(uTex, x1) * w.x + texture(uTex, vec2(x2.x, x1.y)) * w3.x) * w.y
+        + (texture(uTex, vec2(x0.x, x2.y)) * w0.x + texture(uTex, vec2(x1.x, x2.y)) * w.x + texture(uTex, x2) * w3.x) * w3.y;
+    if (uLess > 0.2) s = textureLod(uTex, p / size, uLess);
+    if (uVeil) { float there = clamp(s.a, 0.0, 1.0); s.rgb = there > 0.0 ? s.rgb / there : vec3(0.0); a *= there; }
+    o = vec4((clamp(s.rgb, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * (uAlone ? a : 1.0), a);
 }
 """
 
@@ -166,13 +198,20 @@ precision highp float;
 precision highp sampler2D;
 uniform sampler2D uTex, uUnder;
 uniform float uOpacity;
+// Whether it only changes what is there, and leaves empty places empty.
+uniform bool uAtop;
 out vec4 o;
 $MIXED
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 t = texelFetch(uTex, p, 0);
-    vec3 b = texelFetch(uUnder, p, 0).rgb;
-    o = vec4(mix(b, mixed(b, t.rgb), t.a * uOpacity), 1.0);
+    vec4 b = texelFetch(uUnder, p, 0);
+    float a = t.a * uOpacity;
+    vec3 c = mix(b.rgb, mixed(b.rgb, t.rgb), a);
+    if (uAtop || b.a >= 1.0) { o = vec4(c, b.a); return; }
+    // Where nothing is below, a picture shows as it is, whatever its way to blend.
+    float all = a + b.a * (1.0 - a);
+    o = vec4(all > 0.0 ? mix(t.rgb * a, c, b.a) / all : vec3(0.0), all);
 }
 """
 

@@ -4,6 +4,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import android.widget.TextView
+import app.frame.line
+import app.frame.made
 import app.frame.Segment
 import app.frame.media.Jobs
 import app.frame.media.Survey
@@ -40,6 +42,7 @@ internal class SteadyPanel(private val a: MainActivity) {
         head.removeAllViews(); progress = null
         fun say(t: String, bright: Boolean = false) = a.words(t, if (bright) 13f else 12f, if (bright) Ui.TEXT else Ui.DIM).also { it.setPadding(a.dp(3), a.dp(8), a.dp(3), a.dp(4)); head.addView(it) }
         fun wide(t: String, strong: Boolean, f: () -> Unit) = head.addView(a.button(t, strong) { f() }, LinearLayout.LayoutParams(MATCH_PARENT, a.dp(44)).apply { setMargins(a.dp(3), a.dp(5), a.dp(3), a.dp(3)) })
+        if (s?.made == true) { say(if (s.line != null) "Steady the clips inside of this compound clip: choose it on the Edit page and press Open." else "Only clips from files can be steadied."); return }
         if (s == null || m?.info == null) { say("Move the playhead onto a clip to steady it."); return }
         fun survey() { val i = m.info; Jobs.add(a, Survey(m.id, s.id, maxOf(0, s.fromUs - 1_000_000), minOf(i.durationUs, s.toUs + 1_000_000))); a.show() }
         if (job(s) != null) { progress = say("", true); wide("Stop", false) { Jobs.cancel { it is Survey && it.piece == s.id }; a.show() }; tick(); if (motion == null) return }

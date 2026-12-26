@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.1
+- Compound clips: choose several clips on the Edit page and press "Make compound". They become one clip that can be cut, trimmed, moved, graded, faded and put into a corner as a whole. Open shows what is inside, with every grade and mask as it was, and "Back to" or the back gesture leads out again. "Take apart" puts the clips back.
+- A timeline can also be shown as a clip in another one: tap the timeline's name, then "Put another timeline in here…".
+- Adjustment clips: "+ Adjustment" lays a clip without a picture over what is chosen. Its nodes work on everything below it. Opacity makes it weaker, and crop limits it to a part of the frame.
+- Color clips: "+ Color" adds a plain color, a gradient, color bars or grey steps.
+- Trim while playing: choose a clip and press "Trim while playing". L plays on from the cut, past where the clip ends now, J plays back, K stops, and the cut goes along. Again L or J is twice as fast, up to four times. −1 and +1 move by a frame, Set keeps the cut as one step to undo. The keys J, K and L of a keyboard work too.
+- Changing how a timeline treats color also changes its compound clips.
+- Not in this version: a compound clip has no speed of its own. Change the speed of the clips before or inside. Subject masks, tracking and the stabilizer work on clips from files, so use them inside of the compound clip. Copies of a compound clip share what is inside. While you trim, compound clips and clips with a speed of their own play only forwards at normal speed. An adjustment works on the finished picture, so in an HLG timeline its grade can look slightly different on the phone's screen than in the file.
+- Project format 15. Older projects open as before.
+
 ## 0.11
 - Edit page: under the tracks, a chosen clip now has three tabs: Clip, Motion and Speed.
 - Trimming: the "Dragging" button chooses what a finger does. Trim works as before. Roll moves a cut between two clips, Slip shows another part of a clip in the same place, and Slide moves a clip along between its neighbours. While you drag, the two frames at the cut are shown side by side.

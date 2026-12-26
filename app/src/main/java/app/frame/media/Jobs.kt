@@ -31,7 +31,12 @@ import app.frame.color.Master
 import app.frame.color.Recipe
 import app.frame.color.YuvToCode
 import app.frame.gl.Compositor
-import app.frame.visible
+import app.frame.Sheet
+import app.frame.adjusts
+import app.frame.line
+import app.frame.made
+import app.frame.seen
+import app.frame.sheets
 import app.frame.gl.GlContext
 import app.frame.gl.Renderer
 import app.frame.gl.Target
@@ -527,21 +532,29 @@ private fun renderTimeline(c: Context, project: Project, d: app.frame.Document, 
             // Engines are used again by later pieces, because each one holds a lot of graphics memory.
             val spare = arrayListOf(first)
             val reels = LinkedHashMap<String, Reel>()
+            val sheets = d.sheets(); val made = HashMap<Sheet, Renderer>()
             val steady = HashMap<String, java.util.Optional<app.frame.motion.Steadied>>()
             try {
                 var n = 0L
                 while (line.rate.us(n) < total) {
                     val t = line.rate.us(n)
-                    val now = d.visible(t)
                     reels.values.filter { it.s.endUs <= t }.forEach { it.close(); spare += it.r; reels.remove(it.s.id) }
-                    val pictures = now.map { s ->
-                        val m = d[s.media] ?: throw IOException("A clip is missing from the project.")
+                    made.keys.filter { it.s.endUs <= t }.forEach { spare += made.remove(it)!! }
+                    fun engine() = spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }
+                    fun picture(x: Sheet): app.frame.gl.Picture {
+                        val s = x.s; val m = x.m; val (wide, high) = x.shape
+                        val cube = { name: String -> project.cube(name) ?: throw IOException("The LUT \"$name\" is missing.") }
+                        if (s.made) {
+                            val r = made.getOrPut(x, ::engine)
+                            s.paint?.let { r.load(it, wide, high) }
+                            return app.frame.gl.Picture(r, x.recipe(t, project.motions::get, s.mediaTime(t), kind, cube), 0, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, pose = s.posed(t), adjusts = s.adjusts, inside = if (s.line == null) null else x.inside.seen(t).map(::picture))
+                        }
                         // At full size every picture between passes takes a lot of memory, and none is needed for the next frame.
-                        val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, spare.removeLastOrNull() ?: Renderer(first).also { it.keep = 0 }) }
+                        val reel = reels.getOrPut(s.id) { Reel(c, project, s, m, engine()) }
                         reel.show(t)
-                        val recipe = line.recipe(s, m, t, project.motions::get, reel.shown, kind) { project.cube(it) ?: throw IOException("The LUT \"$it\" is missing.") }
-                        app.frame.gl.Picture(reel.r, recipe, m.info!!.rotation, m.shape.first, m.shape.second, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown), pose = s.posed(t))
+                        return app.frame.gl.Picture(reel.r, x.recipe(t, project.motions::get, reel.shown, kind, cube), m.info!!.rotation, wide, high, s.fill, s.value(Prop.OPACITY, t), s.blend, warp = steady.getOrPut(s.id) { java.util.Optional.ofNullable(project.steadied(s, m, wait = true)) }.orElse(null)?.at(reel.shown), pose = s.posed(t))
                     }
+                    val pictures = sheets.seen(t).map(::picture)
                     gl.bind(w, h)
                     mixer.draw(pictures, line.width to line.height, app.frame.gl.Box(0f, 0f, w.toFloat(), h.toFloat()), 1f / 1023, toSurface = true)
                     v.check()
