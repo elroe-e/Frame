@@ -44,6 +44,8 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         fun marker(m: Marker) {}
         fun met(t: Timeline, l: Lane): List<app.frame.Met> = emptyList()
         fun gap(l: Lane, us: Long) {}
+        /** How loud a piece's file is, and how much later the same moment is there, once that is known. */
+        fun wave(s: Segment): Pair<app.frame.media.Waves, Long>? = null
         /** The transition at the start or the end of a piece was tapped. */
         fun pass(id: String, start: Boolean) {}
     }
@@ -84,7 +86,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
     })
 
     private class Row(val lane: Lane, val top: Float, val bottom: Float)
-    private fun height(l: Lane) = (if (l.caps != null) 30 else if (l.kind == Kind.VIDEO) 46 else 36) * d
+    private fun height(l: Lane) = (if (l.caps != null) 30 else if (l.kind == Kind.VIDEO) 46 else 48) * d
     /** The topmost video track comes first, then the audio tracks. */
     private fun rows(): List<Row> { var y = ruler - down; return (shown.video.reversed() + shown.audio).map { l -> Row(l, y, y + height(l)).also { y = it.bottom } } }
     private fun scroll(by: Float) { down = (down + by).coerceIn(0f, maxOf(0f, shown.lanes.map(::height).sum() + ruler - height)) }
@@ -119,6 +121,16 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
             fill.color = Color.argb(if (slim) (if (now) 20 else 110) else 70, 0, 0, 0)
             c.drawRect(box, fill)
             c.restore()
+        }
+        if (!slim && kind == Kind.AUDIO) hands.wave(s)?.let { (w, later) ->
+            // Around the middle of the lower part, under the name.
+            val mid = (top + 17 * d + bottom) / 2; val high = (bottom - top - 17 * d) / 2; val step = 2 * d; line.strokeWidth = 1.4f * d; line.color = 0xFF8CCBB0.toInt()
+            var px = kotlin.math.floor(from / step) * step + step / 2; val end = minOf(box.right, width.toFloat())
+            while (px < end) {
+                val p = s.mediaTime(timeUs + us(px - step / 2 - middle)) + later; val q = s.mediaTime(timeUs + us(px + step / 2 - middle)) + later
+                val v = (w.peak(minOf(p, q), maxOf(p, q)) * kotlin.math.sqrt(s.volume)).coerceAtMost(1f) * high
+                c.drawLine(px, mid - maxOf(v, d / 2), px, mid + maxOf(v, d / 2), line); px += step
+            }
         }
         if (!slim) write(c, name(s), from + (if (s.id in chosen) 12 else 6) * d, top + 14 * d, box.right - from - (if (s.id in chosen) 24 else 10) * d, 11f, Ui.TEXT)
         if (!slim && s.id in chosen) for (t in s.pose.keys.values.flatMap { it.keys }.map { it.us - s.inUs + s.startUs }.distinct()) if (t in s.startUs..s.endUs) {

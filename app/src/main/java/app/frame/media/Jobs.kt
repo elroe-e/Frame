@@ -58,6 +58,8 @@ class Read(media: String) : Job(media)
 class Prepare(media: String, val side: Int = 1080, /** Someone asked for this one. */ val asked: Boolean = false) : Job(media)
 /** Collects small frames from all through a clip, to scrub over its thumbnail. */
 class Strip(media: String) : Job(media)
+/** Finds out how loud a clip's sound is all the way through, to draw it on the timeline. */
+class Wave(media: String) : Job(media)
 /** Finds the recording in the pool that belongs to each clip. */
 class Sync(val clips: List<String>) : Job("")
 /** Follows a subject through a part of a clip, for the masks that use it. */
@@ -101,7 +103,7 @@ object Jobs {
 
     /** New files are looked at first, because everything else waits for that. Proxies take longest, so they come last. */
     internal fun next(): Job? = synchronized(waiting) {
-        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it is Strip && it.media == urgent } ?: waiting.firstOrNull { it !is Strip && it !is Prepare } ?: waiting.firstOrNull { it is Strip } ?: waiting.firstOrNull()
+        val j = waiting.firstOrNull { it is Read } ?: waiting.firstOrNull { it is Strip && it.media == urgent } ?: waiting.firstOrNull { it is Wave } ?: waiting.firstOrNull { it !is Strip && it !is Prepare } ?: waiting.firstOrNull { it is Strip } ?: waiting.firstOrNull()
         if (j == null) running = false else waiting -= j
         j.also { current = it }
     }
@@ -120,12 +122,15 @@ object Jobs {
     /** The clip someone is trying to scrub over right now. */
     @Volatile var urgent: String? = null
     internal fun stripDone(id: String) { stripped += id }
+    /** Clips whose sound was looked through or cannot be. */
+    private val waved = java.util.Collections.synchronizedSet(HashSet<String>())
+    internal fun waveDone(id: String) { waved += id }
 
     /** Known clips whose proxy could not be made, so that it is not tried over and over. */
     private val failed = java.util.Collections.synchronizedSet(HashSet<String>())
     internal fun failed(id: String) { failed += id }
     /** Its file was found again. */
-    fun retry(id: String) { failed -= id; stripped -= id }
+    fun retry(id: String) { failed -= id; stripped -= id; waved -= id }
 
     private fun settings(c: Context) = c.applicationContext.getSharedPreferences("jobs", Context.MODE_PRIVATE)
     /** Whether proxies are made for every clip that needs one, without being asked. */
@@ -155,7 +160,7 @@ object Jobs {
     /** Frame was swiped away, so nothing new starts until it is opened again. */
     @Volatile var gone = false
     /** Finishes what someone waits for, an export or a card copy, and drops the rest. */
-    fun leave() { gone = true; cancel { it is Prepare || it is Strip || it is Read || it is Sync || it is Fetch } }
+    fun leave() { gone = true; cancel { it is Prepare || it is Strip || it is Read || it is Wave || it is Sync || it is Fetch } }
 
     /** The clips whose thumbnails are on the screen. Only those get scrubbing frames. */
     @Volatile private var seen: Set<String> = emptySet()
@@ -169,9 +174,12 @@ object Jobs {
         val busy = all().groupBy { it.media }
         fun has(id: String, f: (Job) -> Boolean) = busy[id]?.any(f) == true
         val l = ArrayList<Job>()
+        // The clips on the open timeline that can be heard, and the recordings that belong to them.
+        val heard = d.timeline.audio.flatMap { it.items }.mapNotNullTo(HashSet()) { s -> d[s.media]?.takeIf { it.hasSound && !it.made }?.let { it.sound?.media ?: it.id } }
         for (m in d.media) {
             if (m.error != null) continue
             if (m.info == null || (m.notes == null && m.id !in failed)) { if (!has(m.id) { it is Read }) l += Read(m.id); continue }
+            if (m.id in heard && m.id !in waved && !has(m.id) { it is Wave }) if (p.waveFile(m.id).exists()) waved += m.id else l += Wave(m.id)
             if (automatic && m.bare && m.id !in failed && !has(m.id) { it is Prepare }) l += Prepare(m.id, m.proxySide)
             if (!m.soundOnly && m.id in seen && (!quiet || m.id == urgent) && m.id !in stripped && !has(m.id) { it is Strip }) if (p.stripFile(m.id).exists()) stripped += m.id else l += Strip(m.id)
         }
@@ -246,6 +254,7 @@ class JobService : Service() {
                         is Fetch -> "Downloading the mask model"
                         is Prepare -> "Making a proxy of ${clip?.name}"
                         is Strip -> "Small pictures of ${clip?.name}"
+                        is Wave -> "Looking at the sound of ${clip?.name}"
                         else -> "Reading ${clip?.name}"
                     }, p))
                     Jobs.onChange()
@@ -258,6 +267,7 @@ class JobService : Service() {
                     is Read -> look(this, project, clip!!)
                     is Prepare -> prepare(this, project, clip!!, j.side, progress)
                     is Strip -> try { strip(this, project, clip!!, progress) } catch (e: IOException) { } finally { if (!j.cancelled) Jobs.stripDone(j.media) }
+                    is Wave -> try { Waves.make(clip!!.info!!.durationUs, project.waveFile(clip.id), progress) { Project.sound { open(this, clip.uri) } } } finally { if (!j.cancelled) Jobs.waveDone(j.media) }
                     is Sync -> Jobs.message = sync(this, project, j.clips, progress)
                     is Follow -> app.frame.ai.Subjects.follow(this, project, clip!!, j.subject, j.fromUs, j.toUs, progress)
                     is Trace -> app.frame.motion.Watch.trace(project, clip!!, j, progress)?.let { Jobs.message = it }
@@ -283,7 +293,7 @@ class JobService : Service() {
                     is Survey -> Jobs.message = "The camera's movement could not be found: $why"
                     is Fetch -> Jobs.message = "The mask model did not load: $why"
                     is CopyCard -> Jobs.message = "Copying the card failed: $why\n\nDo not erase the card."
-                    is Strip -> {}
+                    is Strip, is Wave -> {}
                     else -> Jobs.message = why
                 }
             } finally {
@@ -592,14 +602,15 @@ private fun export(c: Context, project: Project, j: Export, progress: (Float) ->
     try {
         val began = android.os.SystemClock.elapsedRealtime()
         progress(0f)
-        val sounds = project.playables(c, line).second
-        val audio = if (sounds.any { it.volume > 0 }) AacEncoder.encode { push -> timelineSound(sounds, 0, line.endUs) { push(it); progress(0f); true } } else null
+        val (_, sounds, channels) = project.playables(c, line)
+        var loud: app.frame.sound.Loudness? = null
+        val audio = if (sounds.any { it.volume > 0 }) AacEncoder.encode { push -> loud = timelineSound(sounds, 0, line.endUs, true, channels) { push(it); progress(0f); true } } else null
         val bitrate = ((if (minOf(w, h) > 1080) 100e6 else 40e6) * (line.rate.fps / 30).coerceAtLeast(1.0)).toInt()
         val ten = c.contentResolver.openFileDescriptor(uri, "rw")!!.use { renderTimeline(c, project, d, w, h, kind, it.fileDescriptor, bitrate, audio, progress) }
         c.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
         val took = (android.os.SystemClock.elapsedRealtime() - began) / 1000
         val beside = if (!j.asFile) "" else project.document.timeline.let { t -> t.lanes.filter { it.caps != null && it.on && it.items.isNotEmpty() }.let { l -> l.joinToString("") { x -> "\nSubtitles: Download/Frame/" + app.frame.text.Subtitles.save(c, name.removeSuffix(".mp4") + (if (l.size > 1) " " + t.nameOf(x) else "") + ".srt", app.frame.text.Subtitles.srt(app.frame.text.Subtitles.of(t, x))) } } }
-        return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + (if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)") + beside
+        return "Saved to Movies/Frame as $name in ${took / 60}:${"%02d".format(took % 60)}" + (if (ten) "" else " (8-bit: this phone's encoder refused 10-bit)") + (loud?.let { "\nLoudness: ${it.says}" } ?: "") + beside
     } catch (e: Throwable) {
         c.contentResolver.delete(uri, null, null)
         throw e

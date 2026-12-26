@@ -424,8 +424,8 @@ class PipelineTest {
             println(s.info); assertEquals(90, s.info.rotation); assertTrue(s.info.hasAudio)
         }
         var n = 0; var peak = 0
-        FfmpegAudio(File(clips, "rotated.mp4").path).use { a -> while (true) { val b = (a.next() ?: break).first; n += b.size; java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().let { while (it.hasRemaining()) peak = max(peak, abs(it.get().toInt())) } } }
-        println("sound: ${n / 4} frames, peak $peak"); assertEquals(48000.0, n / 4.0, 1200.0); assertTrue(peak in 2800..3000)
+        FfmpegAudio(File(clips, "rotated.mp4").path).use { a -> while (true) { val b = (a.next() ?: break).first; n += b.size; for (v in b) peak = max(peak, abs(v * 32768).toInt()) } }
+        println("sound: ${n / 2} frames, peak $peak"); assertEquals(48000.0, n / 2.0, 1200.0); assertTrue(peak in 2800..3000)
         // 90 degrees: the stored bottom-left corner lands at the display's top left.
         val d = Array<java.nio.ByteBuffer>(3) { p -> java.nio.ByteBuffer.allocateDirect(8) .order(java.nio.ByteOrder.LITTLE_ENDIAN).also { b -> for (i in 0..3) b.putShort(i * 2, (if (p == 0) 200 + 100 * i else 512).toShort()) } }
         r.load(Planes(2, 2, 10, 1, 1, d, IntArray(3) { 4 }, 0), YuvToCode(true, false, 10, false))

@@ -12,36 +12,51 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.view.Surface
+import app.frame.sound.Channel
+import app.frame.sound.Reading
 import java.io.FileDescriptor
 import kotlin.math.abs
 
 /** Plays the timeline's sound and tells everyone else what time it is. */
 class SoundClock {
-    private class Run(val fromUs: Long, val track: AudioTrack) { @Volatile var stop = false }
+    private class Run(val fromUs: Long, val track: AudioTrack) { @Volatile var stop = false; @Volatile var mix: Mixdown? = null; val seen = java.util.concurrent.ConcurrentLinkedDeque<Reading>() }
     @Volatile private var run: Run? = null
     @Volatile private var last = 0L
     private val stamp = AudioTimestamp()
+    /** Set by a recording that wants to hear only itself or nothing. */
+    @Volatile var volume = 1f
+        set(v) { field = v; run?.track?.setVolume(v) }
 
-    fun start(items: List<Playable>, fromUs: Long, endUs: Long) {
+    fun start(items: List<Playable>, fromUs: Long, endUs: Long, channels: Collection<Channel> = emptyList(), tuning: Mixdown.Tuning? = null) {
         stop()
-        val f = AudioFormat.Builder().setSampleRate(FfmpegAudio.RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
-        val t = AudioTrack.Builder().setAudioFormat(f).setBufferSizeInBytes(FfmpegAudio.RATE * 4 / 4)
+        val f = AudioFormat.Builder().setSampleRate(FfmpegAudio.RATE).setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
+        val t = AudioTrack.Builder().setAudioFormat(f).setBufferSizeInBytes(FfmpegAudio.RATE * 8 / 5)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()).build()
         val r = Run(fromUs, t)
         last = fromUs
         run = r
+        t.setVolume(volume)
         t.play()
         Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
             try {
-                timelineSound(items, fromUs, endUs) { b -> !r.stop && t.write(b, 0, b.size) == b.size }
+                Mixdown(items, fromUs, endUs, true, channels).use { m ->
+                    r.mix = m; tuning?.let(m::tune)
+                    while (!r.stop && m.next { b, n -> if (t.write(b, 0, n * 2, AudioTrack.WRITE_BLOCKING) != n * 2) r.stop = true }) { r.seen += m.reading(); while (r.seen.size > 64) r.seen.pollFirst() }
+                }
                 // Keep the clock moving until the picture has finished too.
-                val tail = ByteArray(4096)
-                while (!r.stop) if (t.write(tail, 0, tail.size) < 0) break
+                val tail = FloatArray(2048)
+                while (!r.stop) if (t.write(tail, 0, tail.size, AudioTrack.WRITE_BLOCKING) < 0) break
             } finally {
                 t.release()
             }
         }, "sound").start()
     }
+
+    /** Settings of the mixer that changed. They are heard a moment later, without a gap. */
+    fun tune(t: Mixdown.Tuning) { run?.mix?.tune(t) }
+    /** How loud it is right now, or null while nothing plays. */
+    fun reading(): Reading? { val r = run ?: return null; val t = now(); return r.seen.lastOrNull { it.atUs <= t } }
 
     fun stop() {
         run?.let { it.stop = true; runCatching { it.track.pause(); it.track.flush() } }
@@ -51,13 +66,12 @@ class SoundClock {
     /** Timeline position being heard right now. Never runs backwards. */
     @Synchronized fun now(): Long {
         val r = run ?: return last
-        val frames = runCatching {
-            if (r.track.getTimestamp(stamp) && stamp.framePosition > 0) stamp.framePosition + (System.nanoTime() - stamp.nanoTime) * FfmpegAudio.RATE / 1_000_000_000
-            else (r.track.playbackHeadPosition.toLong() and 0xffffffffL)
-        }.getOrDefault(0)
-        last = maxOf(last, r.fromUs + frames * 1_000_000 / FfmpegAudio.RATE)
+        last = maxOf(last, at(r, System.nanoTime()) ?: (r.fromUs + (runCatching { r.track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(0)) * 1_000_000 / FfmpegAudio.RATE))
         return last
     }
+    private fun at(r: Run, nano: Long): Long? = runCatching { if (r.track.getTimestamp(stamp) && stamp.framePosition > 0) r.fromUs + (stamp.framePosition + (nano - stamp.nanoTime) * FfmpegAudio.RATE / 1_000_000_000) * 1_000_000 / FfmpegAudio.RATE else null }.getOrNull()
+    /** Which place of the timeline was heard at a time of the phone's clock. Null until the phone knows. */
+    @Synchronized fun heardAt(nano: Long): Long? = run?.let { at(it, nano) }
 }
 
 /** Whether a frame lies after the end of a piece that runs forwards. */
@@ -342,7 +356,7 @@ class Player(
 ) {
     /** What a deck was given to do: a piece, and the timeline time it was cued for. [live] while it is in view. */
     private class Seat(val hard: Deck, val soft: Deck) { var deck = hard; var piece: String? = null; var cuedUs = 0L; var live = false }
-    private val clock = SoundClock()
+    val clock = SoundClock()
     private val main = Handler(android.os.Looper.getMainLooper())
     private val seats = surfaces.mapIndexed { i, s -> Seat(HardDeck(s, clock, { p, _ -> onSlot(i, p.id) }, { m -> main.post { onError(m) } }), SoftDeck(clock, { p, f -> onFrame(i, p, f) }, { m -> main.post { onError(m) } })) }
     private var pictures: List<Playable> = emptyList()
@@ -356,7 +370,13 @@ class Player(
     var totalUs = 0L
         private set
 
-    fun load(pictures: List<Playable>, sounds: List<Playable>, endUs: Long, atUs: Long) {
+    private var channels: Collection<Channel> = emptyList()
+    private var tuning: Mixdown.Tuning? = null
+    /** Changes the mixer while it plays. */
+    fun tune(t: Mixdown.Tuning) { tuning = t; clock.tune(t) }
+
+    fun load(pictures: List<Playable>, sounds: List<Playable>, endUs: Long, atUs: Long, channels: Collection<Channel> = emptyList()) {
+        this.channels = channels; tuning = null
         val again = playing
         if (again) pause()
         this.pictures = pictures; this.sounds = sounds; totalUs = endUs
@@ -402,7 +422,7 @@ class Player(
         if (posUs >= totalUs - 50_000) seek(0)
         playing = true
         lookedAhead = 0
-        clock.start(sounds, posUs, totalUs)
+        clock.start(sounds, posUs, totalUs, channels, tuning)
         for (s in seats) s.deck.playing = s.live
         main.removeCallbacks(tick)
         main.post(tick)

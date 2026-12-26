@@ -3,6 +3,8 @@ import app.frame.ai.Tap
 import app.frame.color.*
 import app.frame.media.VideoInfo
 import app.frame.text.*
+import app.frame.sound.*
+import app.frame.sound.Strip
 import org.json.*
 import org.junit.*
 import org.junit.Assert.*
@@ -21,7 +23,11 @@ class DocumentTest {
         val ids = if (q.nextInt(4) > 0) t.linked(setOf(s)) else setOf(s)
         val lane = t.lanes[q.nextInt(t.lanes.size)]
         val long = { x: Segment -> d[x.media]!!.info!!.durationUs }
-        if (q.nextInt(9) == 0) d.withTimeline(when (q.nextInt(6)) {
+        fun strip() = Strip(q.nextFloat() * 20 - 15, q.nextFloat() * 2 - 1).let { x -> Fx.entries.filter { q.nextInt(3) == 0 }.fold(x) { y, f -> y.with(Effect(f, q.nextBoolean()).with(0, q.nextFloat() * 300)) } }
+        if (q.nextInt(12) == 0) d.withTimeline(when (q.nextInt(4)) {
+            0 -> t.map { if (it.id in ids && it.id.endsWith("a")) it.copy(sound = strip()) else it }; 1 -> t.copy(main = strip()); 2 -> if (t.buses.size < 3) t.copy(buses = t.buses + Bus(newId(), "Sub", strip())) else t.copy(buses = emptyList(), lanes = t.lanes.map { it.copy(bus = null) })
+            else -> t.copy(lanes = t.lanes.map { if (it.id == lane.id && it.kind == Kind.AUDIO) it.copy(strip = strip(), bus = t.buses.lastOrNull()?.id) else it })
+        }) else if (q.nextInt(9) == 0) d.withTimeline(when (q.nextInt(6)) {
             0, 1, 2 -> t.pass(ids, q.nextBoolean(), if (q.nextInt(5) == 0) null else Passing(Way.entries[q.nextInt(Way.entries.size)], q.nextInt(3_000_000).toLong(), Ease.SMOOTH, q.nextInt(360).toFloat(), q.nextInt(0xFFFFFF)))
             3 -> t.lay(Segment(newId(), Made.TITLE, nodes = listOf(Node("1")), title = Title.TEMPLATES[q.nextInt(Title.TEMPLATES.size)].second), at, at + q.nextInt(4_000_000))
             4 -> if (t.lanes.size < 8) Subtitles.add(t, List(5) { Line(Cue(at / 1000 + it * 900L, at / 1000 + it * 900L + q.nextInt(1500) + 1), "Line $it") }) else t
@@ -95,8 +101,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(16, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 17)) }
+        val j = d.toJson(); assertEquals(17, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 18)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -220,6 +226,12 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-15.json")!!.readText())); check(d, "0.11.1")
         assertEquals(2, d.timelines.size); assertEquals("in", d.timeline["c"]!!.line); assertEquals(30f, d.timeline["pic"]!!.paint!!.angle); assertTrue(d.timeline["adj"]!!.adjusts); assertEquals(1, d.timeline["s1"]!!.pose.keys.size)
         assertTrue(d.timelines.all { t -> t.lanes.all { it.caps == null } && t.items.all { it.intro == null && it.outro == null && it.title == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun opensVersion012Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-16.json")!!.readText())); check(d, "0.12"); val t = d.timeline
+        assertEquals(1, t.video.count { it.caps != null }); assertNotNull(t["ti"]!!.title); assertEquals(Way.WIPE, t.items.first { it.intro != null }.intro!!.way)
+        assertTrue(d.timelines.all { x -> x.main.plain && x.buses.isEmpty() && x.lanes.all { it.strip.plain && it.bus == null } && x.items.all { it.sound == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
     }
 
     /** Transitions borrow what the files hold beyond the cut, stand still where that is not enough, and never change the edit itself. */

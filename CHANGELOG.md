@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13
+- The Audio page is a mixer: a strip for every track and for the main mix, with a fader, a meter, mute and solo. The bar beside a meter shows how much a compressor or limiter turns down. Faders and effects can be changed while it plays.
+- Submixes: "+ Submix" makes one, and "Goes to" in a track's effects sends the track there, so that several tracks can be treated as one.
+- Effects for tracks, submixes, the main mix and single clips (the new Sound tab on the Edit page): a six-band equalizer with points to drag, compressor, limiter, noise gate, de-esser, hum remover, pitch, delay and reverb, and left and right. "Ready-made…" has starting points, such as a clear voice.
+- Loudness: the page shows LUFS and the true peak while it plays. "Loudness…" measures the whole timeline faster than it plays and can bring it to -14, -16, -23 or -24 LUFS. The message after an export says how loud the video became.
+- Voice-over: "Record" counts down from three and records while the timeline plays. The recording is put exactly where it was spoken and is kept in Recordings/Frame. You can choose the microphone, and hear yourself with headphones. Frame asks for the microphone the first time.
+- Clips with sound show their waveform on the Edit page.
+- The sound is worked out with 32-bit floating point numbers all the way, on the exact sample, and the export goes through the same mixer as the playback. What an effect takes in time is made up for on all other tracks. A cut through one recording is not heard, also with effects on it.
+- Not in this version: effects of a clip that change over time, sound on more than two channels, and other makers' plug-ins. An echo that is still sounding when the timeline ends is cut off there.
+- Project format 17. Older projects open as before.
+
 ## 0.12
 - Transitions: dissolve, light dissolve, through a color, wipe, circle, push, slide over, zoom through and blur through. "+ Transition" puts one on the cut nearest to the playhead, or on the chosen clip. The Transitions tab sets its length, direction, color, soft edge and movement. A tap on its mark on the timeline opens it again.
 - A transition uses what the files hold beyond the cut. Where there is too little left, the first or last frame stands still. The sound of both clips fades across with the picture. At an end where no clip follows, the clip fades in or out.

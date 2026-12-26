@@ -7,6 +7,10 @@ import android.util.AtomicFile
 import app.frame.ai.Mattes
 import app.frame.color.Cube
 import app.frame.color.Shape
+import app.frame.media.Mixdown
+import app.frame.sound.Channel
+import app.frame.sound.Desk
+import app.frame.sound.Strip
 import app.frame.media.cameraYuv
 import app.frame.motion.Motions
 import app.frame.motion.Steadied
@@ -104,7 +108,7 @@ class Project private constructor(private val dir: File, private val app: Contex
     fun flush() { writer.submit(::save).get() }
 
     /** The pictures and the sounds of a timeline, for playing and exporting. Pieces whose file was not read yet are left out. */
-    fun playables(c: Context, t: Timeline): Pair<List<Playable>, List<Playable>> {
+    fun playables(c: Context, t: Timeline): Triple<List<Playable>, List<Playable>, List<Channel>> {
         val app = c.applicationContext
         val d = doc
         fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && s.lengthUs > 0 }
@@ -114,14 +118,22 @@ class Project private constructor(private val dir: File, private val app: Contex
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
                 { shown(m, app) }, null, 0, i, covers, if (m.ready) null else cameraYuv(m.info), s.speed, bare, m.info.durationUs)
         }
-        val sounds = d.heard(t).mapNotNull { h ->
+        val desk = Desk(t)
+        val sounds = d.heard(t, desk).mapNotNull { h ->
             val s = h.s
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
             // A clip that was matched with a separate recording is heard through that.
             val link = m.sound?.let { l -> d[l.media]?.let { it to l } }
-            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed, ramps = h.ramps)
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed, ramps = h.ramps, strip = s.sound, to = h.to)
         }
-        return pictures to sounds
+        return Triple(pictures, sounds, desk.all)
+    }
+    /** How loud everything is and what its effects are set to, for a mix that is running. */
+    fun tuning(t: Timeline): Mixdown.Tuning {
+        val desk = Desk(t); val l = doc.heard(t, desk)
+        val all = LinkedHashMap<String, Strip>()
+        for (c in desk.all + l.flatMap { h -> generateSequence(h.to) { it.to } }) all[c.key] = c.strip
+        return Mixdown.Tuning(all, l.associate { it.s.id to (it.s.volume to it.s.sound) })
     }
 
     /** The file whose pictures are shown: the proxy, or the camera file. */
@@ -169,6 +181,8 @@ class Project private constructor(private val dir: File, private val app: Contex
     fun thumbFile(id: String) = File(dir, "$id.jpg")
     /** Small frames from all through the clip, in rows. */
     fun stripFile(id: String) = File(dir, "$id.frames.jpg")
+    /** How loud the clip's sound is, a hundred times a second: see [app.frame.media.Waves]. */
+    fun waveFile(id: String) = File(dir, "$id.wave")
 
     init { Fonts.dir = File(dir, "fonts") }
     private val titleFile = File(dir, "titles.json")

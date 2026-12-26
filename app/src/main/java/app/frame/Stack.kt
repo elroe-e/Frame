@@ -1,5 +1,8 @@
 package app.frame
 
+import app.frame.sound.Channel
+import app.frame.sound.Desk
+import app.frame.sound.Strip
 import app.frame.color.Cube
 import app.frame.color.Levels
 import app.frame.color.Log
@@ -135,16 +138,16 @@ private fun Segment.within(later: Long, from: Long, to: Long, name: String): Seg
 }
 
 /** A sound with its cross-fades. */
-class Heard(val s: Segment, val ramps: List<Ramp>)
+class Heard(val s: Segment, val ramps: List<Ramp>, val to: Channel)
 
 /** The sounds of a timeline, with those inside of compound clips. */
-fun Document.heard(t: Timeline = timeline): List<Heard> = heard(t, 0, Long.MIN_VALUE, Long.MAX_VALUE, "", 1f, setOf(t.id), emptyList())
-private fun Document.heard(t: Timeline, later: Long, from: Long, to: Long, name: String, volume: Float, open: Set<String>, over: List<Ramp>): List<Heard> = t.heard.flatMap { met(t, it) }.flatMap { z ->
-    val s = z.s.within(later, from, to, name)?.let { it.copy(volume = it.volume * volume) } ?: return@flatMap emptyList()
+fun Document.heard(t: Timeline = timeline, desk: Desk = Desk(t)): List<Heard> = heard(t, 0, Long.MIN_VALUE, Long.MAX_VALUE, "", 1f, setOf(t.id), emptyList(), desk)
+private fun Document.heard(t: Timeline, later: Long, from: Long, until: Long, name: String, volume: Float, open: Set<String>, over: List<Ramp>, desk: Desk): List<Heard> = t.heard.flatMap { l -> met(t, l).map { it to desk[l.id] } }.flatMap { (z, to) ->
+    val s = z.s.within(later, from, until, name)?.let { it.copy(volume = it.volume * volume) } ?: return@flatMap emptyList()
     val ramps = over + z.ramps.map { it.later(later) }
-    val id = s.line ?: return@flatMap listOf(Heard(s, ramps))
+    val id = s.line ?: return@flatMap listOf(Heard(s, ramps, to))
     val x = timelines.firstOrNull { it.id == id && id !in open } ?: return@flatMap emptyList()
-    heard(x.reaching(s), s.startUs - s.inUs, s.startUs, s.endUs, "${s.id}>", s.volume, open + id, ramps)
+    heard(x.reaching(s), s.startUs - s.inUs, s.startUs, s.endUs, "${s.id}>", s.volume, open + id, ramps, Desk(x, "${s.id}>", s.sound?.takeIf { !it.plain }?.let { Channel(s.id, it, to) } ?: to))
 }
 
 /** What is in view at a time, without what is hidden. */
@@ -191,7 +194,9 @@ fun Document.compound(ids: Set<String>, id: String, name: String, piece: String 
     if (all.isEmpty()) throw Refused("Choose the clips first.")
     if (t.lanes.any { l -> l.caps != null && l.items.any { it.id in ids } }) throw Refused("Subtitles stay on their own track.")
     val a = all.minOf { it.startUs }; val b = all.maxOf { it.endUs }
-    val own = t.lanes.filter { l -> l.items.any { it.id in ids } }.map { l -> l.copy(items = l.items.filter { it.id in ids }.map { x -> x.copy(startUs = x.startUs - a, intro = x.intro.takeIf { x.startUs > a || t.before(x) == null }) }, on = if (l.kind == Kind.VIDEO) l.on else l.id in t.heard.map { it.id }, locked = false, solo = false, target = false).evened(t.rate) }
+    val (own, sounded) = t.lanes.filter { l -> l.items.any { it.id in ids } }.map { l -> l.copy(items = l.items.filter { it.id in ids }.map { x -> x.copy(startUs = x.startUs - a, intro = x.intro.takeIf { x.startUs > a || t.before(x) == null }) }, on = if (l.kind == Kind.VIDEO) l.on else l.id in t.heard.map { it.id }, locked = false, solo = false, target = false).evened(t.rate) }.let { l ->
+        val s = l.filter { it.kind == Kind.AUDIO }; val sounded = s.size > 1 && s.any { !it.strip.plain || it.bus != null }
+        l.map { it.copy(bus = null, strip = if (sounded) it.strip else Strip()) } to sounded }
     val blank = Timeline.empty("", "").lanes
     fun of(k: Kind) = own.filter { it.kind == k }.ifEmpty { blank.filter { it.kind == k } }.mapIndexed { i, l -> l.copy(target = i == 0) }
     val inner = Timeline(id, name, of(Kind.VIDEO) + of(Kind.AUDIO), t.width, t.height, t.rate, color = t.color, groups = t.groups.filter { g -> all.any { it.group == g.id } }, nest = true)
@@ -199,7 +204,9 @@ fun Document.compound(ids: Set<String>, id: String, name: String, piece: String 
     val s = Segment(piece, Made.line(id), 0, b - a, listOf(Node("1"))).copy(startUs = a, intro = all.firstNotNullOfOrNull { x -> x.intro?.takeIf { x.startUs == a && t.before(x) != null } }, link = piece.takeIf { own.map { it.kind }.toSet().size > 1 })
     for (k in own.map { it.kind }.distinct()) {
         val same = left.lanes.filter { it.kind == k && it.caps == null }; val first = own.first { it.kind == k }.id
-        val free = same.drop(same.indexOfFirst { it.id == first }).firstOrNull { l -> !l.locked && l.items.none { it.startUs < b && it.endUs > a } }?.id
+        // Tracks that sound different keep that inside. A single one leaves it to the track that the new clip lies on.
+        val mixed = k == Kind.AUDIO && sounded
+        val free = if (mixed) null else same.drop(same.indexOfFirst { it.id == first }).firstOrNull { l -> !l.locked && l.items.none { it.startUs < b && it.endUs > a } }?.id
         val at = free ?: newId().also { left = left.addLane(k, it) }
         val x = if (k == Kind.VIDEO || own.none { it.kind == Kind.VIDEO }) s else s.copy(id = "$piece.a")
         left = left.lanes { l -> if (l.id == at) l.copy(items = (l.items + x).sortedBy { it.startUs }) else l }
@@ -224,7 +231,7 @@ fun Document.apart(ids: Set<String>): Document {
             val heard = if (kind == Kind.VIDEO) l.on else x.heard.any { it.id == l.id }
             val new = l.items.mapNotNull { x -> (if (l.caps != null) x.copy(title = l.lettered(x)) else x).within(s.startUs - s.inUs, s.startUs, s.endUs, "") }.mapNotNull { p ->
                 val a = t.rate.snap(p.startUs); val b = t.rate.snap(p.endUs)
-                if (b <= a) null else p.copy(id = newId(), startUs = a, outUs = p.inUs + b - a, link = p.link?.let { links.getOrPut("${s.link ?: s.id} $it", ::newId) }, on = p.on && heard, volume = if (kind == Kind.AUDIO) p.volume * s.volume else p.volume)
+                if (b <= a) null else p.copy(id = newId(), startUs = a, outUs = p.inUs + b - a, link = p.link?.let { links.getOrPut("${s.link ?: s.id} $it", ::newId) }, on = p.on && heard, volume = if (kind == Kind.AUDIO) p.volume * s.volume else p.volume, sound = p.sound ?: l.strip.takeIf { kind == Kind.AUDIO && !it.plain })
             }
             if (new.isEmpty()) continue
             val same = now.lanes.filter { it.kind == kind && it.caps == null }; val i = same.indexOfFirst { it.id == at }

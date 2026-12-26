@@ -276,22 +276,22 @@ class FfmpegAudio(path: String, fd: Int = -1, private val onClose: () -> Unit = 
     init {
         val stereo = AVChannelLayout()
         av_channel_layout_default(stereo, 2)
-        swr_alloc_set_opts2(swr, stereo, AV_SAMPLE_FMT_S16, RATE, d.codec.ch_layout(), d.codec.sample_fmt(), d.codec.sample_rate(), 0, null)
+        swr_alloc_set_opts2(swr, stereo, AV_SAMPLE_FMT_FLT, RATE, d.codec.ch_layout(), d.codec.sample_fmt(), d.codec.sample_rate(), 0, null)
             .check("Could not read the sound")
         swr_init(swr).check("Could not read the sound")
     }
 
-    /** The next piece and the time it starts, or null at the end. */
-    fun next(): Pair<ByteArray, Long>? {
+    /** The next piece, left and right by turns with 1.0 as full scale, and the time it starts, or null at the end. */
+    fun next(): Pair<FloatArray, Long>? {
         while (!ended) {
             val more = d.next()
             if (!more) ended = true
             val n = if (more) d.frame.nb_samples() else 0
             val room = swr_get_out_samples(swr, n)
             if (room <= 0) continue
-            if (out.capacity() < room * 4L) { out.deallocate(); out = BytePointer(room * 4L) }
+            if (out.capacity() < room * 8L) { out.deallocate(); out = BytePointer(room * 8L) }
             val got = swr_convert(swr, PointerPointer<BytePointer>(1L).put(0, out), room, if (more) d.frame.extended_data() else null, n).check("Could not read the sound")
-            if (got > 0) return ByteArray(got * 4).also { out.position(0).get(it) } to if (more) d.timeUs() else -1L
+            if (got > 0) return FloatArray(got * 2).also { org.bytedeco.javacpp.FloatPointer(out.position(0)).get(it) } to if (more) d.timeUs() else -1L
         }
         return null
     }

@@ -26,11 +26,9 @@ object SoundSync {
             val b = (a.next() ?: break).first
             var i = 0
             while (i < b.size) {
-                val l = b[i].toInt() and 255 or (b[i + 1].toInt() shl 8)
-                val r = b[i + 2].toInt() and 255 or (b[i + 3].toInt() shl 8)
-                val v = (l + r) / 2.0
+                val v = (b[i] + b[i + 1]) * 16384.0
                 sum += v * v
-                i += 4
+                i += 2
                 if (++n == step) {
                     if (size == out.size) out = out.copyOf(size * 2)
                     out[size++] = ln(sqrt(sum / step) + 20).toFloat() // the 20 keeps hiss from counting as much as speech

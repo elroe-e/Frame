@@ -142,7 +142,7 @@ private enum class Page(val label: String, val icon: Int, val later: String = ""
     CUT("Cut", R.drawable.ic_cut, "Fast assembly and multicam arrive in version 0.17.\n\nFor now, cut and trim on the Edit page."),
     EDIT("Edit", R.drawable.ic_edit),
     COLOR("Color", R.drawable.ic_color),
-    AUDIO("Audio", R.drawable.ic_audio, "The mixer, voice-over and sound effects arrive in version 0.13.\n\nFor now, set volumes and mix tracks on the Edit page."),
+    AUDIO("Audio", R.drawable.ic_audio),
     DELIVER("Deliver", R.drawable.ic_deliver),
 }
 
@@ -336,7 +336,7 @@ class MainActivity : Activity() {
         project.unlisten(refresh)
         Jobs.onChange = {}
         player?.release()
-        reader.shutdown(); cutView.release()
+        reader.shutdown(); waveReader.shutdown(); cutView.release()
         super.onDestroy()
     }
     override fun onConfigurationChanged(c: Configuration) { super.onConfigurationChanged(c); layoutFor(c) }
@@ -431,6 +431,7 @@ class MainActivity : Activity() {
             addView(row(*switches.toTypedArray(), viewButton), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
             addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END))
             cutView = TrimView(this@MainActivity); addView(cutView, MATCH_PARENT, MATCH_PARENT)
+            addView(voice.cover, MATCH_PARENT, MATCH_PARENT)
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 addView(status, WRAP_CONTENT, WRAP_CONTENT); addView(importButton, WRAP_CONTENT, dp(44))
@@ -561,6 +562,7 @@ class MainActivity : Activity() {
                     Page.COLOR -> colorPage
                     Page.MEDIA -> mediaPage
                     Page.DELIVER -> ScrollView(context).apply { addView(deliverPage) }
+                    Page.AUDIO -> mixer.root
                     else -> words(p.later, 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), dp(16), dp(32), dp(16)) }
                 }, MATCH_PARENT, MATCH_PARENT)
             }
@@ -954,6 +956,7 @@ class MainActivity : Activity() {
         override fun lane(l: Lane, x: Float, y: Float) = laneMenu(l, x, y)
         override fun marker(m: Marker) = markerMenu(m)
         override fun met(t: Timeline, l: Lane) = project.document.met(t, l)
+        override fun wave(s: Segment) = waves(s)
         override fun pass(id: String, start: Boolean) = openPass(id, start)
         override fun gap(l: Lane, us: Long) {
             if (l.caps != null) { chosen = emptySet(); return show() } // there is always room between subtitles
@@ -1638,6 +1641,7 @@ class MainActivity : Activity() {
         pictures().firstOrNull()?.let { showOpacity(it) }
         fillTools()
         if (page == Page.EDIT) clipPanel.fill()
+        if (page == Page.AUDIO) mixer.fill()
         placeOutline()
         for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to line.items.isNotEmpty(), deleteButton to (chosen.isNotEmpty() || seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
         for (t in listOf(track, tracks)) { t.shown = jog?.now ?: if (peek == null) line else project.document.timeline; t.timeUs = jog?.takeIf { it.run != null }?.edge ?: if (peek == null) posUs else linePos }
@@ -1717,18 +1721,20 @@ class MainActivity : Activity() {
         player?.release()
         // What was tapped belongs to the frame that shows, not to the one that is still on its way.
         preview.onFrame = { if (player?.playing != true && page == Page.COLOR && tab == MASKS && !isDestroyed) fillMasks() }
-        player = Player(s, preview::setSlot, preview::setShown, { i, p, f -> preview.frame(i, p.id, f, p.soft!!) }, { t -> moveTo(t) }, { setPlaying(false) }, { say(it) })
+        player = Player(s, preview::setSlot, preview::setShown, { i, p, f -> preview.frame(i, p.id, f, p.soft!!) }, { t -> moveTo(t) }, { ending = true; setPlaying(false); ending = false }, { say(it) })
         loaded = emptyList()
         syncPlayer()
     }
 
     private fun syncPlayer() {
         val p = player ?: return
-        val (v, a) = project.playables(this, line)
-        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.volume} ${it.soundShiftUs} ${it.lane} ${it.covers} ${it.bare} ${it.ramps} ${it.speed}" } + "${total()}"
-        if (key == loaded) return
+        val (v, a, desk) = project.playables(this, line)
+        // Loudness and most effects change while it plays on. Only what needs another plan starts over.
+        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.soundShiftUs} ${it.lane} ${it.covers} ${it.bare} ${it.ramps} ${it.speed} ${it.to?.key} ${it.strip?.slow}" + if (it.strip == null) "" else " ${a.indexOfFirst { o -> o.strip == it.strip }}" } +
+            (desk + a.flatMap { x -> generateSequence(x.to) { it.to } }).distinct().map { "${it.key} ${it.to?.key} ${it.strip.slow}" } + "${total()}"
+        if (key == loaded) return p.tune(project.tuning(line))
         loaded = key
-        p.load(v, a, total(), posUs)
+        p.load(v, a, total(), posUs, desk)
         detailShown = null
         wantDetail()
     }
@@ -1757,7 +1763,10 @@ class MainActivity : Activity() {
         val j = jog
         if (on && j != null && j.run == null) return runJog(1)
         val p = player
+        // Speaking may go on after the end of the timeline.
+        if (!on && voice.on && !ending) voice.stop()
         if (on) p?.play() else p?.pause()
+        mixer.beat()
         val now = p?.playing == true
         preview.stillAt = if (now) -1 else line.rate.floor(posUs.coerceIn(0, maxOf(0, line.endUs - 1)))
         detailShown = null
@@ -1766,6 +1775,54 @@ class MainActivity : Activity() {
         playButton.contentDescription = if (now) "Pause" else "Play"
         if (now) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (!now && j?.run != null) { j.run = null; j.times = 0; line = j.now; syncPlayer(); seekTo(j.edge); show() }
+    }
+
+    // ---- Sound ----
+
+    private val waves = HashMap<String, app.frame.media.Waves?>()
+    /** How loud a piece's sound is. Read from its file in the background the first time. */
+    private fun waves(s: Segment): Pair<app.frame.media.Waves, Long>? {
+        val m = if (s.made) return null else project.of(s) ?: return null; val id = m.sound?.media ?: m.id
+        if (id !in waves) { waves[id] = null; waveReader.execute { val w = runCatching { app.frame.media.Waves.read(project.waveFile(id)) }.getOrNull(); runOnUiThread { if (w == null) waves -= id else { waves[id] = w; tracks.invalidate() } } } }
+        return waves[id]?.let { it to (m.sound?.offsetUs ?: 0) }
+    }
+    private val waveReader = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private val mixer by lazy { MixerPage(this) }
+    internal val voice by lazy { Voice(this) }
+    /** The timeline ended by itself. */
+    private var ending = false
+    /** How loud it is right now, or null while nothing plays. */
+    internal fun reading() = player?.takeIf { it.playing }?.clock?.reading()
+    internal fun heardAt(nano: Long) = player?.clock?.heardAt(nano)
+    internal fun quiet(on: Boolean) { player?.clock?.volume = if (on) 0f else 1f }
+    internal fun settle() { endJog(false); setPlaying(false) }
+    internal fun roll() { if (total() - posUs > 50_000) setPlaying(true) }
+    /** A new recording lies on the timeline. */
+    internal fun recorded(id: String) { chosen = setOf(id); line[id]?.let { seekTo(it.startUs) }; show(); toast("The recording is on the timeline, and in Recordings/Frame.") }
+
+    /** Finds out how loud the whole timeline is, faster than it plays, and offers to bring it to what a service asks for. */
+    internal fun loudness() {
+        if (line.endUs == 0L) return toast("There is nothing on the timeline yet.")
+        settle()
+        val (_, a, desk) = project.playables(this, line); val end = line.endUs; val t = line
+        var stop = false
+        val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { setPadding(dp(24), dp(16), dp(24), 0) }
+        val box = AlertDialog.Builder(this).setTitle("Listening to all of it…").setView(bar).setNegativeButton("Cancel") { _, _ -> stop = true }.setOnCancelListener { stop = true }.show()
+        Thread({
+            val l = runCatching { app.frame.media.Mixdown(a, 0, end, true, desk).use { m -> var done = 0L; while (!stop && m.next { _, n -> done += n }) { val p = (done * 100_000_000L / app.frame.sound.RATE / end).toInt(); if (p != bar.progress) bar.post { bar.progress = p } }; m.loudness!! } }
+            runOnUiThread { if (isDestroyed || stop) return@runOnUiThread; box.dismiss(); l.onSuccess { heard(t, it) }.onFailure { say("The sound could not be measured. ${it.message ?: ""}") } }
+        }, "measure").start()
+    }
+    private fun heard(t: Timeline, l: app.frame.sound.Loudness) {
+        val now = l.whole
+        if (now < -99) return say("The timeline is silent.")
+        val to = listOf("YouTube, Spotify" to -14f, "Podcasts, Apple Music" to -16f, "TV in Europe" to -23f, "TV in the USA" to -24f)
+        AlertDialog.Builder(this).setTitle("%.1f LUFS, highest peak %.1f dBTP".format(now, l.truePeak)).setItems(to.map { (n, v) -> "Bring it to %.0f  ($n)".format(v) }.toTypedArray()) { _, i ->
+            if (line !== t) return@setItems toast("The timeline has changed. Measure it again.")
+            apply(t.copy(main = t.main.toward(now, l.truePeak, to[i].second)), true)
+            toast(if (line.main[app.frame.sound.Fx.LIMIT]?.on == true) "Done, with a limiter on the main mix that holds the peaks. Measure again to check." else "Done, with the fader of the main mix.")
+        }.setNegativeButton("Close", null).show()
     }
 
     // ---- Editing ----
@@ -1930,7 +1987,7 @@ class MainActivity : Activity() {
         } else pick(PICK_CLIPS, "*/*", true, CLIPS)
     }
     private var asked = false
-    override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) = pick(PICK_CLIPS, "*/*", true, CLIPS)
+    override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) = if (code == Voice.ASK) voice.allowed(r.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) else pick(PICK_CLIPS, "*/*", true, CLIPS)
 
     private fun pick(code: Int, type: String, many: Boolean, types: Array<String>? = null) = try {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many).apply { if (types != null) putExtra(Intent.EXTRA_MIME_TYPES, types) }, code)

@@ -200,6 +200,38 @@ class ScreenTest {
         }
     }
 
+    /** The mixer: faders, mute and solo, submixes, effects of tracks and clips. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun mixesSound() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Audio page").performClick(); idle()
+            fun lane() = p.document.timeline.audio[0]
+            fun main() = p.document.timeline.main
+            fun top() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            shot(a, "mixer")
+            val f = all(a.window.decorView).filterIsInstance<app.frame.ui.FaderView>().filter { it.isShown }; assertEquals(2, f.size)
+            drag(f[1], f[1].width / 3f, f[1].height / 2f, f[1].width / 3f, f[1].height / 2f + f[1].height / 4f); idle(); assertTrue("${lane().strip.db}", lane().strip.db in -30f..-5f); assertEquals(0f, main().db, 0f)
+            find(a, "Mute A1").performClick(); idle(); assertFalse(lane().on); find(a, "Mute A1").performClick(); idle(); find(a, "Solo A1").performClick(); idle(); assertTrue(lane().solo); find(a, "Undo").performClick(); idle(); assertFalse(lane().solo)
+            find(a, "New submix").performClick(); idle(); top().getButton(-1).performClick(); idle(); assertEquals("Submix 1", p.document.timeline.buses.single().name)
+            // The effects of a track, with the equalizer's points.
+            find(a, "Effects of A1").performClick(); idle(); press(a, "Goes to Submix 1"); idle(); assertEquals(p.document.timeline.buses[0].id, lane().bus)
+            press(a, "Ready-made…"); idle(); pickItem(0); assertEquals(app.frame.sound.Strip.PRESETS[0].second.units, lane().strip.units); press(a, "Equalizer  ▾"); idle(); shot(a, "mixer-equalizer")
+            val q = all(a.window.decorView).filterIsInstance<app.frame.ui.EqView>().single(); q.parent.let { var v: android.view.View? = q; while (v != null && v !is android.widget.ScrollView) v = v.parent as? android.view.View; }
+            fun eq() = lane().strip[app.frame.sound.Fx.EQ]!!.v
+            val was = eq(); val x = q.width * (kotlin.math.ln(320f / 20) / kotlin.math.ln(1000f)); val y = q.height / 2f + 3 / 26f * q.height / 2
+            drag(q, x, y, x + q.width * .1f, y - q.height * .3f); idle(); assertTrue(eq()[9] > was[9] * 1.7f); assertTrue(eq()[10] > 8f); assertEquals(was[13], eq()[13], 0f)
+            find(a, "Remove Compressor").performClick(); idle(); assertNull(lane().strip[app.frame.sound.Fx.COMP]); press(a, "‹ Mixer"); idle(); shot(a, "mixer-submix")
+            // Deleting the submix sends its track to the main mix.
+            find(a, "Effects of Submix 1").performClick(); idle(); press(a, "Delete submix"); idle(); assertNull(lane().bus); assertTrue(p.document.timeline.buses.isEmpty())
+            // Record asks for the microphone first.
+            find(a, "Record a voice-over").performClick(); idle(); assertEquals(listOf(android.Manifest.permission.RECORD_AUDIO), Shadows.shadowOf(a).lastRequestedPermission.requestedPermissions.toList())
+            Shadows.shadowOf(a.application).grantPermissions(android.Manifest.permission.RECORD_AUDIO); find(a, "Record a voice-over").performClick(); idle(); assertTrue(top().isShowing); top().dismiss()
+            // One clip alone, on the Edit page.
+            find(a, "Edit page").performClick(); idle(); MainActivity::class.java.getDeclaredField("chosen").apply { isAccessible = true }.set(a, setOf(lane().items[0].id)); MainActivity::class.java.declaredMethods.first { it.name.startsWith("show") && it.parameterCount == 0 }.apply { isAccessible = true }.invoke(a); idle()
+            press(a, "Sound"); idle(); press(a, "+ Effect"); idle(); pickItem(app.frame.sound.Fx.REVERB.ordinal); assertNotNull(lane().items[0].sound!![app.frame.sound.Fx.REVERB]); assertNull(lane().items[1].sound); shot(a, "clip-sound")
+            find(a, "Remove Reverb").performClick(); idle(); assertNull("nothing is left of it", lane().items[0].sound)
+        }
+    }
+
     @Test fun portrait() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); shot(a, "empty")
@@ -618,7 +650,7 @@ class ScreenTest {
             tile.performClick(); idle(); all(a.window.decorView).filterIsInstance<ClipTile>().filter { it.isShown }[1].performLongClick(); idle(); tab(a, "Make 2"); idle(); assertEquals(listOf("k0", "k1"), making())
             // Stopped stays stopped: after news about clips, and after opening Frame again.
             Jobs.stop(a); idle(); p.change { it.withMedia("k5") { m -> m.copy(rating = 1) } }; idle(); assertEquals(emptyList<String>(), making()); assertTrue(Jobs.all().none { it is app.frame.media.Strip && !it.cancelled })
-            c.pause().stop().start().resume(); idle(); assertEquals(emptyList<String>(), making()); assertFalse(Jobs.automatic(a)); assertTrue(Jobs.all().none { !it.cancelled })
+            c.pause().stop().start().resume(); idle(); assertEquals(emptyList<String>(), making()); assertFalse(Jobs.automatic(a)); assertTrue(Jobs.all().all { it.cancelled || it is app.frame.media.Wave })
             // Automatic takes every clip that needs one, and swiping Frame away ends it but not an export.
             find(a, "Automatic proxies off").performClick(); idle(); assertEquals(55, making().size); assertFalse("easy" in making()); shot(a, "proxies-automatic")
             val e = app.frame.media.Export(1080); Jobs.add(a, e); Robolectric.buildService(app.frame.media.JobService::class.java).get().onTaskRemoved(null); idle()

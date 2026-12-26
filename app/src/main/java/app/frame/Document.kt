@@ -22,6 +22,8 @@ import app.frame.motion.Motion
 import app.frame.motion.Steady
 import app.frame.motion.middle
 import app.frame.motion.moved
+import app.frame.sound.Bus
+import app.frame.sound.Strip
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -119,6 +121,8 @@ data class Segment(
     val title: Title? = null,
     /** The transition into it, from the piece before if that ends where this one starts, and the one out of it into nothing. */
     val intro: Passing? = null, val outro: Passing? = null,
+    /** What the sound goes through before it gets to its track. */
+    val sound: Strip? = null,
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
@@ -178,6 +182,8 @@ data class Lane(
     val target: Boolean = false,
     /** Makes this a track of subtitles, which all look like this. */
     val caps: Words? = null,
+    /** Fader, side and effects of an audio track, and the submix it goes to, or null for the main one. */
+    val strip: Strip = Strip(), val bus: String? = null,
 )
 
 data class Marker(val id: String, val us: Long, val color: Int = 0, val note: String = "")
@@ -191,6 +197,8 @@ data class Timeline(
     val nodes: List<Node> = emptyList(),
     /** Lives only inside of a compound clip, and goes when that is gone. */
     val nest: Boolean = false,
+    /** Submixes, and what everything goes through at the end. */
+    val buses: List<Bus> = emptyList(), val main: Strip = Strip(),
 ) {
     val video get() = lanes.filter { it.kind == Kind.VIDEO }
     /** The video tracks that take clips, which are all but those of subtitles. */
@@ -341,23 +349,23 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
         .put("stills", JSONArray(stills.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out.toJson()) }))
         .put("bins", JSONArray(bins.map { b -> JSONObject().put("id", b.id).put("name", b.name).put("filter", b.filter?.let {
             JSONObject().put("text", it.text).put("rating", it.rating).put("take", it.take?.name).put("log", it.log?.name).put("unused", it.unused) }) }))
-        .put("timelines", JSONArray(timelines.map { t -> JSONObject().put("id", t.id).put("name", t.name).put("nest", t.nest)
+        .put("timelines", JSONArray(timelines.map { t -> JSONObject().put("id", t.id).put("name", t.name).put("nest", t.nest).put("main", if (t.main == Strip()) null else t.main.toJson()).put("buses", JSONArray(t.buses.map { JSONObject().put("id", it.id).put("name", it.name).put("strip", it.strip.toJson()) }))
             .put("width", t.width).put("height", t.height).put("rate", t.rate.num).put("per", t.rate.den)
             .put("working", t.color.working?.name).put("output", t.color.output.toJson()).put("master", t.color.master.name).put("peak", t.color.peak).put("nodes", graph(t.nodes))
             .put("groups", JSONArray(t.groups.map { JSONObject().put("id", it.id).put("name", it.name).put("pre", graph(it.pre)).put("post", graph(it.post)) }))
             .put("markers", JSONArray(t.markers.map { JSONObject().put("id", it.id).put("at", it.us).put("color", it.color).put("note", it.note) }))
             .put("tracks", JSONArray(t.lanes.map { l ->
-                JSONObject().put("id", l.id).put("kind", l.kind.name).put("on", l.on).put("locked", l.locked).put("solo", l.solo).put("target", l.target).put("caps", l.caps?.toJson()).put("items", JSONArray(l.items.map {
+                JSONObject().put("id", l.id).put("kind", l.kind.name).put("on", l.on).put("locked", l.locked).put("solo", l.solo).put("target", l.target).put("caps", l.caps?.toJson()).put("strip", if (l.strip == Strip()) null else l.strip.toJson()).put("bus", l.bus).put("items", JSONArray(l.items.map {
                     JSONObject().put("id", it.id).put("media", it.media).put("start", it.startUs).put("in", it.inUs).put("out", it.outUs).put("volume", it.volume.toDouble())
                         .put("link", it.link).put("on", it.on).put("opacity", it.opacity.toDouble()).put("blend", it.blend.name).put("fill", it.fill)
                         .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group).put("trims", JSONObject().also { o -> it.trims.forEach { (m, n) -> o.put(m.name, graph(n)) } })
                         .put("steady", it.steady?.let { x -> JSONObject().put("track", x.track).put("how", x.how.name).put("smooth", x.smooth.toDouble()).put("strength", x.strength.toDouble()).put("zoom", x.zoom.toDouble()).put("lock", x.lock).put("on", x.on) })
-                        .put("paint", it.paint?.toJson()).put("title", it.title?.toJson()).put("intro", it.intro?.toJson()).put("outro", it.outro?.toJson()).put("speed", it.speed?.toJson()).put("pose", if (it.pose.plain) null else it.pose.toJson())
+                        .put("paint", it.paint?.toJson()).put("title", it.title?.toJson()).put("intro", it.intro?.toJson()).put("outro", it.outro?.toJson()).put("sound", it.sound?.toJson()).put("speed", it.speed?.toJson()).put("pose", if (it.pose.plain) null else it.pose.toJson())
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 16
+        const val VERSION = 17
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -403,12 +411,13 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     it.optJSONObject("steady")?.let { x -> Steady(x.getInt("track"), Calm.valueOf(x.getString("how")), x.getDouble("smooth").toFloat(), x.getDouble("strength").toFloat(), x.getDouble("zoom").toFloat(), x.getBoolean("lock"), x.getBoolean("on")) },
                     it.optJSONObject("trims")?.let { o -> Master.entries.filter { m -> o.has(m.name) }.associateWith { m -> graph(o.getJSONArray(m.name)) } } ?: emptyMap(),
                     it.optJSONObject("speed")?.let(Speed::fromJson), it.optJSONObject("pose")?.let(Pose::fromJson) ?: Pose(), it.optJSONObject("paint")?.let(Paint::fromJson),
-                    it.optJSONObject("title")?.let(Title::fromJson), it.optJSONObject("intro")?.let(Passing::fromJson), it.optJSONObject("outro")?.let(Passing::fromJson))
-            }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"), l.optJSONObject("caps")?.let(Words::fromJson))
+                    it.optJSONObject("title")?.let(Title::fromJson), it.optJSONObject("intro")?.let(Passing::fromJson), it.optJSONObject("outro")?.let(Passing::fromJson), it.optJSONObject("sound")?.let(Strip::fromJson))
+            }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"), l.optJSONObject("caps")?.let(Words::fromJson), l.optJSONObject("strip")?.let(Strip::fromJson) ?: Strip(), l.optString("bus").ifEmpty { null })
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),
             if (version >= 6) Management(t.optString("working").ifEmpty { null }?.let(Log::valueOf), Output.fromJson(t.getJSONObject("output")), Master.valueOf(t.optString("master", "SDR")), t.optInt("peak", 1000)) else Management(output = Output(Look.REC709)),
-            t.optJSONArray("groups")?.map { Group(it.getString("id"), it.getString("name"), graph(it.getJSONArray("pre")), graph(it.getJSONArray("post"))) } ?: emptyList(), graph(t.optJSONArray("nodes")), t.optBoolean("nest"))
+            t.optJSONArray("groups")?.map { Group(it.getString("id"), it.getString("name"), graph(it.getJSONArray("pre")), graph(it.getJSONArray("post"))) } ?: emptyList(), graph(t.optJSONArray("nodes")), t.optBoolean("nest"),
+            t.optJSONArray("buses")?.map { Bus(it.getString("id"), it.getString("name"), Strip.fromJson(it.getJSONObject("strip"))) } ?: emptyList(), t.optJSONObject("main")?.let(Strip::fromJson) ?: Strip())
 
         /**
          * Until format 5 the output was a part of the grade. Null when it was the usual one, which the timeline has too.

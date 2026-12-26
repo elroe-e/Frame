@@ -18,6 +18,7 @@ import app.frame.Pose
 import app.frame.Prop
 import app.frame.Segment
 import app.frame.Speed
+import app.frame.sound.Strip
 import app.frame.color.Anim
 import app.frame.color.Ease
 import app.frame.keyAt
@@ -36,10 +37,11 @@ import kotlin.math.pow
 
 /** The settings of the chosen piece under the tracks: the clip itself, where its picture goes, and its speed. */
 class ClipPanel(private val a: MainActivity, /** What was there before: volume, opacity, blending. */ private val clip: View) {
-    enum class Part(val label: String) { CLIP("Clip"), TEXT("Text"), MOTION("Motion"), SPEED("Speed"), PASS("Transitions") }
+    enum class Part(val label: String) { CLIP("Clip"), TEXT("Text"), MOTION("Motion"), SPEED("Speed"), PASS("Transitions"), SOUND("Sound") }
     var part = Part.CLIP
     val text = TextPanel(a)
     val passes = PassPanel(a)
+    private val sound = StripEditor(a, false, { a.sounds().firstOrNull()?.let { it.sound ?: Strip() } }) { s, done -> val ids = a.sounds().map { it.id }; a.apply(a.line.map { if (it.id in ids) it.copy(sound = s.takeIf { it != Strip() }) else it }, done) }
     /** The property whose curve is open. */
     private var open: Prop? = null
 
@@ -195,7 +197,7 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
 
     /** How high the whole page is. */
     var room = 0
-    private val pages = listOf(clip, text.page, motion, speed, passes.page)
+    private val pages = listOf(clip, text.page, motion, speed, passes.page, sound.page)
     private val holder = object : ScrollView(a) {
         /** Leaves room for the tracks. */
         override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(((room * (if (part == Part.CLIP) .5f else .56f)).toInt() - (if (curveBox.visibility == View.VISIBLE) curveBox.measuredHeight else 0)).coerceAtLeast(a.dp(110)), View.MeasureSpec.AT_MOST))
@@ -216,14 +218,16 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
         // A title is there for its text, and that is what is wanted first.
         if (s?.id != last) { if (picture?.titled == true && part == Part.CLIP) part = Part.TEXT; last = s?.id }
         if (part == Part.TEXT && picture?.titled != true) part = Part.CLIP
+        if (part == Part.SOUND && a.sounds().isEmpty()) part = Part.CLIP
         val line = picture?.let { a.line.laneOf(it.id) }?.caps != null
         if (line && part != Part.TEXT) part = Part.TEXT
         root.shown(!a.jogging && (a.pictures().isNotEmpty() || a.sounds().isNotEmpty()))
-        head.shown(s != null); tabs[0].shown(!line); tabs[1].shown(picture?.titled == true); tabs[2].shown(picture != null && !line); tabs[3].shown(s?.made == false); tabs[4].shown(s?.adjusts == false && !line)
+        head.shown(s != null); tabs[0].shown(!line); tabs[1].shown(picture?.titled == true); tabs[2].shown(picture != null && !line); tabs[3].shown(s?.made == false); tabs[4].shown(s?.adjusts == false && !line); tabs[5].shown(a.sounds().isNotEmpty())
         tabs.forEachIndexed { i, t -> a.mark(t, i == part.ordinal) }
         pages.forEachIndexed { i, v -> v.shown(i == part.ordinal) }
         if (part == Part.TEXT) text.fill()
         if (part == Part.PASS) passes.fill()
+        if (part == Part.SOUND) sound.fill()
         moved()
     }
     private var last: String? = null
