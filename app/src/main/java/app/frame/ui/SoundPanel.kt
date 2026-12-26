@@ -67,7 +67,7 @@ class StripEditor(private val a: MainActivity, private val fader: Boolean, priva
                 gravity = Gravity.CENTER_VERTICAL; setPadding(a.dp(12), a.dp(4), a.dp(12), a.dp(2))
                 addView(a.button(if (u.on) "On" else "Off") { unit(u.fx, true) { it.copy(on = !it.on) } }.apply { a.mark(this, u.on); textSize = 12f; contentDescription = "${u.fx.label} ${if (u.on) "on" else "off"}" }, LinearLayout.LayoutParams(a.dp(48), a.dp(34)))
                 addView(a.words(u.fx.label + if (open == u.fx) "  ▴" else "  ▾", 14f).apply { setPadding(a.dp(12), 0, 0, 0); gravity = Gravity.CENTER_VERTICAL; setOnClickListener { open = if (open == u.fx) null else u.fx; fill() } }, LinearLayout.LayoutParams(0, a.dp(40), 1f))
-                addView(a.button("Remove") { get()?.let { set(it.without(u.fx), true) } }.apply { textSize = 12f; contentDescription = "Remove ${u.fx.label}" }, LinearLayout.LayoutParams(a.dp(76), a.dp(34)))
+                if (open == u.fx) addView(a.button("Remove") { get()?.let { set(it.without(u.fx), true) } }.apply { textSize = 12f; contentDescription = "Remove ${u.fx.label}" }, LinearLayout.LayoutParams(a.dp(76), a.dp(34)))
             })
             if (open != u.fx) continue
             page.addView(a.words(u.fx.says, 12f, Ui.DIM).apply { setPadding(a.dp(16), a.dp(2), a.dp(16), a.dp(2)) })
@@ -226,7 +226,7 @@ class MixerPage(private val a: MainActivity) {
 
     private val loud = a.words("", 13f)
     private val headRow = LinearLayout(a).apply {
-        gravity = Gravity.CENTER_VERTICAL; setPadding(a.dp(12), a.dp(4), a.dp(8), a.dp(4))
+        gravity = Gravity.CENTER_VERTICAL; setPadding(a.dp(16), a.dp(6), a.dp(10), a.dp(6))
         addView(loud, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         addView(a.button("Loudness…") { a.loudness() }.apply { textSize = 13f }, LinearLayout.LayoutParams(WRAP_CONTENT, a.dp(36)).apply { marginEnd = a.dp(6) })
         addView(a.button("● Record", true) { a.voice.start() }.apply { textSize = 13f; contentDescription = "Record a voice-over" }, WRAP_CONTENT, a.dp(36))
@@ -290,7 +290,7 @@ class MixerPage(private val a: MainActivity) {
         strip(Channel.MAIN, null)
         for (b in t.buses) strip(b.id, null)
         for (l in t.audio) strip(l.id, l)
-        desk.addView(a.button("+\nSubmix") { a.ask("New submix", "Submix ${t.buses.size + 1}") { n -> a.apply(t.copy(buses = t.buses + Bus(newId(), n)), true); a.toast("Open a track and choose \"Goes to $n\".") } }.apply { textSize = 12f; gravity = Gravity.CENTER; setPadding(0, 0, 0, 0); contentDescription = "New submix" }, LinearLayout.LayoutParams(a.dp(82), MATCH_PARENT).apply { setMargins(a.dp(3), 0, a.dp(3), 0) })
+        desk.addView(a.button("+") { a.ask("New submix", "Submix ${t.buses.size + 1}") { n -> a.apply(t.copy(buses = t.buses + Bus(newId(), n)), true); a.toast("Open a track and choose \"Goes to $n\".") } }.apply { textSize = 18f; gravity = Gravity.CENTER; setPadding(0, 0, 0, 0); contentDescription = "New submix"; tooltipText = "New submix" }, LinearLayout.LayoutParams(a.dp(48), a.dp(56)).apply { setMargins(a.dp(3), 0, a.dp(3), 0) })
         strips = all
     }
 
@@ -314,7 +314,7 @@ class MixerPage(private val a: MainActivity) {
         val r = a.reading(); var alive = a.playing
         for (s in strips) if (s.fader.meter(r?.peaks?.get(s.key))) alive = true
         if (r != null) { fun lu(v: Float) = if (v < -70) "–" else "%.1f".format(v)
-            loud.text = "${lu(r.short)} LUFS now\n${lu(r.whole)} since play, peak ${lu(r.truePeak)}" } else if (!a.playing && loud.text.isEmpty()) loud.text = "Loudness shows\nwhile it plays"
+            loud.text = "${lu(r.short)} LUFS now\n${lu(r.whole)} since play, peak ${lu(r.truePeak)}" } else if (!a.playing && loud.text.isEmpty()) loud.text = ""
         if (alive) { beating = true; root.postOnAnimation(tick) }
     }
 }

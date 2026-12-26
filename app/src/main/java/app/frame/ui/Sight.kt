@@ -13,7 +13,6 @@ import android.view.Display
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.widget.PopupMenu
 import app.frame.color.Master
 import app.frame.gl.Exposure
 import app.frame.gl.Meter
@@ -44,15 +43,14 @@ class Sight(private val a: Activity, private val changed: () -> Unit) {
         return Watch(if (falseColor) bands(now, peak) else emptyList(), steps(now, peak).getOrNull(zebra)?.first ?: 0f) }
     fun bands(m: Master, peak: Int) = if (m.hdr) Exposure.hdr(peak) else Exposure.NORMAL
 
-    fun menu(at: View, m: Master, peak: Int) = PopupMenu(a, at).apply {
-        fun android.view.Menu.tick(s: String, on: Boolean, f: () -> Unit) = add(s).apply { isCheckable = true; isChecked = on }.setOnMenuItemClickListener { f(); changed(); true }
-        menu.tick("False color", falseColor) { flip("false") }
-        menu.addSubMenu("Stripes on highlights").apply { tick("Off", zebra < 0) { kept.edit().remove("zebra").apply() }; steps(m, peak).forEachIndexed { i, (_, n) -> tick(if (m.hdr || i == 3) n else "From $n", zebra == i) { kept.edit().putInt("zebra", i).apply() } } }
-        menu.addSubMenu("Frame lines").apply { tick("Off", shape == null) { kept.edit().remove("shape").apply() }; for ((n, _) in SHAPES) tick(n, shape?.first == n) { kept.edit().putString("shape", n).apply() } }
-        menu.tick("Safe areas", safe) { flip("safe") }
-        menu.tick("Larger scopes", large) { flip("large") }
-        menu.tick("Picture alone on a connected screen", outside) { flip("outside", true) }
-        show()
+    /** All of it for the tray of the View button. */
+    fun groups(m: Master, peak: Int): List<Tray.Group> {
+        fun item(s: String, on: Boolean, name: String = s, f: () -> Unit) = Tray.Item(s, on, name = name) { f(); changed() }
+        return listOf(
+            Tray.Group("Over the picture", listOf(item("False color", falseColor) { flip("false") }, item("Safe areas", safe) { flip("safe") })),
+            Tray.Group("Stripes on highlights", steps(m, peak).mapIndexed { i, (_, n) -> item(if (m.hdr || i == 3) n else "From $n", zebra == i) { if (zebra == i) kept.edit().remove("zebra").apply() else kept.edit().putInt("zebra", i).apply() } }),
+            Tray.Group("Frame lines", SHAPES.map { (n, _) -> item(n, shape?.first == n) { if (shape?.first == n) kept.edit().remove("shape").apply() else kept.edit().putString("shape", n).apply() } }),
+            Tray.Group("Screens", listOf(item("Larger scopes", large) { flip("large") }, item("Second screen", outside, "Picture alone on a connected screen") { flip("outside", true) })))
     }
 
     companion object { val SHAPES = listOf("2.39:1" to 2.39f, "2:1" to 2f, "1.85:1" to 1.85f, "16:9" to 16 / 9f, "1:1" to 1f, "4:5" to .8f, "9:16" to 9 / 16f) }

@@ -463,7 +463,9 @@ class Player(
             if (playing) {
                 posUs = clock.now()
                 if (posUs >= totalUs) {
-                    pause(); posUs = totalUs
+                    pause()
+                    // A slow decoder may be behind the sound. The last picture is shown all the same.
+                    seek(totalUs)
                     onTime(posUs); onStop()
                     return
                 }

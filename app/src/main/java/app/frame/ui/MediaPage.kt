@@ -27,7 +27,6 @@ import android.widget.EditText
 import android.widget.GridView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import app.frame.Bin
 import app.frame.Document
@@ -174,7 +173,11 @@ class MediaPage(
     private var missing = emptySet<String>()
 
     private fun dp(v: Int) = a.dp(v)
-    private val bins = LinearLayout(a)
+    /** Which bin is open. The others are behind it. */
+    private val binButton = a.words("", 15f).apply { gravity = Gravity.CENTER_VERTICAL; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; typeface = android.graphics.Typeface.DEFAULT_BOLD; contentDescription = "Bins"; setOnClickListener { binTray() } }
+    private var searching = false
+    private val searchButton = a.icon(R.drawable.ic_search, "Search") { searching = !searching; if (!searching && search.text.isNotEmpty()) search.setText("") else redraw(); val k = a.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        if (searching) { search.requestFocus(); k.showSoftInput(search, 0) } else { search.clearFocus(); k.hideSoftInputFromWindow(windowToken, 0) } }
     private val search = EditText(a).apply {
         hint = "Search"; textSize = 14f; setTextColor(Ui.TEXT); setHintTextColor(Ui.DIM); isSingleLine = true
         background = a.shape(Ui.RAISED); setPadding(dp(12), 0, dp(12), 0)
@@ -186,19 +189,23 @@ class MediaPage(
             override fun onTextChanged(s: CharSequence?, x: Int, y: Int, z: Int) {}
         })
     }
-    private val filterButton = a.icon(R.drawable.ic_filter, "Filter") { filterMenu(it) }
+    private val filterButton = a.icon(R.drawable.ic_filter, "Filter") { filterTray() }
     private val wayButton = a.icon(R.drawable.ic_list, "Show as a list") { wide = !wide; a.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("list", wide).apply(); redraw() }
-    private val stars = List(5) { i -> a.words("★", 22f).apply { gravity = Gravity.CENTER; contentDescription = "Rate ${i + 1}"; setOnClickListener { rate(i + 1) } } }
-    private val good = a.button("Good") { take(Take.GOOD) }
-    private val rejected = a.button("Reject") { take(Take.REJECTED) }
-    private val bar = LinearLayout(a).apply {
-        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(4), 0)
-        stars.forEach { addView(it, dp(30), MATCH_PARENT) }
-        addView(View(a), LayoutParams(0, 1, 1f))
-        for (b in listOf(good, rejected)) addView(b.apply { textSize = 13f; setPadding(dp(10), 0, dp(10), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(5) })
-        addView(a.icon(R.drawable.ic_append, "Add to the timeline") { toTimeline(Placing.APPEND, chosen.toList()) })
-        addView(a.icon(R.drawable.ic_more, "More for this clip") { clipMenu(it) })
+    /** What is done with the chosen clips, near the thumb. */
+    private val bar = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, dp(4), 0); setBackgroundColor(Ui.BG) }
+    private var barShown: Any? = null
+    private fun fillBar(sel: List<Media>) {
+        val most = if (sel.isEmpty()) 0 else sel.minOf { it.rating }; val rated = most > 0 || sel.any { it.take != Take.NONE }; val one = sel.size == 1 && sel[0].info != null
+        val key = listOf(rated, one, most); if (key == barShown) return
+        barShown = key; bar.removeAllViews()
+        a.step(R.drawable.ic_append, "At the end", "Add to the timeline", to = bar) { toTimeline(Placing.APPEND, chosen.toList()) }
+        if (one) a.step(R.drawable.ic_split, "Place…", "Place on the timeline", to = bar) { a.tray.show("Put it on the timeline", Tray.Group("", Placing.entries.map { p -> Tray.Item(p.label) { toTimeline(p, chosen.toList()) } })) }
+        a.step(R.drawable.ic_star, if (most > 0) "★".repeat(most) else "Rate", "Rate", on = rated, to = bar) { rateTray() }
+        a.step(R.drawable.ic_more, "More", "More for this clip", to = bar) { clipTray() }
     }
+    private fun rateTray() { val sel = chosen.mapNotNull { project[it] }; val most = if (sel.isEmpty()) 0 else sel.minOf { it.rating }
+        a.tray.show("Rate", Tray.Group("", (1..5).map { n -> Tray.Item("★".repeat(n), most == n, name = "Rate $n") { rate(n) } }),
+            Tray.Group("", listOf(Tray.Item("Good", sel.isNotEmpty() && sel.all { it.take == Take.GOOD }) { take(Take.GOOD) }, Tray.Item("Reject", sel.isNotEmpty() && sel.all { it.take == Take.REJECTED }) { take(Take.REJECTED) }))) }
     /** Moves through the clip being looked at. */
     private val place = android.widget.SeekBar(a).apply {
         max = 10_000; contentDescription = "Position in the clip"; visibility = GONE
@@ -212,15 +219,14 @@ class MediaPage(
     private val inButton = a.button("In") { mark(true) }
     private val outButton = a.button("Out") { mark(false) }
     private val clearButton = a.button("✕") { mark(null) }.apply { contentDescription = "Clear the in and out points" }
-    /** The part of the open clip to use, and the ways to put it on the timeline. */
-    private val source = LinearLayout(a).apply {
+    /** Through the open clip, with the part of it to use. */
+    private val sourceBar = LinearLayout(a).apply {
         gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0)
-        for (b in listOf(inButton, outButton, clearButton) + Placing.entries.map { p -> a.button(p.label) { toTimeline(p, chosen.toList()) } })
-            addView(b.apply { textSize = 13f; setPadding(dp(11), 0, dp(11), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(5) })
+        fun small(v: android.widget.TextView, w: Int) = addView(v.apply { textSize = 12.5f; setPadding(dp(8), 0, dp(8), 0); minWidth = dp(w); maxLines = 1 }, LayoutParams(WRAP_CONTENT, dp(36)))
+        small(inButton, 44); addView(place, LayoutParams(0, dp(36), 1f)); small(outButton, 44); small(clearButton, 32); (clearButton.layoutParams as LayoutParams).marginStart = dp(5)
     }
-    private val sourceBar = HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(source, WRAP_CONTENT, MATCH_PARENT) }
     /** Null when no clip is open. */
-    fun at(share: Float?) { place.visibility = if (share == null) GONE else VISIBLE; if (share != null && !place.isPressed) place.progress = (share * 10_000).toInt() }
+    fun at(share: Float?) { place.visibility = if (share == null) INVISIBLE else VISIBLE; if (share != null && !place.isPressed) place.progress = (share * 10_000).toInt() }
     private val empty = a.words("", 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0) }
     private val adapter = object : BaseAdapter() {
         override fun getCount() = shown.size
@@ -260,29 +266,21 @@ class MediaPage(
     private val proxyButton = a.button("") {
         if (proxyWork().isNotEmpty()) { Jobs.stop(a); redraw() } else Jobs.make(a, bare(), 1080)
     }
-    private val autoButton = a.button("Automatic") {
-        val on = !Jobs.automatic(a)
-        Jobs.setAutomatic(a, project, on)
-        redraw()
-    }
     /** Who makes proxies, what is missing, and a way to stop. */
     private val proxyBar = LinearLayout(a).apply {
         gravity = Gravity.CENTER_VERTICAL; setPadding(dp(12), 0, dp(10), 0)
         addView(proxyText, LayoutParams(0, WRAP_CONTENT, 1f))
-        for (b in listOf(proxyButton, autoButton)) addView(b.apply { textSize = 13f; setPadding(dp(11), 0, dp(11), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginStart = dp(6) })
+        for (b in listOf(proxyButton)) addView(b.apply { textSize = 13f; setPadding(dp(11), 0, dp(11), 0) }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginStart = dp(6) })
     }
     private fun proxyWork() = Jobs.all().filterIsInstance<Prepare>().filter { !it.cancelled }
     /** The chosen clips without a proxy, or all of them when none is chosen. */
     private fun bare() = (if (chosen.isEmpty()) project.media else project.media.filter { it.id in chosen }).filter { it.bare }
     private fun fillProxies() {
-        val work = proxyWork(); val auto = Jobs.automatic(a); val all = project.media.count { it.bare }; val part = bare().size
-        proxyBar.visibility = if (work.isEmpty() && all == 0 && !auto) GONE else VISIBLE
-        a.mark(autoButton, auto)
-        autoButton.contentDescription = "Automatic proxies ${if (auto) "on" else "off"}"
+        val work = proxyWork(); val all = project.media.count { it.bare }; val part = bare().size
+        proxyBar.visibility = if (work.isEmpty() && all == 0) GONE else VISIBLE
         val now = work.firstOrNull { it === Jobs.current }
         proxyText.text = when {
             work.isNotEmpty() -> "Making ${if (work.size == 1) "1 proxy" else "${work.size} proxies"}" + (now?.let { ", ${(it.progress * 100).toInt()}%" } ?: "")
-            all == 0 -> "Every clip plays smoothly"
             else -> if (all == 1) "1 clip has no proxy" else "$all clips have no proxy"
         }
         proxyButton.text = if (work.isNotEmpty()) "Stop" else if (chosen.isEmpty()) "Make all" else if (part == 1) "Make 1" else "Make $part"
@@ -293,17 +291,16 @@ class MediaPage(
     init {
         orientation = VERTICAL
         isFocusableInTouchMode = true // keeps the keyboard down until someone taps the search field
-        addView(place, MATCH_PARENT, dp(32))
-        addView(sourceBar, MATCH_PARENT, dp(42))
-        addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(bins.apply { setPadding(dp(10), dp(6), dp(10), 0) }) }, MATCH_PARENT, dp(44))
+        addView(sourceBar, MATCH_PARENT, dp(46))
         addView(LinearLayout(a).apply {
-            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(4), dp(4), dp(2))
-            addView(search, LayoutParams(0, dp(38), 1f)); addView(filterButton); addView(wayButton); addView(a.icon(R.drawable.ic_add, "Add media") { addMenu(it) })
-        })
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, dp(6), 0)
+            addView(binButton, LayoutParams(0, MATCH_PARENT, 1f)); addView(searchButton); addView(filterButton); addView(wayButton); addView(a.icon(R.drawable.ic_add, "Add media") { addTray() })
+        }, MATCH_PARENT, dp(48))
+        addView(search, LayoutParams(MATCH_PARENT, dp(42)).apply { setMargins(dp(12), 0, dp(12), dp(6)) })
         addView(proxyBar, MATCH_PARENT, dp(42))
-        addView(bar, MATCH_PARENT, dp(42))
         addView(empty, LayoutParams(MATCH_PARENT, 0, 1f))
         addView(grid, LayoutParams(MATCH_PARENT, 0, 1f))
+        addView(bar, MATCH_PARENT, dp(54))
     }
 
     private fun problem(m: Media): String {
@@ -315,8 +312,6 @@ class MediaPage(
             else -> ""
         }
     }
-
-    private var binsShown: Any? = null
 
     /** News about clips that came while a finger was on the page. */
     private var stale = false
@@ -342,16 +337,8 @@ class MediaPage(
         val used = d.used()
         val b = d.bins.firstOrNull { it.id == bin }
         shown = d.media.filter { m -> (b == null || (if (b.filter != null) b.filter.shows(m, used) else m.bin == b.id)) && filter.shows(m, used) }
-        val key = listOf(d.bins, bin)
-        if (key != binsShown) {
-            binsShown = key
-            bins.removeAllViews()
-            for (x in listOf<Bin?>(null) + d.bins) bins.addView(a.button((if (x?.filter != null) "✦ " else "") + (x?.name ?: "All clips")) { bin = x?.id; redraw() }.apply {
-                a.mark(this, x?.id == bin); textSize = 13f; setPadding(dp(12), 0, dp(12), 0)
-                if (x != null) setOnLongClickListener { binMenu(it, x); true }
-            }, LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
-            bins.addView(a.button("+ Bin") { a.ask("New bin", "") { n -> newId().let { id -> project.change { it.copy(bins = it.bins + Bin(id, n)) }; bin = id }; redraw() } }.apply { textSize = 13f; setPadding(dp(12), 0, dp(12), 0) }, LayoutParams(WRAP_CONTENT, dp(34)))
-        }
+        binButton.text = "${b?.name ?: "All clips"}  ▾"
+        search.visibility = if (searching) VISIBLE else GONE; searchButton.setColorFilter(if (searching) Ui.ACCENT else Ui.TEXT)
         val sel = chosen.mapNotNull { d[it] }
         val one = sel.singleOrNull()?.takeIf { it.info != null }
         sourceBar.visibility = if (one == null) GONE else VISIBLE
@@ -363,9 +350,7 @@ class MediaPage(
         }
         bar.visibility = if (sel.isEmpty()) GONE else VISIBLE
         fillProxies()
-        val most = if (sel.isEmpty()) 0 else sel.minOf { it.rating }
-        stars.forEachIndexed { i, s -> s.setTextColor(if (i < most) Ui.ACCENT else Ui.LINE) }
-        a.mark(good, sel.isNotEmpty() && sel.all { it.take == Take.GOOD }); a.mark(rejected, sel.isNotEmpty() && sel.all { it.take == Take.REJECTED })
+        fillBar(sel)
         filterButton.setColorFilter(if (filter.copy(text = "") != Filter()) Ui.ACCENT else Ui.TEXT)
         wayButton.setImageResource(if (wide) R.drawable.ic_grid else R.drawable.ic_list)
         wayButton.contentDescription = if (wide) "Show as thumbnails" else "Show as a list"
@@ -375,7 +360,7 @@ class MediaPage(
         grid.visibility = if (shown.isEmpty()) GONE else VISIBLE
         empty.text = when {
             d.media.isEmpty() -> "Add clips, sound recordings or a whole folder with +.\n\nHold a clip to choose several."
-            b != null && b.filter == null && filter == Filter() -> "This bin is empty. Choose clips, then use ⋮ to move them here."
+            b != null && b.filter == null && filter == Filter() -> "This bin is empty. Choose clips, then use More to move them here."
             else -> "No clips match."
         }
         post(::look)
@@ -406,15 +391,23 @@ class MediaPage(
 
     // ---- Menus ----
 
-    private fun android.view.Menu.item(s: String, on: Boolean = true, checked: Boolean? = null, f: () -> Unit) =
-        add(s).apply { isEnabled = on; if (checked != null) { isCheckable = true; isChecked = checked } }.setOnMenuItemClickListener { f(); true }
-
-    private fun addMenu(at: View) = PopupMenu(a, at).apply {
-        menu.item("Clips and sound files…") { a.pickMedia(bin.takeIf { b -> project.document.bins.any { it.id == b && it.filter == null } }) }
-        menu.item("A whole folder…") { a.pickFolder { Jobs.add(a, app.frame.media.AddFolder(it.toString())) } }
-        menu.item("Copy a card safely…", Jobs.all().none { it is CopyCard }) { copyCard() }
-        show()
+    private fun binTray() {
+        val d = project.document; val b = d.bins.firstOrNull { it.id == bin }
+        fun change(f: (Document) -> Document) { project.change(f); redraw() }
+        a.tray.show("Bins", Tray.Group("", (listOf<Bin?>(null) + d.bins).map { x -> Tray.Item((if (x?.filter != null) "✦ " else "") + (x?.name ?: "All clips"), x?.id == bin) { bin = x?.id; redraw() } }),
+            Tray.Group("", listOfNotNull(
+                Tray.Item("New bin…", name = "+ Bin") { a.ask("New bin", "") { n -> newId().let { id -> project.change { it.copy(bins = it.bins + Bin(id, n)) }; bin = id }; redraw() } },
+                if (b != null) Tray.Item("Rename this one…") { a.ask("Rename bin", b.name) { n -> change { x -> x.copy(bins = x.bins.map { if (it.id == b.id) it.copy(name = n) else it }) } } } else null,
+                // The clips themselves stay in the project.
+                if (b != null) Tray.Item("Delete this one", name = "Delete bin") { change { x -> x.copy(bins = x.bins.filter { it.id != b.id }) } } else null)))
     }
+
+    private fun addTray() { val auto = Jobs.automatic(a)
+        a.tray.show("Add media", Tray.Group("", listOf(
+            Tray.Item("Clips and sound files…") { a.pickMedia(bin.takeIf { b -> project.document.bins.any { it.id == b && it.filter == null } }) },
+            Tray.Item("A whole folder…") { a.pickFolder { Jobs.add(a, app.frame.media.AddFolder(it.toString())) } },
+            Tray.Item("Copy a card safely…", able = Jobs.all().none { it is CopyCard }) { copyCard() })),
+            Tray.Group("", listOf(Tray.Item("Make proxies by itself", auto, name = "Automatic proxies ${if (auto) "on" else "off"}") { Jobs.setAutomatic(a, project, !auto); redraw() }))) }
 
     private fun copyCard() = AlertDialog.Builder(a).setTitle("Copy a card")
         .setMessage("Choose the card or folder to copy, then where to put the copy. Frame copies every file, reads each copy back and compares it with the card. Your card is never changed.")
@@ -422,59 +415,42 @@ class MediaPage(
             if (to.toString().startsWith(from.toString())) a.say("Choose a place outside the card.") else Jobs.add(a, CopyCard(from.toString(), to.toString()))
         } } }.setNegativeButton("Cancel", null).show().let { }
 
-    private fun filterMenu(at: View) = PopupMenu(a, at).apply {
+    private fun filterTray() {
         fun set(f: Filter) { filter = f; redraw() }
-        menu.addSubMenu("Rating" + if (filter.rating > 0) ": ${filter.rating} or more" else "").apply { for (n in 0..5) item(if (n == 0) "Any" else "★".repeat(n) + if (n < 5) " or more" else "", checked = filter.rating == n) { set(filter.copy(rating = n)) } }
-        menu.addSubMenu("Tag" + (filter.take?.let { ": ${it.label}" } ?: "")).apply { for (t in listOf(null) + Take.entries) item(t?.label ?: "Any", checked = filter.take == t) { set(filter.copy(take = t)) } }
-        menu.addSubMenu("Recorded as" + (filter.log?.let { ": ${it.label}" } ?: "")).apply { for (l in listOf(null) + project.media.filter { !it.soundOnly }.map { it.log }.distinct().sorted()) item(l?.label ?: "Any", checked = filter.log == l) { set(filter.copy(log = l)) } }
-        menu.item("Not on the timeline", checked = filter.unused) { set(filter.copy(unused = !filter.unused)) }
-        menu.item("Save as smart bin…", filter != Filter()) { a.ask("New smart bin", filter.text) { n ->
-            val id = newId(); val f = filter
-            project.change { it.copy(bins = it.bins + Bin(id, n, f)) }
-            bin = id; clearFilter()
-        } }
-        menu.item("Clear", filter != Filter()) { clearFilter() }
-        show()
+        a.tray.show("Show only",
+            Tray.Group("", listOf(Tray.Item("Not on the timeline", filter.unused) { set(filter.copy(unused = !filter.unused)) }, Tray.Item("Clear", able = filter != Filter()) { clearFilter() })),
+            Tray.Group("Rating", (1..5).map { n -> Tray.Item("★".repeat(n) + if (n < 5) " or more" else "", filter.rating == n) { set(filter.copy(rating = if (filter.rating == n) 0 else n)) } }),
+            Tray.Group("Tag", Take.entries.map { t -> Tray.Item(t.label, filter.take == t) { set(filter.copy(take = if (filter.take == t) null else t)) } }),
+            Tray.Group("Recorded as", project.media.filter { !it.soundOnly }.map { it.log }.distinct().sorted().map { l -> Tray.Item(l.label, filter.log == l) { set(filter.copy(log = if (filter.log == l) null else l)) } }),
+            Tray.Group("", listOf(Tray.Item("Save as smart bin…", able = filter != Filter()) { a.ask("New smart bin", filter.text) { n ->
+                val id = newId(); val f = filter
+                project.change { it.copy(bins = it.bins + Bin(id, n, f)) }
+                bin = id; clearFilter()
+            } })))
     }
 
     private fun clearFilter() { filter = Filter(); if (search.text.isNotEmpty()) search.setText("") else redraw() }
 
-    private fun binMenu(at: View, b: Bin) = PopupMenu(a, at).apply {
-        fun change(f: (Document) -> Document) { project.change(f); redraw() }
-        menu.item("Rename…") { a.ask("Rename bin", b.name) { n -> change { d -> d.copy(bins = d.bins.map { if (it.id == b.id) it.copy(name = n) else it }) } } }
-        // The clips themselves stay in the project.
-        menu.item("Delete bin") { change { d -> d.copy(bins = d.bins.filter { it.id != b.id }) } }
-        show()
-    }
-
-    private fun clipMenu(at: View) = PopupMenu(a, at).apply {
+    private fun clipTray() {
         val sel = chosen.mapNotNull { project[it] }
         val clips = sel.filter { !it.soundOnly && it.info != null }
-        val one = sel.singleOrNull()
-        if (one != null) menu.item("Details") { details(one) }
-        if (clips.isNotEmpty()) menu.item("Recorded as…") {
-            AlertDialog.Builder(a).setTitle("Recorded as").setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), clips.map { it.log }.distinct().singleOrNull()?.ordinal ?: -1) { d, i ->
-                edit { if (it.soundOnly) it else it.copy(log = Log.choices[i]) }; d.dismiss()
-            }.setNeutralButton("Read from the files") { _, _ -> a.readLogs(clips) }.setNegativeButton("Cancel", null).show()
-        }
-        val places = project.document.bins.filter { it.filter == null }
-        if (places.isNotEmpty()) menu.addSubMenu("Move to bin").apply {
-            for (b in places) item(b.name) { edit { it.copy(bin = b.id) } }
-            item("No bin") { edit { it.copy(bin = null) } }
-        }
-        if (clips.isNotEmpty()) {
-            menu.item("Match with a sound recording", project.media.any { it.soundOnly }) { Jobs.add(a, Sync(clips.map { it.id })) }
-            if (clips.any { it.sound != null }) menu.item("Use the clip's own sound") { edit { it.copy(sound = null) } }
-            menu.addSubMenu("Proxy").apply {
-                fun make(side: Int) = Jobs.make(a, clips, side)
-                item("Make 1080p, for speed") { make(1080) }
-                item("Make full size, for detail") { make(0) }
-                item("Play the original file", clips.any { it.proxy && it.info!!.chroma == "4:2:0" }) { original(clips) }
-            }
-        }
-        if (one != null) menu.item("Find its file…") { a.pickFile { relink(one, it) } }
-        menu.item("Remove from the project") { remove(sel) }
-        show()
+        val one = sel.singleOrNull(); val places = project.document.bins.filter { it.filter == null }
+        fun make(side: Int) = Jobs.make(a, clips, side)
+        a.tray.show(one?.name ?: "${sel.size} clips",
+            Tray.Group("", listOfNotNull(
+                if (one != null) Tray.Item("Details") { details(one) } else null,
+                if (clips.isNotEmpty()) Tray.Item("Recorded as…") {
+                    AlertDialog.Builder(a).setTitle("Recorded as").setSingleChoiceItems(Log.choices.map { it.label }.toTypedArray(), clips.map { it.log }.distinct().singleOrNull()?.ordinal ?: -1) { d, i ->
+                        edit { if (it.soundOnly) it else it.copy(log = Log.choices[i]) }; d.dismiss()
+                    }.setNeutralButton("Read from the files") { _, _ -> a.readLogs(clips) }.setNegativeButton("Cancel", null).show()
+                } else null,
+                if (one != null) Tray.Item("Find its file…") { a.pickFile { relink(one, it) } } else null,
+                Tray.Item("Remove", name = "Remove from the project") { remove(sel) })),
+            Tray.Group("Move to bin", if (places.isEmpty()) emptyList() else places.map { b -> Tray.Item(b.name) { edit { it.copy(bin = b.id) } } } + Tray.Item("No bin") { edit { it.copy(bin = null) } }),
+            Tray.Group("Proxy", if (clips.isEmpty()) emptyList() else listOf(Tray.Item("1080p, for speed", name = "Make 1080p, for speed") { make(1080) }, Tray.Item("Full size, for detail", name = "Make full size, for detail") { make(0) },
+                Tray.Item("Play the original", able = clips.any { it.proxy && it.info!!.chroma == "4:2:0" }, name = "Play the original file") { original(clips) })),
+            Tray.Group("Sound", if (clips.isEmpty()) emptyList() else listOfNotNull(Tray.Item("Match with a sound recording", able = project.media.any { it.soundOnly }) { Jobs.add(a, Sync(clips.map { it.id })) },
+                if (clips.any { it.sound != null }) Tray.Item("Use the clip's own sound") { edit { it.copy(sound = null) } } else null)))
     }
 
     /** Only for clips the phone can play by itself. The proxy file goes when nothing can need it any more. */

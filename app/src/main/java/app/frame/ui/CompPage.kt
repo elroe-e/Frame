@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import app.frame.Media
+import app.frame.R
 import app.frame.Segment
 import app.frame.Title
 import app.frame.color.Anim
@@ -95,7 +96,7 @@ internal class CompPage(private val a: MainActivity) {
         }
     }.apply {
         orientation = LinearLayout.VERTICAL
-        addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(tools, WRAP_CONTENT, MATCH_PARENT) }, MATCH_PARENT, a.dp(44))
+        addView(tools, MATCH_PARENT, a.dp(52))
         addView(board, LinearLayout.LayoutParams(MATCH_PARENT, 0)); addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
     }
     val root = column().apply { addView(starting, MATCH_PARENT, MATCH_PARENT); addView(work, MATCH_PARENT, MATCH_PARENT) }
@@ -103,6 +104,7 @@ internal class CompPage(private val a: MainActivity) {
     private fun column() = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     private fun note(s: String, to: LinearLayout = body, bright: Boolean = false) = a.words(s, if (bright) 13f else 12f, if (bright) Ui.TEXT else Ui.DIM).also { it.setPadding(a.dp(16), a.dp(6), a.dp(16), a.dp(4)); to.addView(it) }
     private fun head(s: String) = a.words(s, 12f, Ui.ACCENT).also { it.setPadding(a.dp(16), a.dp(12), a.dp(16), a.dp(2)); body.addView(it) }
+    private fun fold(n: String, now: String): Boolean { val x = column().apply { setPadding(a.dp(12), 0, a.dp(10), 0) }; body.addView(x); return a.fold(n, now, x) { shown = null } }
     private fun choices(vararg l: Triple<String, Boolean, () -> Unit>?, across: Int = 2, to: LinearLayout = body) = column().apply { setPadding(a.dp(10), 0, a.dp(10), 0); to.addView(this); a.options(l.filterNotNull(), this, across) }
 
     private var shownTools: Any? = null
@@ -116,14 +118,13 @@ internal class CompPage(private val a: MainActivity) {
         if (shownFor != s!!.id) { shownFor = s.id; board.fit() }
         val key = listOf(c.on, single, alpha)
         if (key != shownTools) { shownTools = key; tools.removeAllViews()
-            fun tool(n: String, on: Boolean? = null, f: () -> Unit) = tools.addView(a.button(n) { f() }.apply { textSize = 13f; setPadding(a.dp(11), 0, a.dp(11), 0); if (on != null) a.mark(this, on) }, LinearLayout.LayoutParams(WRAP_CONTENT, a.dp(34)).apply { marginEnd = a.dp(5) })
-            tool("+ Tile") { add() }
-            tool("See this tile", single) { single = !single; a.show() }
-            tool("See alpha", alpha) { alpha = !alpha; a.show() }
-            tool("Tidy up") { put { it.tidy() }; board.fit() }
-            tool("Templates…") { templates() }
-            tool(if (c.on) "On" else "Off", c.on) { put { it.copy(on = !it.on) } }
-            tool("Remove…") { AlertDialog.Builder(a).setMessage("Take the whole composite off this clip? Undo brings it back.").setPositiveButton("Take off") { _, _ -> val x = this.s ?: return@setPositiveButton; stop(); single = false; alpha = false; a.apply(a.line.change(x.id) { it.copy(comp = null) }, true) }.setNegativeButton("Cancel", null).show() }
+            a.step(R.drawable.ic_add, "Tile", "+ Tile", to = tools) { add() }
+            a.step(R.drawable.ic_eye, "This tile", "See this tile", on = single, to = tools) { single = !single; a.show() }
+            a.step(R.drawable.ic_mask, "Alpha", "See alpha", on = alpha, to = tools) { alpha = !alpha; a.show() }
+            a.step(R.drawable.ic_grid, "Templates", "Templates…", to = tools) { templates() }
+            a.step(R.drawable.ic_more, "More", "More for the composite", on = !c.on, to = tools) { a.tray.show("This composite", Tray.Group("", listOf(
+                Tray.Item("Tidy up") { put { it.tidy() }; board.fit() }, Tray.Item(if (comp?.on == false) "Switch it on" else "Switch it off", name = "Composite on or off") { put { it.copy(on = !it.on) } },
+                Tray.Item("Remove…") { AlertDialog.Builder(a).setMessage("Take the whole composite off this clip? Undo brings it back.").setPositiveButton("Take off") { _, _ -> val x = this.s ?: return@setPositiveButton; stop(); single = false; alpha = false; a.apply(a.line.change(x.id) { it.copy(comp = null) }, true) }.setNegativeButton("Cancel", null).show() }))) }
         }
         build(); moved()
     }
@@ -140,7 +141,7 @@ internal class CompPage(private val a: MainActivity) {
         a.options(listOf(one("Only the clip") { begin(Comp.plain()) }) + (if (rows.size > 1) listOf(one("Its ${rows.size} tracks") { begin(Comp.layers(rows)) }) else emptyList()) + STARTS.map { (n, c) -> one(n) { begin(c) } }, start)
         val own = a.project.comps.filter { it.second.whole }
         if (own.isNotEmpty()) { note("Your templates", start); a.options(own.map { (n, c) -> one(n) { begin(c.of(s.mediaTime(s.startUs))) } }, start) }
-        note(if (s.line != null) "Every track of this compound clip can come in by itself." else "To put several clips together, such as a green screen over a background, lay them over each other on the Edit page, choose them and press Make composite.", start)
+        note(if (s.line != null) "Every track of this compound clip can come in by itself." else "To put several clips together, such as a green screen over a background, lay them over each other on the Edit page, choose them and press More, Make composite.", start)
     }
     private val Comp.whole get() = tiles.any { it.kind == Kind.OUT }
 
@@ -208,7 +209,7 @@ internal class CompPage(private val a: MainActivity) {
 
     private fun more() { val t = tile ?: return; if (t.kind == Kind.OUT) return
         val l = listOf<Pair<String, () -> Unit>>((if (t.on) "Turn off" else "Turn on") to { edit { it.copy(on = !it.on) } }, "Rename…" to { rename() }, "Duplicate" to { double() }, "Take off all wires" to { put { c -> c.copy(tiles = c.tiles.map { x -> if (x.id == t.id) x.copy(ins = x.ins.map { null }) else x.copy(ins = x.ins.map { i -> i.takeIf { it != t.id } }) }) } }, "Delete" to { drop() })
-        AlertDialog.Builder(a).setTitle(t.label).setItems(l.map { it.first }.toTypedArray()) { _, i -> l[i].second() }.setNegativeButton("Cancel", null).show() }
+a.tray.show(t.label, Tray.Group("", l.map { (n, f) -> Tray.Item(n) { f() } })) }
     private fun rename() { val t = tile ?: return; a.ask("Name of the tile", t.label, true) { n -> put { c -> c.change(t.id) { it.copy(name = n.take(40)) } } } }
     private fun double() { val t = tile ?: return; put { c -> val id = c.free(); at = id; c.copy(tiles = c.tiles + t.copy(id = id, x = t.x + .3f, y = t.y + .8f)) } }
     private fun drop() { val t = tile ?: return; stop(); val next = t.input(0) ?: comp?.users(t.id)?.firstOrNull()?.first?.id; at = next; put { it.without(setOf(t.id)) } }
@@ -230,8 +231,8 @@ internal class CompPage(private val a: MainActivity) {
 
     private val title = a.words("", 15f)
     private val switch = small("On", "Turn this tile on or off") { edit { it.copy(on = !it.on) } }
-    private val dots = small("Rename, delete…", "More for this tile") { more() }
-    private val top = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(a.dp(16), a.dp(6), a.dp(12), a.dp(2)); addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(switch, LinearLayout.LayoutParams(a.dp(48), a.dp(34)).apply { marginEnd = a.dp(6) }); addView(dots, a.dp(124), a.dp(34)) }
+    private val dots = small("⋮", "More for this tile") { more() }
+    private val top = LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(a.dp(16), a.dp(6), a.dp(12), a.dp(2)); addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(switch, LinearLayout.LayoutParams(a.dp(48), a.dp(34)).apply { marginEnd = a.dp(6) }); addView(dots, a.dp(40), a.dp(34)) }
     private var shown: Any? = null
     private var progress: TextView? = null
     init { page.addView(top); page.addView(body) }
@@ -246,7 +247,6 @@ internal class CompPage(private val a: MainActivity) {
         body.removeAllViews(); (rows.view.parent as? LinearLayout)?.removeView(rows.view); (text.page.parent as? LinearLayout)?.removeView(text.page); (curveBox.parent as? LinearLayout)?.removeView(curveBox)
         title.text = t.label
         for (v in listOf(switch, dots)) v.visibility = if (t.kind == Kind.OUT) View.GONE else View.VISIBLE; switch.text = if (t.on) "On" else "Off"; a.mark(switch, t.on)
-        if (t.kind.says.isNotEmpty() && t.kind != Kind.EFFECT) note(t.kind.says)
         when (t.kind) {
             Kind.IN -> if (s?.line != null) { head("Which track"); val r = sheet?.inside?.map { it.row }?.distinct()?.sorted() ?: emptyList(); choices(*(listOf(-1) + r).map { n -> Triple(if (n < 0) "All together" else "Track ${n + 1}", t.row == n) { edit { it.copy(v = if (n < 0) it.v - "row" else it.v + ("row" to listOf(n.toFloat()))) } } }.toTypedArray(), across = 3) }
             Kind.CHROMA, Kind.PLATE -> { choices(Triple(if (a.shape.picking) "Now tap the screen in the picture" else "Pick the screen's color in the picture", a.shape.picking) { screen() }, across = 1)
@@ -258,13 +258,14 @@ internal class CompPage(private val a: MainActivity) {
             Kind.MERGE, Kind.MOVE -> note("Drag the picture with one finger. Two fingers size and turn it.")
             else -> {}
         }
-        if (t.kind.follows) along(t)
         if (t.kind == Kind.TEXT) { head("The text"); body.addView(text.page, MATCH_PARENT, WRAP_CONTENT) }
         val shownRows = knobs(t)
-        if (shownRows.isNotEmpty()) { head("Settings"); body.addView(rows.view, MATCH_PARENT, WRAP_CONTENT) }
+        if (shownRows.isNotEmpty()) { body.addView(rows.view, MATCH_PARENT, WRAP_CONTENT) }
         else if (t.kind == Kind.EFFECT) note(if (t.effect == null) "This effect is not on this phone." else t.effect!!.says)
         if (t.keys.isNotEmpty()) curves(t)
+        if (t.kind.follows) along(t)
         if (t.kind.slots.isNotEmpty()) wires(c, t)
+        if (t.kind.says.isNotEmpty() && t.kind != Kind.EFFECT && fold("What this tile does", "")) note(t.kind.says)
         if (!same) scroll.scrollTo(0, 0)
     }
     /** The screen's color is a camera code, so it is picked from the picture and not mixed. */
@@ -272,7 +273,7 @@ internal class CompPage(private val a: MainActivity) {
 
     /** Where its pictures come from, which can be set here too. */
     private fun wires(c: Comp, t: Tile) {
-        head("What comes in")
+        if (!fold("What comes in", t.kind.slots.indices.map { c[t.input(it)]?.label ?: "nothing" }.joinToString(", "))) return
         choices(*t.kind.slots.mapIndexed { i, n -> Triple("$n: ${c[t.input(i)]?.label ?: "nothing"}", false) {
             val l = c.tiles.filter { x -> x.kind != Kind.OUT && c.order(x.id).none { it.id == t.id } }
             AlertDialog.Builder(a).setTitle("$n of ${t.label}").setItems((listOf("Nothing") + l.map { it.label }).toTypedArray()) { _, k -> put { it.link(l.getOrNull(k - 1)?.id, t.id, i) } }.setNegativeButton("Cancel", null).show(); Unit
@@ -421,8 +422,8 @@ internal class CompPage(private val a: MainActivity) {
     }
 
     private fun along(t: Tile) {
-        val c = comp ?: return; val l = c.tiles.filter { it.kind == Kind.TRACK }; head("Goes along with")
-        val now = t.along
+        val c = comp ?: return; val l = c.tiles.filter { it.kind == Kind.TRACK }; val now = t.along
+        if (!fold("Goes along with", c[now?.tile]?.label ?: "nothing")) return
         choices(Triple("Nothing", now == null) { edit { it.copy(along = null) } }, *l.map { k -> Triple(k.label + if (k.track == 0) " (not tracked yet)" else "", now?.tile == k.id) {
             val x = source(k); edit { it.copy(along = Along(k.id, now?.use ?: if (t.kind == Kind.PIN) Motion.FLAT or Motion.DEEP else Motion.FLAT, x?.now ?: 0, now?.still ?: false)) } } }.toTypedArray(),
             if (l.isEmpty()) Triple("A new tracker", false) { val src = c.tiles.firstOrNull { it.kind == Kind.IN }; val k = Tile.of(c.free(), Kind.TRACK); val id = t.id; val since = c.tiles.firstOrNull { it.kind == Kind.IN }?.let { source(it)?.now } ?: 0

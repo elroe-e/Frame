@@ -47,10 +47,7 @@ class DeliverPage(private val a: MainActivity) {
         if (key == shown) return
         shown = key; page.removeAllViews()
         if (t.endUs == 0L) return note("Add clips first. The finished video is made here.")
-        a.section("Ready-made", page)
         a.options((Order.PRESETS + orders.own).map { (n, o) -> Triple(n, n == preset) { preset = n; order = o.copy(fromUs = order.fromUs, toUs = order.toUs); fill() } }, page, 3)
-        a.options(listOfNotNull(Triple("Keep these settings…", false) { a.ask("Keep as", "My settings") { n -> preset = n; orders.keep(n, order.copy(fromUs = 0, toUs = Long.MAX_VALUE)); fill() } },
-            if (orders.own.any { it.first == preset }) Triple("Forget \"$preset\"", false) { orders.forget(preset); preset = ""; fill() } else null), page)
         val f = order.format
         val (from, to) = order.span(t); val (w, h) = if (f.picture) order.size(t) else 0 to 0
         note((if (f.picture) "$w×$h · ${order.rate(t).label} fps · " else "") + "${f.label}${if (f.video) (if (kind.hdr) " in ${kind.short}" else if (f == Format.PRORES || order.deep) " in 10-bit" else " in 8-bit") else ""} · " + length(to - from) + size(w, h, to - from) + ". Made from the original files, also while Frame is in the background.")
@@ -58,21 +55,23 @@ class DeliverPage(private val a: MainActivity) {
             addView(a.button("Export now", true) { send(true) }, LinearLayout.LayoutParams(0, a.dp(46), 1f).apply { setMargins(a.dp(3), a.dp(8), a.dp(3), 0) })
             addView(a.button("Add to the queue") { send(false) }, LinearLayout.LayoutParams(0, a.dp(46), 1f).apply { setMargins(a.dp(3), a.dp(8), a.dp(3), 0) })
         })
-        a.section("Kind of file", page)
-        a.options(Format.entries.filter { t.width > 0 || !it.picture }.map { f -> Triple(f.label, order.format == f) { set { it.copy(format = f, mbps = 0) } } }, page, 3)
-        note(f.says + if (f == Format.AV1 && !app.frame.media.chipMakesAv1(1920, 1080, false)) " This phone has none, so its processor does it." else "")
+        if (fold("Kind of file", order.format.label)) {
+            a.options(Format.entries.filter { t.width > 0 || !it.picture }.map { f -> Triple(f.label, order.format == f) { set { it.copy(format = f, mbps = 0) } } }, page, 3)
+            note(f.says + if (f == Format.AV1 && !app.frame.media.chipMakesAv1(1920, 1080, false)) " This phone has none, so its processor does it." else "")
+        }
         if (f.picture) pictures(f, kind)
-        if (lines && f.video) {
-            a.section("Subtitles", page)
+        if (lines && f.video && fold("Subtitles", listOfNotNull("in the picture".takeIf { order.burn }, "as a file".takeIf { order.asFile }).joinToString(", ").ifEmpty { "none" })) {
             a.options(listOf(Triple("In the picture", order.burn) { set { it.copy(burn = !it.burn) } }, Triple("As an .srt file", order.asFile) { set { it.copy(asFile = !it.asFile) } }), page)
         }
         part()
-        if (f.picture) {
-            a.section("Written into the picture", page)
+        if (f.picture && fold("Written into the picture", listOfNotNull("time".takeIf { order.time }, "clip name".takeIf { order.clip }, order.note.ifBlank { null }).joinToString(", ").ifEmpty { "nothing" })) {
             a.options(listOf(Triple("Time", order.time) { set { it.copy(time = !it.time) } }, Triple("Clip name", order.clip) { set { it.copy(clip = !it.clip) } }, Triple(order.note.ifBlank { "Text…" }, order.note.isNotBlank()) { a.ask("Text over the picture", order.note, true) { n -> set { it.copy(note = n) } } }), page, 3)
             if (order.time || order.clip || order.note.isNotBlank()) a.options(listOf(Triple("At the bottom", !order.top) { set { it.copy(top = false) } }, Triple("At the top", order.top) { set { it.copy(top = true) } }), page)
         }
+        a.options(listOfNotNull(Triple("Keep these settings…", false) { a.ask("Keep as", "My settings") { n -> preset = n; orders.keep(n, order.copy(fromUs = 0, toUs = Long.MAX_VALUE)); fill() } },
+            if (orders.own.any { it.first == preset }) Triple("Forget \"$preset\"", false) { orders.forget(preset); preset = ""; fill() } else null), page)
     }
+    private fun fold(n: String, now: String) = a.fold(n, now, page) { shown = null; fill() }
 
     private fun length(us: Long) = (us / 1_000_000).let { if (it >= 3600) "%d:%02d:%02d".format(it / 3600, it / 60 % 60, it % 60) else "%d:%02d".format(it / 60, it % 60) }
     private fun size(w: Int, h: Int, us: Long): String {
@@ -84,16 +83,16 @@ class DeliverPage(private val a: MainActivity) {
     }
 
     private fun pictures(f: Format, kind: Master) {
-        if (f != Format.H264) {
-            a.section("Kind of video", page)
+        if (f != Format.H264) { if (fold("Colors", kind.label)) {
             a.options(Master.entries.map { m -> Triple(m.label, kind == m) { set { it.copy(kind = m) } } }, page, 3)
             note(when (kind) {
                 Master.SDR -> if (t.color.master.hdr) "Made from the same grade, with highlights rolled off for normal screens. Nodes under \"only in SDR\" are used." else "Plays everywhere."
                 Master.HDR10 -> "Up to ${t.color.peak} nits, for HDR phones, TVs and YouTube. Set the brightness on the Look tab."
                 Master.HLG -> "For HDR phones, TVs and YouTube. Older screens show it too, a little flat."
             } + if (kind != t.color.master && kind.hdr) " The timeline is graded for ${t.color.master.label}, so look at it in ${kind.short} first: Look tab, The timeline is graded for." else "")
-        } else if (t.color.master.hdr) note("H.264 is always normal video. Highlights are rolled off for it.")
-        a.section("Size", page)
+        } } else if (t.color.master.hdr) note("H.264 is always normal video. Highlights are rolled off for it.")
+        val (sw, sh) = order.size(t)
+        if (!fold("Size and quality", "$sw×$sh, ${order.rate(t).label} fps")) return
         val full = minOf(t.width, t.height)
         a.options(listOf(0 to "Like the timeline") .plus(listOf(2160, 1440, 1080, 720).filter { it != full }.map { it to "${it}p" }).map { (s, n) -> Triple(n, order.side == s || s == 0 && order.side == full) { set { it.copy(side = s) } } }, page, 3)
         val shapes = listOf<Pair<Pair<Int, Int>?, String>>(null to "Same shape", (9 to 16) to "9:16", (4 to 5) to "4:5", (1 to 1) to "1:1", (16 to 9) to "16:9", (21 to 9) to "21:9")
@@ -113,12 +112,12 @@ class DeliverPage(private val a: MainActivity) {
                 }.setNegativeButton("Cancel", null).show()
             } else null), page)
         if (order.shape == null && t.video.any { l -> l.items.any { s -> !s.fill && a.project.of(s)?.shape?.let { (x, y) -> kotlin.math.abs(x.toDouble() * t.height / y / t.width - 1) > .002 } == true } })
-            note("Some clips have another shape than the timeline and get black bars. Choose Fill the frame on the Edit page to crop them instead.")
+            note("Some clips have another shape than the timeline and get black bars. Choose Fill the frame under Motion on the Edit page to crop them instead.")
     }
 
     private fun part() {
-        a.section("Which part", page)
         val (from, to) = order.span(t); val all = from == 0L && to == t.endUs
+        if (!fold("Which part", if (!all) "${frameTime(from, t.rate)} to ${frameTime(to, t.rate)}" else if (order.each) "a file for each clip" else "all of it")) return
         a.options(listOf(Triple("All of it", all) { set { it.copy(fromUs = 0, toUs = Long.MAX_VALUE) } }, Triple("Start here", from > 0) { val at = t.rate.floor(a.posUs); set { o -> o.copy(fromUs = at, toUs = if (o.toUs <= at) Long.MAX_VALUE else o.toUs) } },
             Triple("End here", to < t.endUs) { val at = t.rate.us(t.rate.frame(t.rate.floor(a.posUs)) + 1); set { o -> o.copy(toUs = at, fromUs = if (o.fromUs >= at) 0 else o.fromUs) } }), page, 3)
         if (!all) note("From ${frameTime(from, t.rate)} until ${frameTime(to, t.rate)}")

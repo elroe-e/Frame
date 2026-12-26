@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.1
+- All pages are rebuilt for a phone held in one hand. Nothing was taken out, but much less is on the screen at the same time.
+- The picture has nothing lying on it. Compare, scopes and full screen stand in one line below it, and everything else about the view is behind the eye.
+- Tools that are used all the time stand in one row near the thumb, with a word below each. The rest slides up when it is asked for, or opens under a heading.
+- Edit: a chosen clip shows Motion, Speed, Sound, Effects, and the timeline has the room until one of them is tapped. Everything that can be put on the timeline is behind "Add".
+- Color: five tabs instead of ten, the others are behind "More". On a phone there is one large wheel, and the other three are tapped to swap places with it. Scopes are off until they are switched on, and Frame remembers that.
+- Media: bins, search and filters each open with one tap, and a chosen clip has its tools at the bottom.
+- Composite, Audio, Deliver: settings open one group at a time.
+- The Export button is gone from the top. Exporting is on the Deliver page, and the progress shows at the top while it runs.
+- The Cut page button is hidden until that page has something on it.
+- Playback that reaches the end always stops on the very last picture, also when the phone could not keep up.
+- Projects are saved as before.
+
 ## 0.16
 - A Composite page: pictures are put together inside of one clip from tiles with wires between them, before the result goes on to the Color page. Tiles are moved, wired, switched and arranged by finger, and any of them can be looked at by itself, with its alpha.
 - Green and blue screens: a chroma key whose screen color is tapped in the picture, a clean plate that evens out a badly lit screen, inputs for what to leave out and what to keep, cleaning of the empty and the solid part, softening, and taking the screen's light off skin and hair. A luma key for bright or dark things.

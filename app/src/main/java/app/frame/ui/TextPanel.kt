@@ -152,7 +152,7 @@ class TextPanel(private val a: MainActivity, /** Text that is not a title on the
         a.section(if (c) "This look" else "This title", page)
         a.options(listOfNotNull(
             if (c) null else Triple("Use a template…", false) { templates(a) { new -> title(true) { old -> new.copy(texts = new.texts.mapIndexed { i, x -> old.texts.getOrNull(i)?.let { o -> x.written(o.words) } ?: x }) } } },
-            if (c) null else Triple("Keep as my template…", false) { a.ask("Name of the template", t.name) { n -> a.project.keepTitle(n, text ?: return@ask); a.toast("Kept. It is in the list of + Title."); a.show() } },
+            if (c) null else Triple("Keep as my template…", false) { a.ask("Name of the template", t.name) { n -> a.project.keepTitle(n, text ?: return@ask); a.toast("Kept. It is under Add, Title."); a.show() } },
             if (!c && t.texts.size > 1) Triple("Delete this text", false) { title(true) { x -> x.copy(texts = x.texts.filter { it.id != w.id }) } } else null,
         ), page)
         if (c) a.options(listOf(Triple("Usual look of subtitles", false) { words(true) { app.frame.CAPTIONS } }), page, 1)

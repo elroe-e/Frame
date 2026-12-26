@@ -186,8 +186,9 @@ class MainActivity : Activity() {
     /** What the picture shows. These only change the view: the project and exports stay as they are. */
     private var gradeOn = true
     internal var transformOn = true
-    /** Null until the person chooses: scopes make room for the picture when the clip is upright. */
-    private var scopesOn: Boolean? = null
+    private val prefs by lazy { getSharedPreferences("screen", MODE_PRIVATE) }
+    /** Scopes take room from the picture, so they show once they are asked for, and from then on. */
+    private var scopesOn = false
     private var full = false
     /** The timeline has made another kind of video since the app was opened, so there may be differences to trim. */
     internal var trims = false
@@ -195,7 +196,11 @@ class MainActivity : Activity() {
     private lateinit var sight: Sight
     private lateinit var outside: Outside
     private lateinit var guides: GuideView
-    private lateinit var viewButton: TextView
+    private lateinit var viewButton: ImageButton
+    private lateinit var scopesButton: ImageButton
+    private lateinit var compare: ImageButton
+    internal lateinit var tray: Tray
+        private set
     /** The timeline as it was when a finger began to drag a piece. */
     private var dragFrom: Timeline? = null
     /** Trimming while it plays: the edge of a piece, and the timeline with it as far as it is now. */
@@ -270,14 +275,12 @@ class MainActivity : Activity() {
     private lateinit var pageBar: LinearLayout
     private val deliver by lazy { DeliverPage(this) }
     private lateinit var mediaPage: MediaPage
-    private lateinit var addButton: View
     private lateinit var tracks: TimelineView
     private lateinit var tools: LinearLayout
     private lateinit var inspector: LinearLayout
     private lateinit var opacity: Slider
     private lateinit var clipPanel: ClipPanel
     private lateinit var cutView: TrimView
-    private lateinit var views: List<TextView>
     internal lateinit var preview: Preview
         private set
     private lateinit var viewer: Viewer
@@ -286,11 +289,8 @@ class MainActivity : Activity() {
     private lateinit var clock: TextView
     private lateinit var volume: Slider
     private lateinit var maskBar: LinearLayout
-    private lateinit var maskPage: LinearLayout
     private lateinit var maskWheel: WheelView
     private lateinit var maskSliders: List<Triple<Slider, (Layer) -> Float, (Layer) -> Boolean>>
-    private lateinit var splitButton: View
-    private lateinit var deleteButton: View
     private lateinit var status: TextView
     private lateinit var topBar: View
     private lateinit var scopeRow: View
@@ -318,6 +318,7 @@ class MainActivity : Activity() {
     private val refresh: () -> Unit = { if (!isDestroyed) projectChanged() }
 
     override fun onCreate(state: Bundle?) {
+        scopesOn = prefs.getBoolean("scopes", false)
         super.onCreate(state)
         project = Project.get(this)
         Jobs.gone = false
@@ -372,8 +373,8 @@ class MainActivity : Activity() {
     }
 
     internal fun mark(t: TextView, on: Boolean) {
-        t.background = ripple(if (on) Ui.TEXT else Ui.RAISED)
-        t.setTextColor(if (on) Ui.BG else Ui.TEXT)
+        t.background = ripple(if (on) Ui.CHOSEN else Ui.RAISED)
+        t.setTextColor(if (on) Ui.ACCENT else Ui.TEXT)
         t.isSelected = on
     }
 
@@ -385,37 +386,36 @@ class MainActivity : Activity() {
         facts = words("Color", 11f, Ui.DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         undoButton = icon(R.drawable.ic_undo, "Undo") { step { undo() } }
         redoButton = icon(R.drawable.ic_redo, "Redo") { step { redo() } }
-        val compare = icon(R.drawable.ic_compare, "Hold to see the ungraded picture") {}
+        compare = icon(R.drawable.ic_compare, "Hold to see the ungraded picture") {}
         compare.setOnTouchListener { v, e ->
             if (e.actionMasked == MotionEvent.ACTION_DOWN) comparing = true
             if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) comparing = false
             show(); v.isPressed = comparing; true
         }
-        exportButton = button("Export", true) { openPage(Page.DELIVER) }
+        // Making files is what the Deliver page is for. Up here it only says how far it is.
+        exportButton = button("") { openPage(Page.DELIVER) }.apply { textSize = 13f; setTextColor(Ui.ACCENT); contentDescription = "Export under way"; visibility = View.GONE }
         topBar = row(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(title); addView(facts)
-                setOnClickListener { if (page == Page.EDIT) timelineMenu(it) }
+                setOnClickListener { if (page == Page.EDIT) timelineMenu() }
                 layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             },
-            compare, icon(R.drawable.ic_more, "More") { menu(it) }, exportButton,
-        ).apply { setPadding(dp(12), dp(4), dp(10), dp(4)) }
+            exportButton, undoButton, redoButton, icon(R.drawable.ic_more, "More") { menu() },
+        ).apply { setPadding(dp(16), 0, dp(6), 0) }
 
         status = words("", 14f).apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(8), dp(24), dp(8)) }
         importButton = button("Import clips", true) { pickClips() }
-        switches = listOf<Pair<String, () -> Unit>>("Scopes" to { scopesOn = !scopesShown() }, "Grade" to { gradeOn = !gradeOn }, "Transform" to { transformOn = !transformOn }).map { (n, f) ->
-            words(n, 12f).apply {
-                gravity = Gravity.CENTER; setPadding(dp(11), 0, dp(11), 0); minHeight = dp(34)
+        // Only what is out of the ordinary shows over the picture. Tapping it puts it right.
+        switches = listOf<Pair<String, () -> Unit>>("Grade off" to { gradeOn = true }, "Transform off" to { transformOn = true }).map { (n, f) ->
+            words(n, 12f, Ui.ACCENT).apply {
+                gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0); background = shape(0xD0101012.toInt(), 17)
                 setOnClickListener { f(); show() }
                 layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) }
             }
         }
-        viewButton = words("View", 12f).apply {
-            gravity = Gravity.CENTER; setPadding(dp(11), 0, dp(11), 0); minHeight = dp(34)
-            setOnClickListener { sight.menu(it, line.color.master, line.color.peak) }
-            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) }
-        }
+        scopesButton = icon(R.drawable.ic_scopes, "Scopes") { scopesOn = !scopesOn; prefs.edit().putBoolean("scopes", scopesOn).apply(); show() }
+        viewButton = icon(R.drawable.ic_eye, "View") { viewMenu() }
         guides = GuideView(this)
         fullButton = icon(R.drawable.ic_full, "Full screen") { showFull(!full) }
         zoomed = words("", 12f).apply {
@@ -433,10 +433,7 @@ class MainActivity : Activity() {
             addView(shape, MATCH_PARENT, MATCH_PARENT)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeShape() }
             addView(zoomed, FrameLayout.LayoutParams(WRAP_CONTENT, dp(40), Gravity.TOP or Gravity.END).apply { setMargins(0, dp(6), dp(6), 0) })
-            views = listOf("Source" to Page.MEDIA, "Timeline" to Page.EDIT).map { (n, p) -> words(n, 12f).apply { gravity = Gravity.CENTER; setPadding(dp(11), 0, dp(11), 0); setOnClickListener { openPage(p) }; layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) } } }
-            addView(row(*views.toTypedArray()), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply { setMargins(dp(6), dp(6), 0, 0) })
-            addView(row(*switches.toTypedArray(), viewButton), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, 0, dp(6)) })
-            addView(fullButton, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END))
+            addView(row(*switches.toTypedArray()), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(8), 0, 0, dp(8)) })
             cutView = TrimView(this@MainActivity); addView(cutView, MATCH_PARENT, MATCH_PARENT)
             addView(voice.cover, MATCH_PARENT, MATCH_PARENT)
             addView(LinearLayout(this@MainActivity).apply {
@@ -446,16 +443,13 @@ class MainActivity : Activity() {
         }
         playButton = icon(R.drawable.ic_play, "Play") { setPlaying(player?.playing != true) }
         clock = words("", 12f, Ui.DIM).apply { typeface = Typeface.MONOSPACE; maxLines = 2; layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }
-        splitButton = icon(R.drawable.ic_split, "Split at the playhead") { splitHere() }
-        deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
-        val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
-            .apply { setPadding(dp(4), 0, dp(4), 0) }
+        val transport = row(playButton, clock, compare, scopesButton, viewButton, fullButton).apply { setPadding(dp(6), 0, dp(6), 0) }
         val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (s.paint?.fill?.label ?: s.title?.name ?: project[s.media]?.name ?: "") }
         track = TimelineView(this, true, ::thumb, name, object : TimelineView.Hands { override fun seek(us: Long) = seekTo(us) })
         tracks = TimelineView(this, false, ::thumb, name, hands)
         picture = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(topBar, MATCH_PARENT, dp(52))
+            addView(topBar, MATCH_PARENT, dp(48))
             addView(viewer, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(transport, MATCH_PARENT, dp(44))
             addView(track, MATCH_PARENT, dp(64))
@@ -538,11 +532,6 @@ class MainActivity : Activity() {
         )
         maskWheel = WheelView(this, "Color") { w, end -> layer(end) { it.copy(push = w) } }
         maskBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(13), dp(4), dp(13), 0) }
-        maskPage = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            maskSliders.forEach { addView(it.first, MATCH_PARENT, WRAP_CONTENT) }
-            addView(maskWheel, MATCH_PARENT, dp(190))
-        }
         panel = FrameLayout(this)
         val colorPage = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -552,9 +541,9 @@ class MainActivity : Activity() {
                 scopes[1].layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)
             }
             addView(scopeRow, LinearLayout.LayoutParams(MATCH_PARENT, dp(118)))
-            tabRow = android.widget.HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(24))
-                addView(row(*tabs.toTypedArray()).apply { tabs.forEach { it.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT, 1f) } }, WRAP_CONTENT, MATCH_PARENT) }
-            addView(tabRow, MATCH_PARENT, dp(44))
+            // Five that are used all the time, and the rest behind the last one.
+            moreTabs = words("More", 13f).apply { gravity = Gravity.CENTER; maxLines = 1; contentDescription = "More color tools"; background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, shape(-1, 0)); setOnClickListener { moreTray() } }
+            addView(row(*(MAIN_TABS.map { tabs[it] } + moreTabs).toTypedArray()).apply { setPadding(dp(4), 0, dp(4), 0); for (i in 0 until childCount) getChildAt(i).apply { setPadding(0, 0, 0, 0); layoutParams = LinearLayout.LayoutParams(0, MATCH_PARENT, 1f) } }, MATCH_PARENT, dp(46))
             grading.bar.addView(extras.wayButton, 1, LinearLayout.LayoutParams(dp(84), dp(36)).apply { marginEnd = dp(4) })
             addView(grading.bar, MATCH_PARENT, dp(40))
             addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -597,7 +586,7 @@ class MainActivity : Activity() {
             },
             extras.warpPage,
             ScrollView(this).apply { addView(extras.effectsPage) },
-            ScrollView(this).apply { addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(maskBar); addView(maskPage) }) },
+            ScrollView(this).apply { addView(maskBar) },
             ScrollView(this).apply { addView(lookPage) },
             ScrollView(this).apply { addView(steady.page) },
             ScrollView(this).apply { addView(grading.galleryPage) },
@@ -609,13 +598,15 @@ class MainActivity : Activity() {
             setBackgroundColor(Ui.BG)
             setOnApplyWindowInsetsListener { v, i ->
                 val s = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                v.setPadding(s.left, s.top, s.right, s.bottom)
+                v.setPadding(s.left, s.top, s.right, s.bottom); tray.setPadding(s.left, s.top, s.right, s.bottom)
                 WindowInsets.CONSUMED
             }
             orientation = LinearLayout.VERTICAL
             addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)); addView(pageBar, MATCH_PARENT, dp(50))
         }
-        setContentView(root)
+        pageBar.getChildAt(Page.CUT.ordinal).visibility = View.GONE // until there is something on it
+        tray = Tray(this)
+        setContentView(FrameLayout(this).apply { addView(root, MATCH_PARENT, MATCH_PARENT); addView(tray, MATCH_PARENT, MATCH_PARENT) })
         openTab(WHEELS)
         openPage(page)
     }
@@ -625,7 +616,7 @@ class MainActivity : Activity() {
     internal fun pickWhite(on: Boolean) { grading.settle(); reading = false; warping = false; forWhite = on; shape.picking = on; shape.asks = "Tap something white or grey"; show() }
     private var forWhite = false
     private lateinit var tabPages: List<View>
-    private lateinit var tabRow: android.widget.HorizontalScrollView
+    private lateinit var moreTabs: TextView
     private val extras by lazy { Tools(this) }
     /** The next tap on the picture finds a color for the warper. */
     internal var warping = false
@@ -656,8 +647,8 @@ class MainActivity : Activity() {
     }.apply {
         orientation = LinearLayout.VERTICAL
         addView(tracks, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        tools = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
-        addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(tools, WRAP_CONTENT, MATCH_PARENT) }, MATCH_PARENT, dp(48))
+        tools = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, dp(4), 0) }
+        addView(tools, MATCH_PARENT, dp(52))
         inspector = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
         clipPanel = ClipPanel(this@MainActivity, inspector)
         addView(clipPanel.root, MATCH_PARENT, WRAP_CONTENT)
@@ -677,53 +668,85 @@ class MainActivity : Activity() {
         val all = line.items.filter { it.id in chosen }
         val linked = all.any { s -> s.link != null && line.items.count { it.link == s.link } > 1 }
         jog?.let { return jogTools(it) }
-        val inner = one?.line; val up = project.document.timeline.nest
-        val key = listOf(one?.media, one?.paint, up, trimming, snapping, linking, rippling, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty())
+        val up = project.document.timeline.nest; val parts = clipPanel.parts(); val any = line.items.isNotEmpty()
+        val key = listOf(one?.media, one?.paint, up, trimming, any, chosen, linked, all.all { it.on }, one?.blend, one?.fill, a.isEmpty(), v.isEmpty(), parts, clipPanel.part)
         if (key == toolsShown) return
         toolsShown = key
         tools.removeAllViews()
-        if (up) tool("‹ Back to ${parent()?.first?.name ?: "the timeline"}", true) { leaveInside() }
-        if (inner != null) { tool("Open") { openInside(one) }; tool("Take apart") { takeApart(one) } }
-        tool("Snap", snapping) { snapping = !snapping; show() }
-        tool("Linked", linking) { linking = !linking; show() }
-        tool("Close gaps", rippling) { rippling = !rippling; show() }
-        tool("Dragging: ${trimming.label}", if (trimming == Trimming.TRIM) null else true) { chooseTrimming() }
-        if (all.isNotEmpty()) {
-            tool("Start here") { cutEdge(true) }
-            tool("End here") { cutEdge(false) }
-            if ((one ?: a.singleOrNull()?.takeIf { v.isEmpty() })?.let { it.paint == null && !it.adjusts && !it.titled } == true) tool("Trim while playing") { startJog() }
-            tool("Make compound") { compound() }
-            tool(if (one?.comp != null) "Composite ✓" else "Make composite") { composite() }
-            tool("Lift") { edit { lift(chosen) } }
-            tool("Duplicate") { edit { duplicate(chosen) } }
-            if (v.size <= 1) { tool("Earlier") { edit { swap(all[0].id, -1) } }; tool("Later") { edit { swap(all[0].id, 1) } } }
-            if (linked) tool("Unlink") { edit { link(chosen, false) } } else if (all.size > 1) tool("Link") { edit { link(chosen, true) } }
-            tool(if (all.all { it.on }) "Turn off" else "Turn on") { val on = !all.all { it.on }; edit { map { if (it.id in chosen) it.copy(on = on) else it } } }
+        if (up) step(R.drawable.ic_back, "Back", "Back to ${parent()?.first?.name ?: "the timeline"}") { leaveInside() }
+        step(R.drawable.ic_add, "Add") { addTray() }
+        step(R.drawable.ic_split, "Split", "Split at the playhead", able = any) { splitHere() }
+        if (all.isEmpty()) {
+            step(R.drawable.ic_flag, "Marker", able = any) { addMarker() }
+            step(R.drawable.ic_options, "Options", on = trimming != Trimming.TRIM) { optionsTray() }
+        } else {
+            step(R.drawable.ic_delete, "Delete", "Delete this piece") { deleteHere() }
+            for (p in parts) if (p != ClipPanel.Part.PASS) step(p.icon, p.label, on = clipPanel.part == p) { clipPanel.part = if (clipPanel.part == p) ClipPanel.Part.NONE else p; show() }
+            step(R.drawable.ic_more, "More", "More for this clip", on = trimming != Trimming.TRIM || clipPanel.part == ClipPanel.Part.PASS) { clipTray(one, all, linked) }
         }
-        tool("+ Title") { TextPanel.templates(this) { t -> lay(Segment(newId(), Made.TITLE, nodes = listOf(Node("1")), title = t)) } }
-        tool("+ Transition") { addPass() }
-        tool("+ Subtitle") { addSubtitle() }
-        tool("Subtitle files…") { subtitleFiles() }
-        tool("+ Adjustment") { lay(Segment(newId(), Made.ADJUST, nodes = listOf(Node("1")))) }
-        tool("+ Color") { lay(Segment(newId(), Made.PAINT, nodes = listOf(Node("1")), paint = app.frame.Paint())) }
-        tool("Marker") { addMarker() }
-        tool("+ Video track") { edit { addLane(Kind.VIDEO) } }
-        tool("+ Audio track") { edit { addLane(Kind.AUDIO) } }
-        if (one != null && !one.made) tool("Grade all like this") { gradeAll(one) }
         inspector.removeAllViews()
         one?.paint?.let { fillPaint(one, it) }
         if (one?.adjusts == true) inspector.addView(words("Its grade works on everything below it. Set it up on the Color page.", 12f, Ui.DIM).apply { setPadding(dp(8), dp(6), dp(8), dp(4)) })
-        if (a.isNotEmpty()) inspector.addView(volume, MATCH_PARENT, WRAP_CONTENT)
+        // The volume stands with the rest of the sound, and how the picture lies over others with its motion.
+        volume.leave(); opacity.leave(); clipPanel.soundTop.removeAllViews(); clipPanel.motionTop.removeAllViews()
+        val single = clipPanel.piece != null
+        if (a.isNotEmpty()) (if (single) clipPanel.soundTop else inspector).addView(volume, MATCH_PARENT, WRAP_CONTENT)
         if (v.isNotEmpty()) {
-            inspector.addView(opacity, MATCH_PARENT, WRAP_CONTENT)
+            if (!single) inspector.addView(opacity, MATCH_PARENT, WRAP_CONTENT)
             options(listOfNotNull(
                 Triple("Blend: ${one?.blend?.label ?: "…"}", false) {
                     val ids = v.map { it.id }
                     AlertDialog.Builder(this).setTitle("Blend with the tracks below").setSingleChoiceItems(Blend.entries.map { it.label }.toTypedArray(), one?.blend?.ordinal ?: -1) { d, i -> edit { map { if (it.id in ids) it.copy(blend = Blend.entries[i]) else it } }; d.dismiss() }.setNegativeButton("Cancel", null).show().let { }
                 },
                 if (v.all { it.adjusts || it.paint != null || it.titled }) null else Triple("Fill the frame", v.all { it.fill }) { val on = !v.all { it.fill }; val ids = v.map { it.id }; edit { map { if (it.id in ids) it.copy(fill = on) else it } } },
-            ), inspector)
+            ), if (single) clipPanel.motionTop else inspector)
         }
+    }
+    private fun View.leave() { (parent as? ViewGroup)?.removeView(this) }
+
+    /** A tool under the tracks: a picture with a word below it. */
+    internal fun step(icon: Int, label: String, name: String = label, on: Boolean = false, able: Boolean = true, to: LinearLayout = tools, f: () -> Unit) = to.addView(LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, null)
+        addView(android.widget.ImageView(context).apply { setImageResource(icon); setColorFilter(if (on) Ui.ACCENT else Ui.TEXT) }, dp(21), dp(21))
+        addView(words(label, 11f, if (on) Ui.ACCENT else Ui.DIM).apply { maxLines = 1; setPadding(0, dp(2), 0, 0) }, WRAP_CONTENT, WRAP_CONTENT)
+        contentDescription = name; tooltipText = name; isSelected = on; isEnabled = able; alpha = if (able) 1f else .35f
+        setOnClickListener { f() }
+    }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+
+    private fun addTray() = tray.show("Add at the playhead",
+        Tray.Group("", listOf(
+            Tray.Item("Clips…", name = "Import clips") { pickClips() },
+            Tray.Item("Title") { TextPanel.templates(this) { t -> lay(Segment(newId(), Made.TITLE, nodes = listOf(Node("1")), title = t)) } },
+            Tray.Item("Transition") { addPass() },
+            Tray.Item("Subtitle") { addSubtitle() },
+            Tray.Item("Adjustment") { lay(Segment(newId(), Made.ADJUST, nodes = listOf(Node("1")))) },
+            Tray.Item("Plain color") { lay(Segment(newId(), Made.PAINT, nodes = listOf(Node("1")), paint = app.frame.Paint())) },
+            Tray.Item("Video track") { edit { addLane(Kind.VIDEO) } },
+            Tray.Item("Audio track") { edit { addLane(Kind.AUDIO) } },
+            Tray.Item("Marker") { addMarker() },
+            Tray.Item("Subtitle files…") { subtitleFiles() })))
+
+    private fun trims() = Tray.Group("Dragging a clip", Trimming.entries.map { t -> Tray.Item(t.label, trimming == t) { setTrimming(t) } })
+    private fun habits() = Tray.Group("While editing", listOf(Tray.Item("Snap", snapping) { snapping = !snapping; show() }, Tray.Item("Linked", linking) { linking = !linking; show() }, Tray.Item("Close gaps", rippling) { rippling = !rippling; show() }))
+    private fun optionsTray() = tray.show("Options", habits(), trims())
+
+    /** What is done to a clip less often than what stands in the row. */
+    private fun clipTray(one: Segment?, all: List<Segment>, linked: Boolean) {
+        val a = sounds(); val v = pictures(); val alone = one ?: a.singleOrNull()?.takeIf { v.isEmpty() }
+        tray.show(if (all.size > 2 || alone == null) "The chosen clips" else "This clip",
+            Tray.Group("Cut", listOfNotNull(Tray.Item("Start here") { cutEdge(true) }, Tray.Item("End here") { cutEdge(false) },
+                if (alone?.let { it.paint == null && !it.adjusts && !it.titled } == true) Tray.Item("Trim while playing") { startJog() } else null,
+                if (ClipPanel.Part.PASS in clipPanel.parts()) Tray.Item("Transitions") { clipPanel.part = ClipPanel.Part.PASS; show() } else null)),
+            Tray.Group("Arrange", listOfNotNull(
+                if (v.size <= 1) Tray.Item("Earlier") { edit { swap(all[0].id, -1) } } else null, if (v.size <= 1) Tray.Item("Later") { edit { swap(all[0].id, 1) } } else null,
+                Tray.Item("Duplicate") { edit { duplicate(chosen) } }, Tray.Item("Lift") { edit { lift(chosen) } },
+                if (linked) Tray.Item("Unlink") { edit { link(chosen, false) } } else if (all.size > 1) Tray.Item("Link") { edit { link(chosen, true) } } else null,
+                Tray.Item(if (all.all { it.on }) "Turn off" else "Turn on") { val on = !all.all { it.on }; edit { map { if (it.id in chosen) it.copy(on = on) else it } } })),
+            Tray.Group("Put together", listOfNotNull(
+                if (one?.line != null) Tray.Item("Open") { openInside(one) } else null, if (one?.line != null) Tray.Item("Take apart") { takeApart(one) } else null,
+                Tray.Item("Make compound") { compound() }, Tray.Item(if (one?.comp != null) "Open composite" else "Make composite") { composite() },
+                if (one != null && !one.made) Tray.Item("Grade all like this") { gradeAll(one) } else null)),
+            trims(), habits())
     }
 
     private fun fillPaint(s: Segment, p: app.frame.Paint) {
@@ -748,6 +771,8 @@ class MainActivity : Activity() {
         edit { lay(s, from, to) }
         if (line[s.id] == null) return
         chosen = setOf(s.id)
+        // What was just made is what is set up next.
+        clipPanel.part = if (s.titled) ClipPanel.Part.TEXT else if (s.paint != null) ClipPanel.Part.CLIP else clipPanel.part
         // Text that is still on its way in cannot be seen.
         val see = from + (s.title?.come?.lengthUs ?: 0).coerceAtMost((to - from) / 2)
         if (posUs !in from until to || s.title != null && posUs < see) seekTo(line.rate.snap(see))
@@ -761,7 +786,7 @@ class MainActivity : Activity() {
         val at = line.rate.floor(posUs); var id = ""
         edit { app.frame.text.Subtitles.put(this, at, "Subtitle").let { (t, i) -> id = i; t } }
         if (line[id] == null) return
-        chosen = setOf(id); show(); clipPanel.text.write()
+        chosen = setOf(id); clipPanel.part = ClipPanel.Part.TEXT; show(); clipPanel.text.write()
     }
 
     private fun subtitleFiles() {
@@ -994,11 +1019,9 @@ class MainActivity : Activity() {
     /** A piece with its partners, unless linking is off. */
     internal fun group(id: String, t: Timeline = line) = if (linking) t.linked(setOf(id)) else setOf(id)
 
-    private fun chooseTrimming() {
-        AlertDialog.Builder(this).setTitle("What dragging does").setSingleChoiceItems(Trimming.entries.map { it.says }.toTypedArray(), trimming.ordinal) { d, i ->
-            trimming = Trimming.entries[i]; tracks.whole = trimming == Trimming.SLIP || trimming == Trimming.SLIDE; d.dismiss(); show()
-            if (tracks.whole && chosen.isEmpty()) toast("Tap a clip first, then drag it.")
-        }.setNegativeButton("Cancel", null).show()
+    private fun setTrimming(t: Trimming) {
+        trimming = t; tracks.whole = t == Trimming.SLIP || t == Trimming.SLIDE; show()
+        if (t != Trimming.TRIM) toast(t.says)
     }
     private val fileLength: (Segment) -> Long = { s -> project.of(s)?.info?.durationUs ?: s.toUs }
     /** Whether a piece plays together with others, such as its sound. */
@@ -1079,25 +1102,25 @@ class MainActivity : Activity() {
             .setNegativeButton("Go there") { _, _ -> seekTo(m.us) }.show()
     }
 
-    private fun timelineMenu(at: View) = PopupMenu(this, at).apply {
+    private fun timelineMenu() {
         val d = project.document
-        fun item(s: String, checked: Boolean? = null, f: () -> Unit) = menu.add(s).apply { if (checked != null) { isCheckable = true; isChecked = checked } }.setOnMenuItemClickListener { f(); true }
         val all = d.timelines.filter { !it.nest }
         fun change(f: (Document) -> Document) { endJog(false); trail.clear(); setPlaying(false); chosen = emptySet(); posUs = 0; project.change(f); projectChanged(); seekTo(0) }
-        if (all.size > 1 || d.timeline.nest) for (t in all) item(t.name, t.id == d.open) { change { it.copy(open = t.id) } }
-        item("Size and frame rate…") { settings() }
-        item("Rename…") { ask("Rename timeline", d.timeline.name) { n -> project.change { it.withTimeline(it.timeline.copy(name = n)) } } }
         fun added(t: Timeline) = change { it.copy(timelines = it.timelines + t, open = t.id) }
         val others = all.filter { it.id != d.open && it.endUs > 0 && !d.holds(it.id, d.open) }
-        if (others.isNotEmpty()) item("Put another timeline in here…") { AlertDialog.Builder(this@MainActivity).setTitle("Show as a clip at the playhead").setItems(others.map { it.name }.toTypedArray()) { _, i -> act { it.nested(others[i].id, posUs) } }.setNegativeButton("Cancel", null).show() }
-        item("New timeline…") { ask("New timeline", "Timeline ${all.size + 1}") { n -> added(Timeline.empty(newId(), n)) } }
-        item("Duplicate timeline") { added(d.timeline.copy(id = newId(), name = "${d.timeline.name} copy", nest = false)) }
-        if (all.size > 1 && !d.timeline.nest) item("Delete timeline") {
-            val used = d.timelines.firstOrNull { t -> t.items.any { it.line == d.open } }
-            if (used != null) toast("\"${used.name}\" shows this timeline as a clip. Delete that clip first.")
-            else change { x -> x.copy(timelines = x.timelines.filter { it.id != x.open }, open = all.first { it.id != x.open }.id) }
-        }
-        show()
+        tray.show("${line.name}  ·  ${if (line.width > 0) "${line.width}×${line.height}, ${line.rate.label} fps" else "no size yet"}",
+            Tray.Group("", if (all.size > 1 || d.timeline.nest) all.map { t -> Tray.Item(t.name, t.id == d.open) { change { it.copy(open = t.id) } } } else emptyList()),
+            Tray.Group("This timeline", listOfNotNull(
+                Tray.Item("Size, frame rate…") { settings() },
+                Tray.Item("Rename…") { ask("Rename timeline", d.timeline.name) { n -> project.change { it.withTimeline(it.timeline.copy(name = n)) } } },
+                Tray.Item("Duplicate timeline") { added(d.timeline.copy(id = newId(), name = "${d.timeline.name} copy", nest = false)) },
+                if (all.size > 1 && !d.timeline.nest) Tray.Item("Delete timeline") {
+                    val used = d.timelines.firstOrNull { t -> t.items.any { it.line == d.open } }
+                    if (used != null) toast("\"${used.name}\" shows this timeline as a clip. Delete that clip first.")
+                    else change { x -> x.copy(timelines = x.timelines.filter { it.id != x.open }, open = all.first { it.id != x.open }.id) }
+                } else null)),
+            Tray.Group("Another one", listOfNotNull(Tray.Item("New timeline…") { ask("New timeline", "Timeline ${all.size + 1}") { n -> added(Timeline.empty(newId(), n)) } },
+                if (others.isNotEmpty()) Tray.Item("Put one in here…", name = "Put another timeline in here") { AlertDialog.Builder(this).setTitle("Show as a clip at the playhead").setItems(others.map { it.name }.toTypedArray()) { _, i -> act { it.nested(others[i].id, posUs) } }.setNegativeButton("Cancel", null).show() } else null)))
     }
 
     internal fun ask(title: String, start: String, empty: Boolean = false, done: (String) -> Unit) {
@@ -1150,7 +1173,7 @@ class MainActivity : Activity() {
     }
 
     private fun upright() = viewSize().let { it.second > it.first }
-    private fun scopesShown() = scopesOn ?: !upright()
+    private fun scopesShown() = scopesOn
 
     private fun showFull(on: Boolean) {
         if (on == full) return
@@ -1172,21 +1195,24 @@ class MainActivity : Activity() {
     private fun arrange(wide: Boolean = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
         val color = page == Page.COLOR
         val roomy = color && !scopesShown()
-        val key = listOf(wide, page, roomy, full, upright(), sight.large)
+        val (pw, ph) = viewSize(); val screen = resources.displayMetrics
+        val key = listOf(wide, page, roomy, full, pw to ph, sight.large, clipPanel.part != ClipPanel.Part.NONE, screen.widthPixels, screen.heightPixels)
         if (key == arranged) return
         arranged = key
         fun View.shown(on: Boolean) { visibility = if (on) View.VISIBLE else View.GONE }
         body.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        val share = if (wide) 1.15f else if (page == Page.EDIT) (if (upright()) 1f else .8f) else if (roomy) 2f else if (upright()) 1.25f else .92f
-        picture.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, share) else LinearLayout.LayoutParams(MATCH_PARENT, 0, share)
+        // The picture takes what it can fill and no more, so that nothing is lost to black bars. Upright ones get a share of the height.
+        val most = when (page) { Page.COLOR -> if (roomy) .46f else .32f; Page.EDIT -> if (clipPanel.part != ClipPanel.Part.NONE) .34f else .42f; Page.MEDIA -> .34f; Page.COMP -> .3f; else -> .27f }
+        val high = minOf(screen.widthPixels.toFloat() * ph / maxOf(1, pw), screen.heightPixels * most).toInt()
+        picture.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, 1.15f) else if (full) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        viewer.layoutParams = if (wide || full) LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f) else LinearLayout.LayoutParams(MATCH_PARENT, high)
         controls.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH_PARENT, 1f) else LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
         // Little height to spare in landscape, so the page names go without their icons there.
         pageBar.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(if (wide) 32 else 50))
         for (i in Page.entries.indices) (pageBar.getChildAt(i) as LinearLayout).getChildAt(0).shown(!wide)
         topBar.shown(!full); controls.shown(!full); pageBar.shown(!full)
-        track.shown(!full && page != Page.MEDIA && page != Page.EDIT)
-        for (v in listOf(splitButton, deleteButton, addButton)) v.shown(page != Page.MEDIA)
-        track.layoutParams = track.layoutParams.apply { height = dp(if (roomy) 48 else 64) }
+        track.shown(!full && page != Page.MEDIA && page != Page.EDIT && page != Page.DELIVER)
+        track.layoutParams = track.layoutParams.apply { height = dp(48) }
         scopeRow.shown(!roomy)
         scopeRow.layoutParams = scopeRow.layoutParams.apply { height = dp(if (sight.large && !wide) 236 else if (sight.large) 170 else 118) }
         fullButton.setImageResource(if (full) R.drawable.ic_unfull else R.drawable.ic_full)
@@ -1194,24 +1220,20 @@ class MainActivity : Activity() {
     }
 
     private fun showSwitches() {
-        val any = line.items.isNotEmpty()
-        for ((v, p) in views.zip(listOf(Page.MEDIA, Page.EDIT))) { v.visibility = if (!full && (page == Page.MEDIA || page == Page.EDIT)) View.VISIBLE else View.GONE; v.background = shape(if (page == p) Ui.TEXT else 0xB02A2A30.toInt(), 17); v.setTextColor(if (page == p) Ui.BG else Ui.TEXT) }
-        fullButton.visibility = if (any) View.VISIBLE else View.GONE
-        for ((v, on, there) in listOf(Triple(switches[0], scopesShown(), page == Page.COLOR && !full), Triple(switches[1], gradeOn, page == Page.COLOR || page == Page.COMP || full), Triple(switches[2], transformOn, page == Page.COLOR || page == Page.COMP || full))) {
-            v.visibility = if (any && there) View.VISIBLE else View.GONE
-            v.isSelected = on
-            v.background = shape(if (on) 0xB02A2A30.toInt() else 0xB0101012.toInt(), 17)
-            v.setTextColor(if (on) Ui.TEXT else Ui.DIM)
-            v.paintFlags = if (on) v.paintFlags and Paint.STRIKE_THRU_TEXT_FLAG.inv() else v.paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-            v.contentDescription = "${v.text} ${if (on) "on" else "off"}"
-        }
+        val any = line.items.isNotEmpty(); val judging = page == Page.COLOR || page == Page.COMP || full
+        fun View.shown(on: Boolean) { visibility = if (on) View.VISIBLE else View.GONE }
+        fullButton.shown(any); compare.shown(any && judging && !full); viewButton.shown(any && judging); scopesButton.shown(any && page == Page.COLOR && !full)
+        switches[0].shown(any && judging && !gradeOn); switches[1].shown(any && judging && !transformOn)
+        scopesButton.setColorFilter(if (scopesShown()) Ui.ACCENT else Ui.TEXT); scopesButton.contentDescription = "Scopes ${if (scopesShown()) "on" else "off"}"
+        viewButton.setColorFilter(if (sight.any) Ui.ACCENT else Ui.TEXT)
     }
+
+    private fun viewMenu() = tray.show("What the picture shows", listOf(Tray.Group("", listOf(
+        Tray.Item("Grade", gradeOn) { gradeOn = !gradeOn; show() }, Tray.Item("Color transform", transformOn) { transformOn = !transformOn; show() }))) + if (page == Page.COLOR || full) sight.groups(line.color.master, line.color.peak) else emptyList())
 
     /** Passes on what the person wants to see besides the picture. */
     private fun showSight() {
         val c = line.color; val working = line.items.isNotEmpty() && (page == Page.COLOR || full)
-        viewButton.visibility = if (working) View.VISIBLE else View.GONE
-        viewButton.background = shape(0xB02A2A30.toInt(), 17); viewButton.setTextColor(if (sight.any) Ui.ACCENT else Ui.TEXT)
         preview.master = c.master
         val hdr = c.master.hdr && preview.canHdr && preview.compare == null
         preview.watch = if (working) sight.watch(c.master, c.peak, hdr) else app.frame.gl.Watch()
@@ -1221,6 +1243,8 @@ class MainActivity : Activity() {
         preview.meters = if (page == Page.COLOR && !full && scopesShown()) List(2, sight::meter) else emptyList()
         outside.wanted = sight.outside
     }
+
+    private fun moreTray() = tray.show("More color tools", Tray.Group("", tabs.indices.filter { it !in MAIN_TABS }.map { i -> Tray.Item(tabs[i].text.toString(), i == tab) { openTab(i) } }))
 
     internal fun openTab(i: Int) {
         tab = i
@@ -1232,11 +1256,24 @@ class MainActivity : Activity() {
         tabPages.forEachIndexed { k, p -> p.visibility = if (k == i) View.VISIBLE else View.GONE }
         grading.bar.visibility = if (i < LOOK) View.VISIBLE else View.GONE
         shape.picking = false; reading = false; warping = false
-        tabs[i].let { t -> tabRow.post { tabRow.smoothScrollTo((t.left + t.right - tabRow.width) / 2, 0) } }
+        val rest = i !in MAIN_TABS
+        moreTabs.text = if (rest) "${tabs[i].text} ▾" else "More ▾"; moreTabs.setTextColor(if (rest) Ui.ACCENT else Ui.DIM); moreTabs.typeface = if (rest) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         show()
     }
 
     internal fun section(s: String, to: LinearLayout = lookPage) = to.addView(words(s, 12f, Ui.DIM).apply { setPadding(0, dp(10), 0, dp(6)) })
+
+    /** Which parts of the pages are open. */
+    private val unfolded = hashSetOf("Area", "Correction")
+    /** A heading that opens and closes what is below it, with [now] saying how it is set. Says whether it is open, and [again] has the page filled anew. */
+    internal fun fold(s: String, now: String, to: LinearLayout, again: () -> Unit): Boolean {
+        val open = s in unfolded
+        to.addView(row(words(s, 14f).apply { layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT) }, words(if (open) "" else now, 13f, Ui.DIM).apply { gravity = Gravity.END; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(12), 0, dp(10), 0); layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f) }, words(if (open) "▴" else "▾", 14f, Ui.DIM)).apply {
+            setPadding(dp(4), 0, dp(6), 0); contentDescription = s; stateDescription = if (open) "open" else "closed"; background = RippleDrawable(ColorStateList.valueOf(Ui.LINE), null, shape(-1))
+            setOnClickListener { if (!unfolded.remove(s)) unfolded += s; again(); show() }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(46)).apply { topMargin = dp(2) })
+        return open
+    }
 
     internal fun options(items: List<Triple<String, Boolean, () -> Unit>>, to: LinearLayout = lookPage, across: Int = 2) = items.chunked(across).forEach { pair ->
         to.addView(LinearLayout(this).apply {
@@ -1287,31 +1324,32 @@ class MainActivity : Activity() {
             ))
             lookPage.addView(lutMix.also { (it.parent as? ViewGroup)?.removeView(it) }, MATCH_PARENT, WRAP_CONTENT)
         }
-        section("The whole timeline")
-        wide("Nodes work in ${line.color.working?.label ?: "each clip's own colors"}  ▾") {
-            val all = listOf<Log?>(null) + (Log.choices - Log.REC709)
-            AlertDialog.Builder(this).setTitle("Nodes work in").setSingleChoiceItems(all.map { it?.label ?: "Each clip's own colors, no conversion" }.toTypedArray(), all.indexOf(line.color.working)) { d, i ->
-                // Without management the nodes do every conversion themselves.
-                val w = all[i]; apply(line.copy(color = line.color.copy(working = w, output = if (w == null) Output(Look.LOG) else if (line.color.working == null) Output() else line.color.output)), true); d.dismiss()
-            }.setNegativeButton("Cancel", null).show()
+        if (fold("The whole timeline", name(line.color.output), lookPage) { lookShown = null }) {
+            wide("Nodes work in ${line.color.working?.label ?: "each clip's own colors"}  ▾") {
+                val all = listOf<Log?>(null) + (Log.choices - Log.REC709)
+                AlertDialog.Builder(this).setTitle("Nodes work in").setSingleChoiceItems(all.map { it?.label ?: "Each clip's own colors, no conversion" }.toTypedArray(), all.indexOf(line.color.working)) { d, i ->
+                    // Without management the nodes do every conversion themselves.
+                    val w = all[i]; apply(line.copy(color = line.color.copy(working = w, output = if (w == null) Output(Look.LOG) else if (line.color.working == null) Output() else line.color.output)), true); d.dismiss()
+                }.setNegativeButton("Cancel", null).show()
+            }
+            wide("Usual transform: to ${name(line.color.output)}  ▾") {
+                val all = listOf(Output(), Output(Look.REC709), Output(Look.FILMIC), Output(Look.LOG)) + luts.map { Output(Look.LUT, it) }
+                AlertDialog.Builder(this).setTitle("Usual color space transform to").setSingleChoiceItems(all.map(::name).toTypedArray(), all.indexOfFirst { (if (line.color.output.on) it.look == line.color.output.look else it.look == Look.LOG) && it.lut == line.color.output.lut }) { d, i -> apply(line.copy(color = line.color.copy(output = all[i])), true); d.dismiss() }.setNegativeButton("Cancel", null).show()
+            }
+            note("Every clip is converted to the space the nodes work in. Changing it changes what existing grades look like.")
         }
-        wide("Usual transform: to ${name(line.color.output)}  ▾") {
-            val all = listOf(Output(), Output(Look.REC709), Output(Look.FILMIC), Output(Look.LOG)) + luts.map { Output(Look.LUT, it) }
-            AlertDialog.Builder(this).setTitle("Usual color space transform to").setSingleChoiceItems(all.map(::name).toTypedArray(), all.indexOfFirst { (if (line.color.output.on) it.look == line.color.output.look else it.look == Look.LOG) && it.lut == line.color.output.lut }) { d, i -> apply(line.copy(color = line.color.copy(output = all[i])), true); d.dismiss() }.setNegativeButton("Cancel", null).show()
+        if (fold("Graded for", line.color.master.label, lookPage) { lookShown = null }) {
+            fun make(m: Master, peak: Int = line.color.peak) = Triple(m.label, line.color.master == m) { trims = true; apply(line.copy(color = line.color.copy(master = m, peak = peak)), true) }
+            options(Master.entries.map { make(it) }, across = 3)
+            if (line.color.master == Master.HDR10) { note("Brightest highlights"); options(Hdr.PEAKS.map { p -> Triple("$p nits", line.color.peak == p) { apply(line.copy(color = line.color.copy(peak = p)), true) } }, across = 4) }
+            if (line.color.master.hdr) {
+                note((if (preview.canHdr) "" else "This screen cannot show HDR to Frame, so the picture is shown as normal video. The scopes and exports are HDR.\n") + "Highlights of log and HDR clips go up to the peak. Normal video, LUTs and pictures without a transform are laid in with their white at 203 nits.")
+                note("The same grade makes normal video too. For differences, choose \"This clip, only in ${line.color.master.short}\" on the Nodes tab.")
+            }
         }
-        note("Every clip is converted to the space the nodes work in. Changing it changes what existing grades look like.")
-        section("The timeline is graded for")
-        fun make(m: Master, peak: Int = line.color.peak) = Triple(m.label, line.color.master == m) { trims = true; apply(line.copy(color = line.color.copy(master = m, peak = peak)), true) }
-        options(Master.entries.map { make(it) }, across = 3)
-        if (line.color.master == Master.HDR10) { note("Brightest highlights"); options(Hdr.PEAKS.map { p -> Triple("$p nits", line.color.peak == p) { apply(line.copy(color = line.color.copy(peak = p)), true) } }, across = 4) }
-        if (line.color.master.hdr) {
-            note((if (preview.canHdr) "" else "This screen cannot show HDR to Frame, so the picture is shown as normal video. The scopes and exports are HDR.\n") + "Highlights of log and HDR clips go up to the peak. Normal video, LUTs and pictures without a transform are laid in with their white at 203 nits.")
-            note("The same grade makes normal video too. For differences, choose \"This clip, only in ${line.color.master.short}\" on the Nodes tab.")
-        }
-        if (m != null && !m.made) {
-            section("Levels")
+        if (m != null && !m.made && fold("Levels", m.levels.label, lookPage) { lookShown = null })
             options(Levels.entries.map { l -> Triple(l.label, m.levels == l) { describe(m) { it.copy(levels = l) } } })
-            section("What the camera recorded")
+        if (m != null && !m.made && fold("What the camera recorded", tagsOf[m.id]?.take(28) ?: "", lookPage) { lookShown = null }) {
             options(listOf(Triple(if (reading && shape.picking) "Tap the picture…" else "Read a color", reading && shape.picking) {
                 reading = !(reading && shape.picking); shape.picking = reading; forWhite = false; warping = false; shape.asks = "Tap the picture to read the camera's own values"; if (reading) readTags(m); show() }), across = 1)
             readout?.let { lookPage.addView(words(it, 14f).apply { setPadding(dp(3), dp(6), 0, 0) }) }
@@ -1372,11 +1410,9 @@ class MainActivity : Activity() {
         if (page == Page.COMP) return
         if (l0(g)?.shape != Shape.SUBJECT) shape.drawing = 0
         val l = g.layers.getOrNull(layerAt)
-        maskPage.visibility = if (l == null) View.GONE else View.VISIBLE
         if (l != null) {
-            maskSliders.forEach { (s, get, on) -> s.visibility = if (on(l)) View.VISIBLE else View.GONE; if (s.value != get(l)) s.value = get(l) }
+            maskSliders.forEach { (s, get, _) -> if (s.value != get(l)) s.value = get(l) }
             if (maskWheel.value != l.push) maskWheel.value = l.push
-            maskWheel.visibility = if (l.spot == 0) View.VISIBLE else View.GONE
         }
         mark(whiteButton, shape.picking && forWhite)
         shape.layer = if (page == Page.COLOR && tab == MASKS && !comparing && gradeOn && !full && preview.compare == null) l else null
@@ -1387,36 +1423,45 @@ class MainActivity : Activity() {
         if (key == maskShown) return
         maskShown = key
         maskBar.removeAllViews()
+        fun put(which: List<Int>) { if (l != null) for (i in which) maskSliders[i].let { (v, _, on) -> if (on(l)) maskBar.addView(v, MATCH_PARENT, WRAP_CONTENT) } }
         options(g.layers.indices.map { i -> Triple(g.layers[i].let { x -> if (x.spot == 0) "${i + 1}" else "${maskOf(g, x) + 1} ${if (x.spot > 0) "fill" else "cut"}" }, i == layerAt) { layerAt = i; show() } } +
             (if (g.layers.size < Layer.MAX) listOf(Triple("+ Mask", false) { layerAt = g.layers.size; change(g.copy(layers = g.layers + Layer()), true) }) else emptyList()), maskBar, 5)
         if (l == null) {
             maskBar.addView(words("A mask limits a correction to one color, one area, or both. Add one to start.", 13f, Ui.DIM).apply { setPadding(dp(3), dp(10), dp(3), 0) })
             return
         }
-        if (l.spot != 0) return fillSpot(g, l)
+        if (l.spot != 0) { fillSpot(g, l); return put(maskSliders.indices.toList()) }
         // Tapping and tracking come first, so that nothing has to be scrolled to while working on a subject.
         val own = seg?.made != true
         if (!own) {} else if (l.shape == Shape.SUBJECT) { section("Subject", maskBar); subjects.fill(maskBar); if (subjects.tracked) spots(l) }
         else if (l.shape != Shape.NONE) { section("Follow motion", maskBar); tracking.fill(maskBar) }
-        section("Area", maskBar)
-        options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().filter { own || it != Shape.SUBJECT }.map { s -> Triple(s.label, l.shape == s) {
-            // Seeing the mask is half the work with a subject, so it shows from the start.
-            if (s == Shape.SUBJECT) showMask = true
-            grading.mask(layerAt) { o -> o.shaped(s).let { if (s == Shape.SUBJECT && it.subject == 0) it.copy(subject = app.frame.Subject.newId()) else it } }
-        } }, maskBar, 4)
-        if (l.shape.free) maskBar.addView(words("Drag corners in the picture. Double-tap the line to add one, or a corner to remove it." + if (l.shape == Shape.CURVE) " Tap a corner to see the handles that bend the line." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
-        val hint = if (own && l.shape != Shape.NONE && l.shape != Shape.SUBJECT) tracking.hint else null
-        if (hint != null) maskBar.addView(words(hint, 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
-        section("Color key", maskBar)
-        options(KeyKind.entries.map { k -> Triple(k.label, l.kind == k) { grading.mask(layerAt) { it.copy(kind = k) } } }, maskBar, 3)
-        if (l.kind == KeyKind.COLORS) options(listOf(Triple("Leave out", leaveOut) { leaveOut = !leaveOut; show() }, Triple("Forget last (${l.colors.size})", false) { grading.mask(layerAt) { it.copy(colors = it.colors.dropLast(1)) } }), maskBar)
+        // Seeing it and turning it round belong to every mask, so they stay in reach.
         options(listOf(
-            Triple(if (shape.picking && !forWhite) "Tap the picture…" else "Pick a color", shape.picking && !forWhite) { reading = false; warping = false; shape.picking = !shape.picking || forWhite; forWhite = false; shape.asks = "Tap a color in the picture"; show() },
-            Triple("Use the key", l.key) { grading.mask(layerAt) { it.copy(key = !l.key) } },
             Triple("Show mask", showMask) { showMask = !showMask; show() },
             Triple("Invert", l.invert) { grading.mask(layerAt) { it.copy(invert = !l.invert) } },
             Triple("Delete mask", false) { deleteMask(g) },
-        ), maskBar)
+        ), maskBar, 3)
+        if (fold("Area", l.shape.label, maskBar) { maskShown = null }) {
+            options((listOf(Shape.NONE, Shape.SUBJECT) + Shape.entries).distinct().filter { own || it != Shape.SUBJECT }.map { s -> Triple(s.label, l.shape == s) {
+                // Seeing the mask is half the work with a subject, so it shows from the start.
+                if (s == Shape.SUBJECT) showMask = true
+                grading.mask(layerAt) { o -> o.shaped(s).let { if (s == Shape.SUBJECT && it.subject == 0) it.copy(subject = app.frame.Subject.newId()) else it } }
+            } }, maskBar, 4)
+            if (l.shape.free) maskBar.addView(words("Drag corners in the picture. Double-tap the line to add one, or a corner to remove it." + if (l.shape == Shape.CURVE) " Tap a corner to see the handles that bend the line." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
+            val hint = if (own && l.shape != Shape.NONE && l.shape != Shape.SUBJECT) tracking.hint else null
+            if (hint != null) maskBar.addView(words(hint, 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), 0) })
+        }
+        if (l.shape != Shape.NONE && fold("Edge", "", maskBar) { maskShown = null }) put(EDGE)
+        if (fold("Color key", if (l.key) l.kind.label else "Off", maskBar) { maskShown = null }) {
+            options(KeyKind.entries.map { k -> Triple(k.label, l.kind == k) { grading.mask(layerAt) { it.copy(kind = k) } } }, maskBar, 3)
+            if (l.kind == KeyKind.COLORS) options(listOf(Triple("Leave out", leaveOut) { leaveOut = !leaveOut; show() }, Triple("Forget last (${l.colors.size})", false) { grading.mask(layerAt) { it.copy(colors = it.colors.dropLast(1)) } }), maskBar)
+            options(listOf(
+                Triple(if (shape.picking && !forWhite) "Tap the picture…" else "Pick a color", shape.picking && !forWhite) { reading = false; warping = false; shape.picking = !shape.picking || forWhite; forWhite = false; shape.asks = "Tap a color in the picture"; show() },
+                Triple("Use the key", l.key) { grading.mask(layerAt) { it.copy(key = !l.key) } },
+            ), maskBar)
+            put(KEYS)
+        }
+        if (fold("Correction", "", maskBar) { maskShown = null }) { put(CORRECT); if (l.spot == 0) maskBar.addView(maskWheel, MATCH_PARENT, dp(190)) }
     }
 
     private fun l0(g: Grade): Layer? { layerAt = layerAt.coerceIn(0, maxOf(0, g.layers.size - 1)); return g.layers.getOrNull(layerAt) }
@@ -1459,7 +1504,7 @@ class MainActivity : Activity() {
         options(listOf(Triple("Show mask", showMask) { showMask = !showMask; show() }), maskBar)
     }
 
-    internal fun toTop() { (maskPage.parent.parent as ScrollView).smoothScrollTo(0, 0) }
+    internal fun toTop() { (maskBar.parent as ScrollView).smoothScrollTo(0, 0) }
 
     private fun showOpacity(s: Segment) { val v = s.value(Prop.OPACITY, line.rate.floor(posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1)))); if (opacity.value != v) opacity.value = v }
 
@@ -1696,7 +1741,7 @@ class MainActivity : Activity() {
         if (page == Page.AUDIO) mixer.fill()
         if (page == Page.COMP) { placeShape(); comps.fill() }
         placeOutline()
-        for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, splitButton to line.items.isNotEmpty(), deleteButton to (chosen.isNotEmpty() || seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
+        for ((v, on) in listOf(undoButton to project.canUndo, redoButton to project.canRedo, compare to (seg != null))) { v.isEnabled = on; v.alpha = if (on) 1f else .35f }
         for (t in listOf(track, tracks)) { t.shown = jog?.now ?: if (peek == null) line else project.document.timeline; t.timeUs = jog?.takeIf { it.run != null }?.edge ?: if (peek == null) posUs else linePos }
         tracks.chosen = chosen
         showTime()
@@ -1724,7 +1769,8 @@ class MainActivity : Activity() {
         title.text = if (page == Page.EDIT) "${line.name}  ▾" else project[peek]?.name ?: media?.name ?: "Frame"
         mediaPage.at(if (peek != null && total() > 0 && project[peek]?.info != null) posUs.toFloat() / total() else null)
         val p = Jobs.current as? Prepare
-        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else if (seg?.made == true) seg!!.let { if (it.adjusts) "Works on everything below it" else if (it.line != null) "Compound clip" else if (it.titled) "Title" else "Made by Frame" } else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
+        facts.text = if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else if (seg?.made == true) seg!!.let { if (it.adjusts) "Works on everything below it" else if (it.line != null) "Compound clip" else if (it.titled) "Title" else "Made by Frame" } else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
+        facts.visibility = if (page == Page.MEDIA || p != null || page != Page.EDIT && media?.info == null) View.VISIBLE else View.GONE
     }
 
     // ---- Clips ----
@@ -1921,8 +1967,8 @@ class MainActivity : Activity() {
         val e = (Jobs.current as? Export)
         val c = Jobs.current as? app.frame.media.CopyCard
         if (c != null && page == Page.MEDIA) { status.text = "Copying the card, ${(c.progress * 100).toInt()}%"; status.visibility = View.VISIBLE }
-        exportButton.text = if (e != null) "${(e.progress * 100).toInt()}%" else "Export"
-        exportButton.alpha = if (e != null || canExport()) 1f else .4f
+        exportButton.visibility = if (e != null) View.VISIBLE else View.GONE
+        if (e != null) exportButton.text = "Export ${(e.progress * 100).toInt()}%"
         deliver.fill()
         if (page == Page.COLOR && tab == MASKS && grade.layers.getOrNull(layerAt)?.shape == Shape.SUBJECT) { fillMasks(); subjects.tick(); preview.requestRender() }
         if (page == Page.COLOR && tab == MASKS) { fillMasks(); tracking.tick() }
@@ -1942,18 +1988,19 @@ class MainActivity : Activity() {
 
     internal fun say(s: String) { if (!isFinishing) AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK", null).show() }
 
-    private fun menu(at: View) = PopupMenu(this, at).apply {
-        val has = seg != null && peek == null
-        fun item(s: String, on: Boolean, f: () -> Unit) = menu.add(s).apply { isEnabled = on }.setOnMenuItemClickListener { f(); true }
-        item("Copy grade", has) { grading.copy() }
-        item("Paste grade", has && grading.copied != null) { grading.paste() }
-        item("Add copied grade after this one", has && grading.copied != null) { grading.append() }
-        item("Reset grade", has) { grading.reset() }
-        item("Check this phone", Jobs.current == null) { checkPhone() }
+    private fun menu() {
+        val has = seg != null && peek == null; val quiet = Jobs.current == null
         val models = app.frame.ai.Model.size(this@MainActivity)
-        if (models > 0) item("Delete the mask model (${models / 1_000_000} MB)", Jobs.current == null) { app.frame.ai.Subjects.release(); app.frame.ai.Model.delete(this@MainActivity); show() }
-        item("Subject mask speed test", has && seg?.made == false && Jobs.current == null) { testMasks() }
-        show()
+        tray.show("More",
+            Tray.Group("Grade of this clip", listOf(
+                Tray.Item("Copy grade", able = has) { grading.copy() },
+                Tray.Item("Paste grade", able = has && grading.copied != null) { grading.paste() },
+                Tray.Item("Paste after this one", able = has && grading.copied != null, name = "Add copied grade after this one") { grading.append() },
+                Tray.Item("Reset grade", able = has) { grading.reset() })),
+            Tray.Group("This phone", listOfNotNull(
+                Tray.Item("Check this phone", able = quiet) { checkPhone() },
+                Tray.Item("Mask speed test", able = has && seg?.made == false && quiet, name = "Subject mask speed test") { testMasks() },
+                if (models > 0) Tray.Item("Delete the mask model (${models / 1_000_000} MB)", able = quiet) { app.frame.ai.Subjects.release(); app.frame.ai.Model.delete(this@MainActivity); show() } else null)))
     }
 
     private fun testMasks() {
@@ -1987,8 +2034,6 @@ class MainActivity : Activity() {
             .apply { if (can) setNeutralButton("Export anyway") { _, _ -> then(emptyList()) } }.setNegativeButton("Cancel", null).show()
     }
     internal fun halt() = setPlaying(false)
-
-    private fun canExport() = project.document.timeline.let { it.width > 0 && it.endUs > 0 }
 
     private fun pickClips() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED && !asked) {
@@ -2053,5 +2098,5 @@ class MainActivity : Activity() {
 
     private val CLIPS = arrayOf("video/*", "audio/*")
 
-    private companion object { const val PLACE = "Tap the place in the picture"; const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7; const val STABILIZE = 8 }
+    private companion object { const val PLACE = "Tap the place in the picture"; const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7; const val STABILIZE = 8; val EDGE = (0..5) + (25..27); val KEYS = (6..24).toList(); val CORRECT = (28..31).toList(); val MAIN_TABS = listOf(0, WHEELS, 2, 3, MASKS) }
 }

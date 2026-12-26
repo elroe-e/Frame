@@ -41,7 +41,9 @@ import kotlin.math.min
 object Ui {
     val BG = Color.parseColor("#101012")
     val PANEL = Color.parseColor("#1A1A1E")
-    val RAISED = Color.parseColor("#2A2A30")
+    val RAISED = Color.parseColor("#26262B")
+    /** Behind what is chosen or on: the accent, very dark. */
+    val CHOSEN = Color.parseColor("#3A2E1D")
     val LINE = Color.parseColor("#3A3A42")
     val TEXT = Color.parseColor("#ECECEF")
     val DIM = Color.parseColor("#A4A4AE")
@@ -90,7 +92,8 @@ class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean)
     init { value = Wheel() }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        val top = 20 * d; val bottom = 30 * d
+        val top = 20 * d; val bottom = (if (h < SMALL * d) 4 else 30) * d
+        ring.strokeWidth = (if (h < SMALL * d) 3 else 5) * d
         r = (min(w - 24 * d, h - top - bottom) / 2 - 3 * d).coerceAtLeast(1f)
         cx = w / 2f; cy = top + (h - top - bottom) / 2; barY = h - 14 * d
         // Android sweeps clockwise from 3 o'clock; hue rises anticlockwise with red at 100 degrees.
@@ -110,6 +113,7 @@ class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean)
         c.drawCircle(px, py, 6 * d, fill)
         fill.color = Ui.BG
         c.drawCircle(px, py, 3 * d, fill)
+        if (height < SMALL * d) return // one that waits to be tapped only says where it stands
         val half = width / 2f - 14 * d
         line.color = Ui.LINE; line.strokeWidth = 3 * d
         c.drawLine(cx - half, barY, cx + half, barY, line)
@@ -146,22 +150,39 @@ class WheelView(c: Context, name: String, private val onChange: (Wheel, Boolean)
     }
 }
 
-/** Four wheels, side by side when there is width for it and two by two when there is not. */
+private const val SMALL = 120
+
+/** Four wheels side by side where there is width for it. On a phone one of them is large enough for a finger, and the others wait beside it until they are tapped. */
 class WheelGrid(c: Context) : ViewGroup(c) {
+    private var large = 1
+    private var phone = false
+    private val gap = (6 * c.resources.displayMetrics.density).toInt()
+    private var down = -1
+
     override fun onMeasure(w: Int, h: Int) {
         val ww = MeasureSpec.getSize(w); val hh = MeasureSpec.getSize(h)
         setMeasuredDimension(ww, hh)
-        val cols = if (ww > hh * 1.5) 4 else 2
-        for (i in 0 until childCount) getChildAt(i).measure(MeasureSpec.makeMeasureSpec(ww / cols, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(hh / (4 / cols), MeasureSpec.EXACTLY))
+        phone = ww < 480 * resources.displayMetrics.density
+        fun exactly(v: Int) = MeasureSpec.makeMeasureSpec(v.coerceAtLeast(0), MeasureSpec.EXACTLY)
+        for (i in 0 until childCount) if (!phone) getChildAt(i).measure(exactly(ww / 4), exactly(hh)) else if (i == large) getChildAt(i).measure(exactly(ww * 7 / 10), exactly(hh)) else getChildAt(i).measure(exactly(ww * 3 / 10 - gap), exactly((hh - gap * 2) / 3))
     }
 
     override fun onLayout(ch: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        var y = 0
         for (i in 0 until childCount) getChildAt(i).let { v ->
-            val cols = (width / v.measuredWidth.coerceAtLeast(1)).coerceIn(1, 4)
-            val x = i % cols * v.measuredWidth; val y = i / cols * v.measuredHeight
-            v.layout(x, y, x + v.measuredWidth, y + v.measuredHeight)
+            if (!phone) v.layout(i * v.measuredWidth, 0, (i + 1) * v.measuredWidth, v.measuredHeight)
+            else if (i == large) v.layout(0, 0, v.measuredWidth, v.measuredHeight)
+            else { v.layout(width - v.measuredWidth - gap / 2, y, width - gap / 2, y + v.measuredHeight); y += v.measuredHeight + gap }
         }
     }
+
+    private fun small(e: MotionEvent) = if (!phone) -1 else (0 until childCount).firstOrNull { i -> i != large && getChildAt(i).let { e.x >= it.left && e.x < it.right && e.y >= it.top && e.y < it.bottom } } ?: -1
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean { if (e.actionMasked == MotionEvent.ACTION_DOWN) down = small(e); return down >= 0 }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_UP && down >= 0 && small(e) == down) { large = down; requestLayout(); performClick() }
+        return down >= 0
+    }
+    override fun performClick(): Boolean { super.performClick(); return true }
 }
 
 /** A labelled slider. Double-tap puts it back to its starting value. */

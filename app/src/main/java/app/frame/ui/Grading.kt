@@ -167,8 +167,7 @@ internal class Grading(private val a: MainActivity) {
         easeDialog(a, now) { e -> edit { it.eased(t, e) } }
     }
 
-    private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu(graphView()) }
-    private fun graphView(): View = graph
+    private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu() }
     private val strength = Slider(a, "Strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> put(nodes.change(node.id) { it.copy(strength = v) }, end) }
     private val knobs = EffectRows(a, { k -> a.point { x, y -> knob(k.name, listOf(x, y), true) } }, null, ::knob)
     private fun knob(name: String, v: List<Float>, done: Boolean) = put(nodes.change(node.id) { it.used(name, v, timeUs, canKey && it.keys.isNotEmpty()) }, done)
@@ -179,7 +178,7 @@ internal class Grading(private val a: MainActivity) {
         addView(head, MATCH_PARENT, WRAP_CONTENT)
         addView(LinearLayout(a).apply {
             addView(HorizontalScrollView(a).apply { isFillViewport = true; isHorizontalScrollBarEnabled = false; addView(graph) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(a.button("+ Node", true) { if (seg != null) chooseNew() }.apply { setPadding(0, 0, 0, 0); textSize = 13f }, LinearLayout.LayoutParams(dp(72), dp(44)).apply { marginStart = dp(6); topMargin = dp(6) })
+            addView(a.button("+ Node") { if (seg != null) chooseNew() }.apply { setPadding(0, 0, 0, 0); textSize = 13f }, LinearLayout.LayoutParams(dp(72), dp(44)).apply { marginStart = dp(6); topMargin = dp(6) })
         }, MATCH_PARENT, WRAP_CONTENT)
         addView(rows, MATCH_PARENT, WRAP_CONTENT)
     }
@@ -217,6 +216,9 @@ internal class Grading(private val a: MainActivity) {
         dot.setTextColor(if (here || n.keys.isNotEmpty()) Ui.ACCENT else Ui.TEXT)
         fun able(v: View, on: Boolean) { v.isEnabled = on; v.alpha = if (on) 1f else .3f }
         able(earlier, i > 0); able(later, i < l.size - 1); able(dot, canKey); able(power, seg != null)
+        for (v in listOf(earlier, later)) v.visibility = if (l.size > 1) View.VISIBLE else View.GONE
+        // On is how it should be, so only being off is worth a button.
+        power.visibility = if (n.on) View.GONE else View.VISIBLE
         for (v in listOf(back, forth)) v.visibility = if (canKey && n.keys.isNotEmpty()) View.VISIBLE else View.GONE
         ease.visibility = if (here) View.VISIBLE else View.GONE
     }
@@ -247,7 +249,8 @@ internal class Grading(private val a: MainActivity) {
         nodesShown = key
         head.removeAllViews(); rows.removeAllViews()
         if (seg == null) return
-        a.options(scopes().map { s -> Triple(s.name(), scope == s) { scope = s; at = ""; a.show() } }, head)
+        head.addView(a.words("Nodes of: ${scope.name()}  ▾", 13f, if (scope == Scope.CLIP) Ui.DIM else Ui.ACCENT).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), 0, 0, 0); contentDescription = "Whose nodes these are"
+            setOnClickListener { a.tray.show("Nodes of", Tray.Group("", scopes().map { s -> Tray.Item(s.name(), scope == s) { scope = s; at = ""; a.show() } })) } }, MATCH_PARENT, dp(36))
         rows.addView(LinearLayout(a).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(5), dp(6), dp(5)); background = a.shape(Ui.RAISED); contentDescription = "Color space transform"
             setOnClickListener { chooseOutput() }
@@ -255,11 +258,10 @@ internal class Grading(private val a: MainActivity) {
                 orientation = LinearLayout.VERTICAL
                 addView(a.words("Color space transform  ▾", 13f, if (converts) Ui.TEXT else Ui.DIM))
                 addView(a.words(if (finished) (if (r?.done == true) "Not needed, because this works on a finished picture" else "Not used, because a Color space node already makes the finished picture") else if (!converts) "Off. The picture is as the nodes leave it, in ${end.label}"
-                    else if (!a.transformOn) "Hidden by the Transform switch over the picture" else if (a.line.color.master.hdr) (if (r?.rise == 1) "${end.label} to ${a.line.color.made()}" else "${out.title()}, laid into ${a.line.color.made()} as normal video, with white at 203 nits") else "${end.label} to ${out.title()}", 12f, Ui.DIM))
+                    else if (!a.transformOn) "Hidden, because the color transform is switched off under View" else if (a.line.color.master.hdr) (if (r?.rise == 1) "${end.label} to ${a.line.color.made()}" else "${out.title()}, laid into ${a.line.color.made()} as normal video, with white at 203 nits") else "${end.label} to ${out.title()}", 12f, Ui.DIM))
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(small(if (converts) "On" else "Off", "Color space transform ${if (converts) "on" else "off"}") { switchOutput() }.also { a.mark(it, converts); it.alpha = if (finished) .35f else 1f }, dp(52), dp(36))
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-        a.section("Node ${nodes.number(n.id)}", rows)
         if (n.tool == Tool.SPACE) {
             fun pick(title: String, now: Log, f: Node.(Log) -> Node) = a.button("$title ${now.label}  ▾") {
                 AlertDialog.Builder(a).setTitle(title).setSingleChoiceItems(Log.spaces.map { it.label }.toTypedArray(), Log.spaces.indexOf(now)) { d, i -> edit { it.f(Log.spaces[i]) }; d.dismiss() }.setNegativeButton("Cancel", null).show()
@@ -267,19 +269,21 @@ internal class Grading(private val a: MainActivity) {
             pick("From", n.from) { copy(from = it) }; pick("To", n.to) { copy(to = it) }
             rows.addView(a.words(if (n.to.shown) "Makes the finished picture, with highlights rolled off, so the color space transform at the end is not used while this node is on." else "Nodes after this one work in ${n.to.label}. The color space transform at the end, if it is on, still makes the finished picture.", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), dp(3), dp(4)) })
         }
-        a.options(listOfNotNull(Triple(if (n.on) "Turn off" else "Turn on", false) { toggle(n.id) }, Triple("Name…", false) { rename(n) },
+        val all: List<Triple<String, Boolean, () -> Unit>> = listOfNotNull(Triple(if (n.on) "Turn off" else "Turn on", false) { toggle(n.id) }, Triple("Name…", false) { rename(n) },
             Triple("Only in its masks", n.limit) { if (n.grade.layers.isEmpty()) a.toast("Add a mask on the Masks tab first.") else edit { it.copy(limit = !it.limit) } }.takeIf { n.tool == Tool.GRADE },
             Triple("Areas of nodes…", n.areas.isNotEmpty()) { chooseAreas(n) }.takeIf { works },
             Triple("Copy", false) { copiedNode = n; a.toast("Node copied") },
             Triple("Paste", false) { val c = copiedNode; if (c == null) a.toast("Copy a node first.") else edit { it.copy(grade = c.grade, tool = c.tool, label = c.label, limit = c.limit, strength = c.strength, from = c.from, to = c.to, keys = c.keys, use = c.use) } },
             Triple("Remove keyframes", false) { val g = grade; val t = timeUs; edit { it.copy(grade = g, keys = emptyMap(), use = it.use?.let { u -> u.copy(v = n.useAt(t).v) }) } }.takeIf { n.keys.isNotEmpty() },
-            Triple("Reset", false) { edit { it.copy(grade = if (n.tool == Tool.EFFECT) it.grade else Grade(), keys = if (n.tool == Tool.EFFECT) it.keys.filterKeys { k -> !k.startsWith(Node.FX) } else emptyMap(), strength = 1f, use = it.use?.copy(v = emptyMap())) } }.takeIf { works }, Triple("Delete", false) { delete() }), rows, 3)
+            Triple("Reset", false) { edit { it.copy(grade = if (n.tool == Tool.EFFECT) it.grade else Grade(), keys = if (n.tool == Tool.EFFECT) it.keys.filterKeys { k -> !k.startsWith(Node.FX) } else emptyMap(), strength = 1f, use = it.use?.copy(v = emptyMap())) } }.takeIf { works }, Triple("Delete", false) { delete() })
+        fun of(vararg w: String) = all.filter { it.first in w }
+        a.options(of("Turn off", "Turn on", "Reset", "Delete") + Triple("More…", false) { val switched = listOf("Only in its masks", "Areas of nodes…")
+            a.tray.show("Node ${nodes.number(n.id)}", Tray.Group("", all.filter { it !in of("Turn off", "Turn on", "Reset", "Delete") }.map { (w, on, f) -> Tray.Item(w, if (w in switched) on else null) { f() } })) }, rows, 4)
         if (works) { (strength.parent as? ViewGroup)?.removeView(strength); rows.addView(strength, MATCH_PARENT, WRAP_CONTENT) }
         if (n.tool == Tool.EFFECT) { (knobs.view.parent as? ViewGroup)?.removeView(knobs.view); rows.addView(knobs.view, MATCH_PARENT, WRAP_CONTENT); rows.addView(a.words("Masks on the Masks tab limit where it works.", 12f, Ui.DIM).apply { setPadding(dp(6), 0, dp(6), dp(4)) }) }
         nodes.filter { it.tool == Tool.LAYER }.forEach { m -> a.options(listOf(Triple("Layers blend: ${m.blend.label}", false) {
             AlertDialog.Builder(a).setTitle("Lay the branches over each other").setSingleChoiceItems(Blend.entries.map { it.label }.toTypedArray(), m.blend.ordinal) { d, i -> put(nodes.change(m.id) { it.copy(blend = Blend.entries[i]) }); d.dismiss() }.setNegativeButton("Cancel", null).show() }), rows, 1) }
-        a.section("All nodes, in the order they run", rows)
-        for (x in nodes) rows.addView(LinearLayout(a).apply {
+        if (a.fold("All nodes", "${nodes.size}", rows) { nodesShown = null }) for (x in nodes) rows.addView(LinearLayout(a).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(6), dp(6), dp(6))
             if (x.id == n.id) background = a.shape(Ui.RAISED)
             addView(LinearLayout(a).apply {
@@ -311,12 +315,8 @@ internal class Grading(private val a: MainActivity) {
         AlertDialog.Builder(a).setTitle(title).setView(LinearLayout(a).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(t, MATCH_PARENT, WRAP_CONTENT) }).setPositiveButton("OK") { _, _ -> f(t.text.toString().trim().take(40)) }.setNegativeButton("Cancel", null).show()
     }
 
-    private fun nodeMenu(v: View) = PopupMenu(a, v).apply {
-        fun item(s: String, f: () -> Unit) = menu.add(s).setOnMenuItemClickListener { f(); true }
-        val n = node
-        item(if (n.on) "Turn off" else "Turn on") { toggle(n.id) }; item("Name…") { rename(n) }; item("Delete") { delete() }
-        show()
-    }
+    private fun nodeMenu() { val n = node
+        a.tray.show("Node ${nodes.number(n.id)}", Tray.Group("", listOf(Tray.Item(if (n.on) "Turn off" else "Turn on") { toggle(n.id) }, Tray.Item("Name…") { rename(n) }, Tray.Item("Delete") { delete() }))) }
 
     // ---- Kept grades ----
 

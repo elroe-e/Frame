@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import app.frame.Pose
+import app.frame.R
 import app.frame.Prop
 import app.frame.Segment
 import app.frame.Speed
@@ -38,8 +39,13 @@ import kotlin.math.pow
 
 /** The settings of the chosen piece under the tracks: the clip itself, where its picture goes, and its speed. */
 class ClipPanel(private val a: MainActivity, /** What was there before: volume, opacity, blending. */ private val clip: View) {
-    enum class Part(val label: String) { CLIP("Clip"), TEXT("Text"), MOTION("Motion"), SPEED("Speed"), PASS("Transitions"), SOUND("Sound"), EFFECTS("Effects") }
-    var part = Part.CLIP
+    enum class Part(val label: String, val icon: Int) { CLIP("Clip", R.drawable.ic_options), TEXT("Text", R.drawable.ic_text), MOTION("Motion", R.drawable.ic_motion), SPEED("Speed", R.drawable.ic_speed), PASS("Transitions", R.drawable.ic_append), SOUND("Sound", R.drawable.ic_sound), EFFECTS("Effects", R.drawable.ic_effects),
+        /** Nothing is open, so the tracks have the room. */
+        NONE("", 0) }
+    var part = Part.NONE
+    /** Places for what the page has to say about the sound and the picture as a whole. */
+    val soundTop = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(a.dp(8), 0, a.dp(8), 0) }
+    val motionTop = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(a.dp(8), a.dp(2), a.dp(8), 0) }
     val text = TextPanel(a)
     val passes = PassPanel(a)
     internal val effects = EffectsPanel(a)
@@ -52,9 +58,6 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
     val piece: Segment? get() = a.pictures().singleOrNull() ?: a.sounds().singleOrNull()?.takeIf { a.pictures().isEmpty() }
     private val picture: Segment? get() = a.pictures().singleOrNull()
     private val at: Long get() { val s = piece ?: return 0; return a.line.rate.floor(a.posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }
-
-    private val tabs = Part.entries.map { p -> a.button(p.label) { part = p; a.show() }.apply { textSize = 13f; maxLines = 1; minimumHeight = 0; setPadding(0, 0, 0, 0) } }
-    private val head = LinearLayout(a).apply { setPadding(a.dp(8), a.dp(4), a.dp(8), a.dp(2)); tabs.forEach { addView(it, LinearLayout.LayoutParams(0, a.dp(34), if (it.text.length > 8) 1.5f else 1f).apply { setMargins(a.dp(3), 0, a.dp(3), 0) }) } }
 
     // ---- Motion ----
 
@@ -100,12 +103,12 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
 
     private val motion = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
-        addView(a.words("Drag, pinch or turn the picture with your fingers, or use the sliders. ◇ sets a keyframe at the playhead.", 12f, Ui.DIM).apply { setPadding(a.dp(16), a.dp(6), a.dp(16), a.dp(2)) })
-        val top = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(a.dp(8), 0, a.dp(8), 0) }
-        a.options(listOf(Triple("Picture in picture…", false) { corners() }, Triple("Several clips at once…", false) { several() }, Triple("Slow zoom in", false) { slowZoom() }, Triple("Mirror", false) { put(true) { copy(pose = pose.copy(flipX = !pose.flipX)) } }, Triple("Upside down", false) { put(true) { copy(pose = pose.copy(flipY = !pose.flipY)) } }), top)
-        addView(top)
         rows.forEach { r -> addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL
             addView(r.slider, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(r.curve, LinearLayout.LayoutParams(a.dp(50), a.dp(34))); addView(r.key, LinearLayout.LayoutParams(a.dp(38), a.dp(34)).apply { setMargins(a.dp(5), 0, a.dp(10), 0) }) }) }
+        // Fingers and sliders come first, and what does several things at once after them.
+        val top = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(a.dp(8), a.dp(8), a.dp(8), 0) }
+        a.options(listOf(Triple("Picture in picture…", false) { corners() }, Triple("Several clips at once…", false) { several() }, Triple("Slow zoom in", false) { slowZoom() }, Triple("Mirror", false) { put(true) { copy(pose = pose.copy(flipX = !pose.flipX)) } }, Triple("Upside down", false) { put(true) { copy(pose = pose.copy(flipY = !pose.flipY)) } }), top)
+        addView(top); addView(motionTop)
         val end = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; setPadding(a.dp(8), 0, a.dp(8), a.dp(8)) }
         a.options(listOf(Triple("Reset motion", false) { put(true) { t -> copy(pose = Pose(), opacity = value(Prop.OPACITY, t)) } }), end, 1); addView(decor.view); addView(end)
     }
@@ -213,34 +216,32 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
 
     /** How high the whole page is. */
     var room = 0
-    private val pages = listOf(clip, text.page, motion, speed, passes.page, sound.page, effects.page)
+    private val pages = listOf(clip, text.page, motion, speed, passes.page, LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; addView(soundTop); addView(sound.page) }, effects.page)
     private val holder = object : ScrollView(a) {
         /** Leaves room for the tracks. */
         override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(((room * (if (part == Part.CLIP) .5f else .56f)).toInt() - (if (curveBox.visibility == View.VISIBLE) curveBox.measuredHeight else 0)).coerceAtLeast(a.dp(110)), View.MeasureSpec.AT_MOST))
     }
     val root: LinearLayout = LinearLayout(a).apply {
         orientation = LinearLayout.VERTICAL
-        addView(head, MATCH_PARENT, WRAP_CONTENT); addView(curveBox, MATCH_PARENT, WRAP_CONTENT)
+        addView(curveBox, MATCH_PARENT, WRAP_CONTENT)
         holder.addView(LinearLayout(a).apply { orientation = LinearLayout.VERTICAL; pages.forEach { addView(it, MATCH_PARENT, WRAP_CONTENT) } })
         addView(holder, MATCH_PARENT, WRAP_CONTENT)
     }
 
     private fun View.shown(on: Boolean) { val v = if (on) View.VISIBLE else View.GONE; if (visibility != v) visibility = v }
 
+    /** What can be set up on what is chosen now. */
+    fun parts(): List<Part> {
+        val s = piece; val v = picture; val several = a.pictures().isNotEmpty() || a.sounds().isNotEmpty()
+        if (s == null) return if (several) listOf(Part.CLIP) else emptyList()
+        if (v != null && a.line.laneOf(v.id)?.caps != null) return listOf(Part.TEXT)
+        return listOfNotNull(Part.TEXT.takeIf { v?.titled == true }, Part.CLIP.takeIf { v?.paint != null || v?.adjusts == true }, Part.MOTION.takeIf { v != null }, Part.SPEED.takeIf { !s.made }, Part.SOUND.takeIf { a.sounds().isNotEmpty() },
+            Part.EFFECTS.takeIf { v != null && !v.titled }, Part.PASS.takeIf { !s.adjusts })
+    }
+
     fun fill() {
-        val s = piece
-        if (part == Part.MOTION && picture == null || s == null) part = Part.CLIP
-        if (part == Part.SPEED && s?.made == true) part = Part.CLIP
-        // A title is there for its text, and that is what is wanted first.
-        if (s?.id != last) { if (picture?.titled == true && part == Part.CLIP) part = Part.TEXT; last = s?.id }
-        if (part == Part.TEXT && picture?.titled != true) part = Part.CLIP
-        if (part == Part.EFFECTS && picture == null) part = Part.CLIP
-        if (part == Part.SOUND && a.sounds().isEmpty()) part = Part.CLIP
-        val line = picture?.let { a.line.laneOf(it.id) }?.caps != null
-        if (line && part != Part.TEXT) part = Part.TEXT
-        root.shown(!a.jogging && (a.pictures().isNotEmpty() || a.sounds().isNotEmpty()))
-        head.shown(s != null); tabs[0].shown(!line); tabs[1].shown(picture?.titled == true); tabs[2].shown(picture != null && !line); tabs[3].shown(s?.made == false); tabs[4].shown(s?.adjusts == false && !line); tabs[5].shown(a.sounds().isNotEmpty()); tabs[6].shown(picture != null && !line && picture?.titled != true)
-        tabs.forEachIndexed { i, t -> a.mark(t, i == part.ordinal) }
+        if (part != Part.NONE && part !in parts()) part = if (part == Part.PASS || a.pictures().isEmpty() && a.sounds().isEmpty()) Part.NONE else parts().first()
+        root.shown(!a.jogging && part != Part.NONE)
         pages.forEachIndexed { i, v -> v.shown(i == part.ordinal) }
         if (part == Part.TEXT) text.fill()
         if (part == Part.PASS) passes.fill()
@@ -249,7 +250,6 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
         if (part == Part.MOTION) decor.fill()
         moved()
     }
-    private var last: String? = null
 
     /** The playhead moved, or the piece changed. */
     fun moved() {
