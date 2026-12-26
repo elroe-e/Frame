@@ -10,6 +10,8 @@ enum class Tool(val label: String) {
     PARALLEL("Parallel mixer"),
     /** Lays its inputs over each other, the last on top, each where its node's masks let it. */
     LAYER("Layer mixer"),
+    /** One of the [Effects]. */
+    EFFECT("Effect"),
 }
 
 /** How the areas of several nodes come together. */
@@ -40,10 +42,12 @@ data class Node(
     val from: Log = Log.SLOG3_CINE, val to: Log = Log.REC709_SCREEN,
     /** Settings that change over time, by the name of their [Param]. They win over [grade]. */
     val keys: Map<String, Anim> = emptyMap(),
+    /** What an effect node does. */
+    val use: Use? = null,
 ) {
     val mixer get() = tool == Tool.PARALLEL || tool == Tool.LAYER
     /** True when the masks decide where the whole node works. */
-    val masked get() = outside != null || areas.isNotEmpty() || limit && grade.layers.isNotEmpty()
+    val masked get() = outside != null || areas.isNotEmpty() || (limit || tool == Tool.EFFECT) && grade.layers.isNotEmpty()
     /** Times of all keys. */
     val times get() = keys.values.flatMap { a -> a.keys.map { it.us } }.distinct().sorted()
 
@@ -55,7 +59,21 @@ data class Node(
 
     /** The settings at one moment. */
     fun gradeAt(us: Long) = keys.entries.fold(grade) { g, (n, a) -> Param[n]?.set?.invoke(g, a.at(us)) ?: g }
-    fun at(us: Long) = if (keys.isEmpty()) this else copy(grade = gradeAt(us), keys = emptyMap())
+    fun at(us: Long): Node { val u = use?.let { useAt(us) }; return if (keys.isEmpty() && u === use) this else copy(grade = gradeAt(us), keys = emptyMap(), use = u) }
+
+    /** The settings of its effect at one moment. */
+    fun useAt(us: Long): Use {
+        val u = use!!; val moves = Effects[u.type]?.moves == true; val k = keys.filterKeys { it.startsWith(FX) }
+        return if (k.isEmpty() && !moves) u else u.copy(v = u.v + k.map { (n, a) -> n.removePrefix(FX) to a.at(us) }, us = if (moves) us else 0)
+    }
+    /** What a control of the effect does at time [us], like [changed]. */
+    fun used(name: String, v: List<Float>, us: Long, keying: Boolean = false): Node {
+        val u = use ?: return this; val a = keys[FX + name]
+        if (a == null && !keying) return copy(use = u.copy(v = u.v + (name to v)))
+        val was = Effects[u.type]?.let { t -> t.knobs.firstOrNull { it.name == name }?.let { t.values(useAt(us).v, it) } }
+        val e = times.filter { it != us }.let { t -> t.lastOrNull { it < us } ?: t.firstOrNull() }
+        return copy(keys = keys + (FX + name to (a?.with(us, v) ?: if (e != null && was != null) Anim(listOf(Key(e, was))).with(us, v) else Anim(listOf(Key(us, v))))))
+    }
 
     /** What a control does at time [us]. Settings with keys get one there; with [keying] every setting that changes starts to have them. */
     fun changed(g: Grade, us: Long, keying: Boolean = false): Node {
@@ -102,11 +120,12 @@ data class Node(
 
     /** A key at [us] for every setting as it is there. */
     fun keyed(us: Long, ease: Ease? = null): Node { val g = gradeAt(us)
-        return copy(keys = keys + Param.all.mapNotNull { p -> val v = p.get(g); if (v.isEmpty() || p.rare && p.name !in keys && v == p.get(PLAIN)) null else p.name to (keys[p.name]?.with(us, v, ease) ?: Anim(listOf(Key(us, v, ease ?: Ease.LINEAR)))) }) }
+        return copy(keys = keys + Param.all.mapNotNull { p -> val v = p.get(g); if (v.isEmpty() || p.rare && p.name !in keys && v == p.get(PLAIN)) null else p.name to (keys[p.name]?.with(us, v, ease) ?: Anim(listOf(Key(us, v, ease ?: Ease.LINEAR)))) } +
+            (use?.let { Effects[it.type] }?.let { t -> val u = useAt(us); t.knobs.filter { it.kind.size > 1 || it.kind == Knob.Kind.NUMBER }.map { k -> val v = t.values(u.v, k); FX + k.name to (keys[FX + k.name]?.with(us, v, ease) ?: Anim(listOf(Key(us, v, ease ?: Ease.LINEAR)))) } } ?: emptyList())) }
 
     /** Takes all keys at [us] away. A setting that loses its last one stays as it was there. */
     fun unkeyed(us: Long): Node { val g = gradeAt(us)
-        return keys.entries.fold(copy(keys = emptyMap())) { n, (k, a) -> a.without(us)?.let { n.copy(keys = n.keys + (k to it)) } ?: n.copy(grade = Param[k]!!.let { p -> p.set(n.grade, p.get(g)) }) } }
+        return keys.entries.fold(copy(keys = emptyMap())) { n, (k, a) -> a.without(us)?.let { n.copy(keys = n.keys + (k to it)) } ?: if (k.startsWith(FX)) n.copy(use = n.use?.let { it.copy(v = it.v + (k.removePrefix(FX) to a.at(us))) }) else n.copy(grade = Param[k]!!.let { p -> p.set(n.grade, p.get(g)) }) } }
 
     /** How the settings leave the keys at [us]. */
     fun eased(us: Long, ease: Ease) = copy(keys = keys.mapValues { (_, a) -> Anim(a.keys.map { if (it.us == us) it.copy(ease = ease) else it }) })
@@ -115,10 +134,12 @@ data class Node(
 
     fun toJson(): JSONObject = JSONObject().put("id", id).put("tool", tool.name).put("inputs", JSONArray(inputs)).put("on", on).put("label", label).put("limit", limit)
         .put("outside", outside).put("areas", JSONArray(areas.map { JSONObject().put("id", it.id).put("how", it.how.name) })).put("strength", strength.toDouble()).put("blend", blend.name).put("from", from.name).put("to", to.name).put("grade", grade.toJson())
-        .put("keys", JSONObject().also { o -> keys.forEach { (n, a) -> o.put(n, a.toJson()) } })
+        .put("use", use?.toJson()).put("keys", JSONObject().also { o -> keys.forEach { (n, a) -> o.put(n, a.toJson()) } })
 
     companion object {
         const val START = ""
+        /** What the names of an effect's keys begin with. */
+        const val FX = "fx."
         private val PLAIN = Grade()
         fun fromJson(j: JSONObject) = Node(j.getString("id"), Grade.fromJson(j.getJSONObject("grade")), j.getJSONArray("inputs").let { a -> List(a.length()) { a.getString(it) } },
             Tool.valueOf(j.getString("tool")), j.optBoolean("on", true), j.optString("label"), j.optBoolean("limit"), j.optString("outside").ifEmpty { null },
@@ -126,7 +147,7 @@ data class Node(
             Blend.valueOf(j.optString("blend", "NORMAL")), Log.valueOf(j.getString("from")), Log.valueOf(j.getString("to")),
             j.optJSONObject("keys")?.let { o -> o.keys().asSequence().associateWith { k -> Anim.fromJson(o.getJSONArray(k)).let { a ->
                 // Masks have more numbers since project format 7.
-                if (k.startsWith("mask")) a.each { v -> Layer.of(v.toFloatArray()).numbers().toList() } else a } } } ?: emptyMap())
+                if (k.startsWith("mask")) a.each { v -> Layer.of(v.toFloatArray()).numbers().toList() } else a } } } ?: emptyMap(), j.optJSONObject("use")?.let(Use::fromJson))
     }
 }
 
@@ -201,6 +222,8 @@ data class Recipe(val nodes: List<Node> = emptyList(), val footage: Footage = Fo
         if (ends(Look.SCREEN, Log.REC709_SCREEN)) footage.copy(log = Log.REC709_SCREEN) else if (ends(Look.REC709, Log.REC709_DISPLAY)) footage.copy(log = Log.REC709_DISPLAY) else footage
     }
     val start get() = working ?: seen.log
+    /** Whether something in it can look far away from a place, so that a part of the picture cannot be made by itself. */
+    val whole = nodes.any { it.tool == Tool.EFFECT && it.on && it.strength > 0 }
 
     /** The color space in which each node gets its picture. */
     val spaces: Map<String, Log> = HashMap<String, Log>().also { into ->
@@ -334,5 +357,8 @@ fun List<Node>.places(): Map<String, Pair<Int, Int>> {
  */
 fun Recipe.forTable(): Recipe = copy(footage = footage.copy(levels = Levels.AS_IS), nodes = nodes.map { n ->
     val l = n.grade.layers.filter { it.shape == Shape.NONE }.map { it.copy(blur = 0f, grow = 0f, denoise = 0f) }
-    if (n.outside != null || n.areas.isNotEmpty() || n.limit && l.size < n.grade.layers.size) n.copy(on = false, outside = null, areas = emptyList()) else n.copy(grade = n.grade.copy(layers = l, more = n.grade.more.flat()))
+    if (n.tool == Tool.EFFECT) n.copy(on = false, outside = null, areas = emptyList(), grade = Grade()) else if (n.outside != null || n.areas.isNotEmpty() || n.limit && l.size < n.grade.layers.size) n.copy(on = false, outside = null, areas = emptyList()) else n.copy(grade = n.grade.copy(layers = l, more = n.grade.more.flat()))
 })
+
+/** Puts nodes one after the other, whatever they were behind before. */
+fun List<Node>.inRow() = mapIndexed { i, n -> n.copy(id = "${i + 1}", inputs = listOf(if (i == 0) Node.START else "$i")) }

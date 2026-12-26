@@ -33,8 +33,9 @@ class Picture(
     private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i, letters, us, turning)
     /** The same picture on a screen that shows HDR, or one that does not. */
     fun seenOn(hdr: Boolean): Picture = with(recipe.seenOn(hdr), inside?.let { l -> l.map { it.seenOn(hdr) }.let { n -> if (n.indices.all { n[it] === l[it] }) l else n } })
+    val shadow get() = (pose?.decor?.shadow ?: 0f) > 0
     /** Whether it needs the others before it can be drawn. */
-    val made get() = adjusts || inside != null || letters != null || turning != null
+    val made get() = shadow || adjusts || inside != null || letters != null || turning != null
 }
 
 /** What helps to judge a picture while working on it: [bands] of [Exposure] in place of its colors, and stripes from the level [zebra] on. */
@@ -59,6 +60,7 @@ class Compositor {
     }
     private val veil by lazy { Program(Shaders.VEIL) }
     private val pass by lazy { Program(Shaders.PASS) }
+    private val shade by lazy { Program(Shaders.SHADE) }
     private val misty = arrayOfNulls<Target>(2)
     /** Targets that are free, for putting pictures together before they are used. */
     private val free = ArrayList<Target>()
@@ -177,12 +179,25 @@ class Compositor {
         top.bind()
         part(p, canvas, Box(0f, 0f, w.toFloat(), h.toFloat()), 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false, there) }
         if (mine) there?.let(::give)
+        if (p.shadow) shade(top, p)
         if (p.turning != null && p.opacity < 1) {
             top.bind()
             GL.glEnable(BLENDS); GL.glBlendColor(0f, 0f, 0f, p.opacity); GL.glBlendFuncSeparate(GL.GL_ZERO, GL.GL_ONE, GL.GL_ZERO, CONSTANT)
             GL.glUseProgram(veil.id); GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, under.texture); veil.set("uTex", 0)
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3); GL.glDisable(BLENDS)
         }
+    }
+
+    /** Puts a shadow behind the picture in [top]. */
+    private fun shade(top: Target, p: Picture) {
+        val d = p.pose!!.decor!!; val w = top.width; val h = top.height
+        val m = misty[0]?.takeIf { it.width == w && it.height == h } ?: run { misty[0]?.release(); Target(w, h, GL.GL_RGBA16F, true).also { misty[0] = it } }
+        copyTo(top, m); m.shrink(); top.bind()
+        GL.glUseProgram(shade.id); GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, m.texture)
+        val a = Math.toRadians(d.angle.toDouble())
+        shade.set("uTex", 0); shade.set("uSize", w.toFloat(), h.toFloat()); shade.set("uGo", (Math.cos(a) * d.away * h).toFloat(), (Math.sin(a) * d.away * h).toFloat()); shade.set("uSoft", d.soft * h); shade.set("uStrength", d.shadow)
+        shade.set("uColor", *Hdr.signal(p.recipe.master, 0))
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
     }
 
     private fun pass(t: Turning, part: Float, from: Target, to: Target, into: Target, lone: Boolean, p: Picture) {
@@ -209,7 +224,7 @@ class Compositor {
 
     /** Grades the part [crop] of a picture into the viewport. [there] says how much is there of one made of others. */
     private fun paint(p: Picture, dither: Float, flip: Boolean, crop: List<Float>, chain: Int, canvas: Pair<Int, Int> = 1 to 1, alone: Boolean = true, there: Target? = null) {
-        if (p.warp == null && p.pose == null && there == null) return p.renderer.grade(p.recipe, dither, flip, p.rotation, p.matte, crop, chain)
+        if (p.warp == null && p.pose == null && there == null && !p.recipe.whole) return p.renderer.grade(p.recipe, dither, flip, p.rotation, p.matte, crop, chain)
         val b = IntArray(4); val f = IntArray(1)
         GL.glGetIntegerv(GL.GL_VIEWPORT, b, 0); GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, f, 0)
         // Masks and blurs belong to the camera's picture, so the warp comes last. It needs about as many pixels as will be seen, in steps so that zooming does not make a new texture for each frame.
@@ -246,6 +261,9 @@ class Compositor {
             bend.mat("uPose", q.forth(place(p.width to p.height, canvas, p.fill), canvas).inverse().shares(1.0))
             GL.glUniform4f(bend["uCrop"], q.left, q.top, q.right, q.bottom)
             val side = minOf(p.width, p.height).toFloat(); bend.set("uSoft", q.soft * side / p.width, q.soft * side / p.height)
+            val d = q.decor; val tall = place(p.width to p.height, canvas, p.fill).h * q.zoom
+            bend.set("uDecor", if (d != null) 1 else 0)
+            if (d != null) { bend.set("uAspect", p.width / p.height.toFloat()); bend.set("uRound", d.round); bend.set("uBorder", d.border / tall); bend.set("uEdge", *Hdr.signal(p.recipe.master, d.color)) }
         }
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
     }
@@ -254,7 +272,7 @@ class Compositor {
     fun again(l: List<Picture>, toSurface: Boolean) {
         val one = l.singleOrNull()
         val whole = all
-        if (whole != null) show(toSurface, 0f, whole) else if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
+        if (whole != null) show(toSurface, 0f, whole) else if (sum >= 0) show(toSurface, 0f) else if (one?.warp != null || one?.recipe?.whole == true) bent(one, 0f, toSurface, Renderer.WHOLE) else one?.renderer?.again(one.recipe, 0f, toSurface)
     }
 
     /** Draws a view that was made off screen, with the help of [w]. The picture itself lies in [part]: left, bottom, right and top. */

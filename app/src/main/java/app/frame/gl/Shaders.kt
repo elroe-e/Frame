@@ -199,6 +199,10 @@ uniform bool uPosed;
 uniform mat3 uPose;
 uniform vec4 uCrop;
 uniform vec2 uSoft;
+// Round corners and a border.
+uniform bool uDecor;
+uniform float uAspect, uRound, uBorder;
+uniform vec3 uEdge;
 // How much larger the picture is than the place it goes to, as a power of two.
 uniform float uLess;
 // Whether parts of it are missing. Its colors were multiplied with how much is there, so that nothing bleeds in at the edges.
@@ -209,13 +213,19 @@ out vec4 o;
 $UV
 float noise(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 void main() {
-    vec2 at = uv(); float seen = 1.0;
+    vec2 at = uv(); float seen = 1.0; float rim = 0.0;
     if (uPosed) {
         at = (uPose * vec3(at, 1.0)).xy;
         vec2 e = max(vec2(length(vec2(dFdx(at.x), dFdy(at.x))), length(vec2(dFdx(at.y), dFdy(at.y)))), 1e-9);
         vec2 lo = at - uCrop.xy; vec2 hi = 1.0 - uCrop.zw - at; vec2 edge = min(lo, hi);
         vec2 hard = clamp(edge / e + 0.5, 0.0, 1.0);
         vec2 soft = smoothstep(vec2(0.0), max(uSoft, 1e-6), edge);
+        if (uDecor) {
+            // How far outside of the outline it is, in heights of the picture.
+            vec2 k = vec2(uAspect, 1.0); vec2 h = (1.0 - uCrop.zw - uCrop.xy) * 0.5 * k; float r = uRound * min(h.x, h.y);
+            vec2 q = abs(at * k - (uCrop.xy + 1.0 - uCrop.zw) * 0.5 * k) - h + r; float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+            float px = max(e.y, 1e-6); hard = vec2(clamp(0.5 - d / px, 0.0, 1.0), 1.0); rim = uBorder > 0.0 ? clamp((d + uBorder) / px + 0.5, 0.0, 1.0) : 0.0;
+        }
         seen = hard.x * hard.y * (uSoft.x > 0.0 ? soft.x * soft.y : 1.0);
         at = clamp(at, 0.0, 1.0); // half a pixel beyond the edge still belongs to it
     }
@@ -234,7 +244,29 @@ void main() {
         + (texture(uTex, vec2(x0.x, x2.y)) * w0.x + texture(uTex, vec2(x1.x, x2.y)) * w.x + texture(uTex, x2) * w3.x) * w3.y;
     if (uLess > 0.2) s = textureLod(uTex, p / size, uLess);
     if (uVeil) { float there = clamp(s.a, 0.0, 1.0); s.rgb = there > 0.0 ? s.rgb / there : vec3(0.0); a *= there; }
+    s.rgb = mix(s.rgb, uEdge, rim); a = mix(a, seen, rim);
     o = vec4((clamp(s.rgb, 0.0, 1.0) + (noise(gl_FragCoord.xy) - 0.5) * uDither) * (uAlone ? a : 1.0), a);
+}
+"""
+
+    /** A picture that does not fill the frame, with a soft shadow behind it. The texture has smaller copies of itself. */
+    const val SHADE = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+uniform vec2 uSize, uGo;
+uniform vec3 uColor;
+uniform float uSoft, uStrength;
+out vec4 o;
+void main() {
+    vec4 c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); vec2 p = gl_FragCoord.xy - uGo; float s = 0.0, n = 0.0;
+    float level = max(0.0, log2(uSoft * 0.35 + 1e-3));
+    for (int i = 0; i < 32; i++) {
+        float d = sqrt((float(i) + 0.5) / 32.0), a = float(i) * 2.39996323, w = exp(-2.5 * d * d);
+        vec2 q = (p + vec2(cos(a), sin(a)) * d * uSoft) / uSize; vec2 in_ = step(vec2(0.0), q) * step(q, vec2(1.0));
+        s += textureLod(uTex, q, level).a * in_.x * in_.y * w; n += w;
+    }
+    s = s / n * uStrength * (1.0 - c.a); float a = c.a + s;
+    o = vec4(a > 0.0 ? (c.rgb * c.a + uColor * s) / a : vec3(0.0), a);
 }
 """
 

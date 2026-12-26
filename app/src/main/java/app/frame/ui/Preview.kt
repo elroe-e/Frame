@@ -315,6 +315,12 @@ class Preview(
     private fun PieceView.at(s: Slot) = if (stillAt >= 0) stillAt else if (clocked) playAt.coerceIn(startUs, lastUs) else timeOf(s.mediaUs)
     private fun PieceView.now(s: Slot) = recipe(at(s), s.mediaUs)
 
+    /** Has the graphics chip make the shaders of an effect, and says what it does not like about them, or null. */
+    internal fun tryOut(t: app.frame.color.EffectType, done: (String?) -> Unit) = queueEvent {
+        val e = pieces.keys.firstNotNullOfOrNull { engines[it] ?: slotOf(it)?.r } ?: app.frame.gl.Renderer()
+        val s = e.tryOut(t); post { done(s) }
+    }
+
     /** Hue, saturation and brightness at a point of a piece's picture (0..1 from the top left), as the masks of a node see them. [plain] gives the codes that reach the node instead, or with no node those of the camera. */
     fun pick(piece: String, node: String, x: Float, y: Float, plain: Boolean = false, warper: Boolean = false, done: (FloatArray) -> Unit) = queueEvent {
         val p = pieces[piece] ?: return@queueEvent

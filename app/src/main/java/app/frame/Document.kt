@@ -123,6 +123,10 @@ data class Segment(
     val intro: Passing? = null, val outro: Passing? = null,
     /** What the sound goes through before it gets to its track. */
     val sound: Strip? = null,
+    /** Effects that work on the graded picture, in this order. Their keys count like those of the nodes. */
+    val effects: List<Node> = emptyList(),
+    /** Corners, border and shadow. */
+    val decor: Decor? = null,
 ) {
     constructor(id: String, media: String, inUs: Long = 0, outUs: Long = -1, grade: Grade = Grade(), volume: Float = 1f) : this(id, media, inUs, outUs, listOf(Node("1", grade)), volume)
 
@@ -227,11 +231,13 @@ data class Timeline(
         val aspect = m.shape.let { (w, h) -> w / h.toDouble() }
         fun follow(l: Layer): Layer = motion(l.track)?.takeIf { it.media == m.id && l.shape != Shape.SUBJECT }?.let { x -> l.middle(aspect).let { (u, v) -> l.moved(x.at(shown, l.use, u, v), aspect) } } ?: l
         val own = s.nodes.map { it.at(t) }.map { n -> if (n.grade.layers.none { it.track != 0 }) n else n.copy(grade = n.grade.copy(layers = n.grade.layers.map(::follow))) }
-        val trim = s.trims[master] ?: emptyList()
+        // Some effects move by themselves, also where nothing has keys.
+        val trim = (s.trims[master] ?: emptyList()).map { it.at(t) }
         // What lies below an adjustment, or inside of a compound clip, had the nodes over the whole timeline already.
         val all = if (s.finished) emptyList() else (listOf(nodes.map { it.at(us - laterUs) }) + around).filter { it.isNotEmpty() }.mapIndexed { i, l -> (if (i == 0) "all" else "all$i") to l }
-        val nodes = if (g == null && all.isEmpty() && trim.isEmpty()) own
-            else chain("pre" to (g?.pre ?: emptyList()), "" to own, "trim" to trim, "post" to (g?.post ?: emptyList()), *all.toTypedArray())
+        val fx = s.effects.map { it.at(t) }
+        val nodes = if (g == null && all.isEmpty() && trim.isEmpty() && fx.isEmpty()) own
+            else chain("pre" to (g?.pre ?: emptyList()).map { it.at(t) }, "" to own, "trim" to trim, "post" to (g?.post ?: emptyList()).map { it.at(t) }, "fx" to fx, *all.toTypedArray())
         if (s.finished) return Recipe(nodes, out = Output(Look.LOG), working = null, master = master, peak = color.peak, done = true)
         return Recipe(nodes, m.footage, out, if (out.look == Look.LUT) cube(out.lut) else null, color.working, master, color.peak)
     }
@@ -361,11 +367,12 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                         .put("nodes", graph(it.nodes)).put("output", it.out?.toJson()).put("versions", json(it.versions)).put("version", it.version).put("shared", it.shared).put("group", it.group).put("trims", JSONObject().also { o -> it.trims.forEach { (m, n) -> o.put(m.name, graph(n)) } })
                         .put("steady", it.steady?.let { x -> JSONObject().put("track", x.track).put("how", x.how.name).put("smooth", x.smooth.toDouble()).put("strength", x.strength.toDouble()).put("zoom", x.zoom.toDouble()).put("lock", x.lock).put("on", x.on) })
                         .put("paint", it.paint?.toJson()).put("title", it.title?.toJson()).put("intro", it.intro?.toJson()).put("outro", it.outro?.toJson()).put("sound", it.sound?.toJson()).put("speed", it.speed?.toJson()).put("pose", if (it.pose.plain) null else it.pose.toJson())
+                        .put("effects", if (it.effects.isEmpty()) null else graph(it.effects)).put("decor", it.decor?.toJson())
                 }))
             })) }))
 
     companion object {
-        const val VERSION = 17
+        const val VERSION = 18
 
         private fun graph(l: List<Node>) = JSONArray(l.map { it.toJson() })
         private fun json(l: List<Version>) = JSONArray(l.map { JSONObject().put("id", it.id).put("name", it.name).put("nodes", graph(it.nodes)).put("out", it.out?.toJson()) })
@@ -411,7 +418,8 @@ data class Document(val media: List<Media> = emptyList(), val timelines: List<Ti
                     it.optJSONObject("steady")?.let { x -> Steady(x.getInt("track"), Calm.valueOf(x.getString("how")), x.getDouble("smooth").toFloat(), x.getDouble("strength").toFloat(), x.getDouble("zoom").toFloat(), x.getBoolean("lock"), x.getBoolean("on")) },
                     it.optJSONObject("trims")?.let { o -> Master.entries.filter { m -> o.has(m.name) }.associateWith { m -> graph(o.getJSONArray(m.name)) } } ?: emptyMap(),
                     it.optJSONObject("speed")?.let(Speed::fromJson), it.optJSONObject("pose")?.let(Pose::fromJson) ?: Pose(), it.optJSONObject("paint")?.let(Paint::fromJson),
-                    it.optJSONObject("title")?.let(Title::fromJson), it.optJSONObject("intro")?.let(Passing::fromJson), it.optJSONObject("outro")?.let(Passing::fromJson), it.optJSONObject("sound")?.let(Strip::fromJson))
+                    it.optJSONObject("title")?.let(Title::fromJson), it.optJSONObject("intro")?.let(Passing::fromJson), it.optJSONObject("outro")?.let(Passing::fromJson), it.optJSONObject("sound")?.let(Strip::fromJson),
+                    graph(it.optJSONArray("effects")), it.optJSONObject("decor")?.let(Decor::fromJson))
             }, l.optBoolean("on", true), l.optBoolean("locked"), l.optBoolean("solo"), l.optBoolean("target"), l.optJSONObject("caps")?.let(Words::fromJson), l.optJSONObject("strip")?.let(Strip::fromJson) ?: Strip(), l.optString("bus").ifEmpty { null })
         }, t.optInt("width"), t.optInt("height"), Rate(t.optInt("rate", 25), t.optInt("per", 1)),
             t.optJSONArray("markers")?.map { Marker(it.getString("id"), it.getLong("at"), it.getInt("color"), it.getString("note")) } ?: emptyList(),

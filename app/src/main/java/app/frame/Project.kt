@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.AtomicFile
 import app.frame.ai.Mattes
+import app.frame.color.Effects
 import app.frame.color.Cube
 import app.frame.color.Shape
 import app.frame.media.Mixdown
@@ -45,6 +46,7 @@ class Project private constructor(private val dir: File, private val app: Contex
     val canRedo get() = synchronized(this) { history.canRedo }
 
     init {
+        Effects.open(File(dir.parentFile, "effects"))
         load()?.let { d ->
             // Nothing can bring back clips that were removed, because undo starts afresh here.
             val used = d.media.mapTo(HashSet()) { it.id }

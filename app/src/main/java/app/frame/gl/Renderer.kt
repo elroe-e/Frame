@@ -4,6 +4,8 @@ import android.opengl.GLES30 as GL
 import app.frame.ai.Mattes
 import app.frame.ai.Tracker
 import app.frame.color.Cube
+import app.frame.color.EffectType
+import app.frame.color.Effects
 import app.frame.color.Footage
 import app.frame.color.Gamut
 import app.frame.color.Grade
@@ -132,6 +134,9 @@ class Renderer(with: Renderer? = null) {
         val planar by lazy { Program(Shaders.PLANAR) }
         val paint by lazy { Program(Shaders.PAINT) }
         val bare by lazy { Program(Shaders.BARE) }
+        val put by lazy { Program(Fx.PUT) }
+        /** The shaders of effects by their text. Null for one that this phone could not make. */
+        val fx = HashMap<String, Program?>()
     }
     private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
@@ -155,7 +160,10 @@ class Renderer(with: Renderer? = null) {
         var curves = 0
         /** The warper's nets, the outlines of free shapes, or the mattes of a subject. */
         var nets = IntArray(0)
-        fun free() { if (curves != 0) GL.glDeleteTextures(1, intArrayOf(curves), 0); GL.glDeleteTextures(nets.size, nets, 0) }
+        /** What an effect made of the frame before this one, and of this one: the moment and the picture. */
+        var past: Pair<Long, Target>? = null
+        var present: Pair<Long, Target>? = null
+        fun free() { past?.second?.release(); present?.second?.release(); past = null; present = null; if (curves != 0) GL.glDeleteTextures(1, intArrayOf(curves), 0); GL.glDeleteTextures(nets.size, nets, 0) }
         var loaded: Grade? = null
     }
 
@@ -426,8 +434,8 @@ class Renderer(with: Renderer? = null) {
 
         /** A picture softened by [sigma] pixels. A wide blur is made from a smaller picture, which costs little and looks the same. */
         private fun soft(name: String, from: Stage, sigma: Float): Stage {
-            var div = 1; while (sigma / div > 4 && div < 64) div *= 2
-            val s = if (div == 1) flat(from) else pass("$name small", listOf(flat(from)), emptyList(), div) { val p = shared.small; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, flat(from).texture); p.set("uTex", 0); p.set("uStep", div); draw(p) }
+            val own = flat(from).div; var div = own; while (sigma / div > 4 && div < 64) div *= 2
+            val s = if (div == own) flat(from) else pass("$name small", listOf(flat(from)), emptyList(), div) { val p = shared.small; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, flat(from).texture); p.set("uTex", 0); p.set("uStep", div / own); draw(p) }
             return ways("$name blur", s, div, listOf(sigma)) { x -> shared.blur.also { p -> GL.glUseProgram(p.id); p.set("uSigma", x / div) } }
         }
         /** The same pass across and then down. */
@@ -449,7 +457,7 @@ class Renderer(with: Renderer? = null) {
             }
         }
         /** The picture whose alpha says where a node works, also while the node is off. Null without any mask. */
-        private fun area(k: Node): Stage? = if (k.grade.layers.isEmpty() && !k.masked) null else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on || k.strength == 0f } ?: k.id)
+        private fun area(k: Node): Stage? = if (k.grade.layers.isEmpty() && !k.masked) null else if (k.tool == Tool.EFFECT) grade(k.copy(tool = Tool.GRADE, limit = true, strength = 1f), before(k.inputs[0]), name = "key ${k.id}") else grade(k, before(k.inputs[0]), name = "key ${k.id}".takeIf { !k.on || k.strength == 0f } ?: k.id)
 
         /** The mask of a subject at the size of the picture, or some times smaller when it is soft. */
         private fun subject(l: Layer, m: Mattes.Three): Stage {
@@ -560,6 +568,52 @@ class Renderer(with: Renderer? = null) {
             return at
         }
 
+        /** What an effect makes of [b], where the masks of its node are. */
+        private fun effect(n: Node, b: Stage): Stage {
+            val u = n.use ?: return b; val t = Effects[u.type] ?: return b
+            val key = n.outside?.let { o -> area(recipe.nodes.first { it.id == o }) }
+            if (n.outside != null && key == null) return b
+            if (t.parts.any { it is EffectType.Pass && program(t, it) == null }) return b
+            val space = recipe.spaces.getValue(n.id); val id = "fx ${n.id}"
+            // A node after a mask of its own takes the picture that the mask was made from as it is.
+            val start = flat(convert("$id in", b, space, Log.SLOG3_CINE))
+            val values = t.knobs.associateWith { k -> t.values(u.v, k) }; val single = values.filterKeys { it.kind.size == 1 }.entries.associate { (k, v) -> k.name to v[0] }
+            val made = hashMapOf("image" to start); val moment = if (t.moves) u.us else 0L
+            for (p in t.parts) made[p.name] = when (p) {
+                is EffectType.Soft -> (p.sigma(single) * tall).let { s -> if (s.isNaN() || s < .3f) made.getValue(p.of) else soft("$id ${p.name}", made.getValue(p.of), s.coerceAtMost(tall)) }
+                is EffectType.Pass -> { val names = Fx.inputs(t, p); val from = names.filter { it != "last" }.map { it to made.getValue(it) }
+                    // The part that is remembered has the memory. Others only look at it, so it has to know the moment first.
+                    val keeper = t.remember?.let { r -> passes.steps.getOrPut("$id $r", ::Step) }; val less = t.remember?.let { r -> (t.parts.first { it.name == r } as EffectType.Pass).div } ?: 1
+                    pass("$id ${p.name}", from.map { it.second }, listOf(t.source, values.values.toList(), moment), p.div) { st ->
+                        keeper?.let { k -> k.present?.let { x -> if (x.first != moment) { val old = k.past?.second; k.past = x.takeIf { kotlin.math.abs(moment - x.first) <= LAST && x.second.width == wide(less) && x.second.height == high(less) }
+                            if (k.past == null) x.second.release(); old?.release(); k.present = null } } }
+                        val s = program(t, p)!!; GL.glUseProgram(s.id)
+                        from.forEachIndexed { i, (name, x) -> texture(i, GL.GL_TEXTURE_2D, x.texture); s.set("t_$name", i); s.set("d_$name", x.div.toFloat()) }
+                        val past = keeper?.past
+                        if ("last" in names) { val i = from.size; texture(i, GL.GL_TEXTURE_2D, past?.second?.texture ?: start.texture); s.set("t_last", i); s.set("d_last", if (past == null) start.div.toFloat() else less.toFloat()) }
+                        s.set("known", if (past != null) 1 else 0); s.set("uSize", wide(p.div).toFloat(), high(p.div).toFloat()); s.set("uWhole", w.toFloat(), h.toFloat()); s.set("aspect", w / crop[2] / tall)
+                        s.set("time", moment % 600_000_000 / 1e6f); s.set("seed", (moment / 1000 % 100_003).toFloat())
+                        for ((k, v) in values) s.set(k.name, *v.toFloatArray())
+                        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+                        if (p.name == t.remember) st.present = moment to keep(st.present?.second, st.picture!!)
+                    } }
+            }
+            val end = made.getValue(EffectType.PICTURE); val masked = n.grade.layers.isNotEmpty() || n.masked
+            if (!masked && n.strength == 1f) return convert("$id out", end, Log.SLOG3_CINE, space)
+            val area = if (masked) grade(n.copy(tool = Tool.GRADE, limit = true, strength = 1f), b, name = "key ${n.id}") else null
+            val put = pass(id, listOfNotNull(end, start, area), listOf(n.strength, masked)) {
+                val p = shared.put; GL.glUseProgram(p.id); texture(0, GL.GL_TEXTURE_2D, end.texture); texture(1, GL.GL_TEXTURE_2D, start.texture); area?.let { texture(2, GL.GL_TEXTURE_2D, it.texture) }
+                p.set("uTex", 0); p.set("uUnder", 1); p.set("uArea", 2); p.set("uStrength", n.strength); p.set("uMasked", if (masked) 1 else 0); GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            }
+            return convert("$id out", put, Log.SLOG3_CINE, space)
+        }
+        /** A copy of what a part made, for the next frame. */
+        private fun keep(old: Target?, from: Target): Target {
+            val to = old ?: Target(from.width, from.height, GL.GL_RGBA16F); to.bind()
+            GL.glUseProgram(shared.same.id); shared.same.set("uTex", 0); texture(0, GL.GL_TEXTURE_2D, from.texture); draw(shared.same, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+            from.bind(); return to
+        }
+
         private val splits by lazy { recipe.nodes.sourceOf() }
 
         /** The picture that reaches the node [until], or the one that leaves the graph. */
@@ -571,6 +625,7 @@ class Renderer(with: Renderer? = null) {
                     n.mixer -> mix(n)
                     !n.on || n.strength == 0f -> b
                     n.tool == Tool.SPACE -> convert(n.id, b, n.from, n.to)
+                    n.tool == Tool.EFFECT -> effect(n, b)
                     n.grade.neutral -> b
                     else -> grade(n, b)
                 }
@@ -628,6 +683,11 @@ class Renderer(with: Renderer? = null) {
         private fun high(div: Int) = (h + div - 1) / div
         private fun mine(t: Target) = generateSequence(1) { it * 2 }.takeWhile { it <= 64 }.any { wide(it) == t.width && high(it) == t.height }
     }
+
+    /** Null when the phone refuses it, so that a mistake in someone's own effect does not take the picture away. */
+    private fun program(t: EffectType, p: EffectType.Pass): Program? = shared.fx.getOrPut("${p.name}\n${t.source}") { runCatching { Program(Fx.shader(t, p)) }.onFailure { broken.putIfAbsent(t.source, it.message ?: "") }.getOrNull() }
+    /** Tries every shader of an effect and says what is wrong, or null. */
+    fun tryOut(t: EffectType): String? { for (p in t.parts) if (p is EffectType.Pass && program(t, p) == null) return broken[t.source]; return null }
 
     /** Blends between pixels only when the size changes. At 1:1 even a tiny weight would let neighbours leak in. */
     private fun smooth(t: Target, on: Boolean) {
@@ -857,6 +917,10 @@ class Renderer(with: Renderer? = null) {
 
     companion object {
         val WHOLE = listOf(0f, 0f, 1f, 1f)
+        /** How long ago a frame may be to count as the one before. */
+        private const val LAST = 210_000L
+        /** What was wrong with the text of effects that no shader could be made from. */
+        private val broken = java.util.concurrent.ConcurrentHashMap<String, String>()
         private const val BLEND = 0x0BE2; private const val CONSTANT_ALPHA = 0x8003; private const val ONE_MINUS_CONSTANT_ALPHA = 0x8004
         /** How far the looks for the edge of a subject reach, in pixels of the model's mask. Looking further finds more hair, but on moving clips it dropped parts of people and lit walls of a similar color. */
         private val LOOKS = floatArrayOf(1f, .5f, .25f)

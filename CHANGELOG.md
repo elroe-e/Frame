@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15
+- 37 effects that run on the graphics chip. Blur: even, box, motion, spin, zoom, lens, tilt and shift. Light: glow, rays, star points, halation, lens flare, vignette. Film: grain, wear, old film, video tape. Lens: distortion and color fringes, both ways. Repair: less noise, less noise over time, less flicker, dead pixels, patch, smooth skin, sharper edges, soft clip. Hide: mosaic. Warp: ripple, waves, twirl, bulge, mirror and kaleidoscope. Style: posterize, edges, emboss, newspaper.
+- On clips: the Effects tab of the Edit page puts up to 12 on a clip, one after the other, with an order, a switch and a strength for each. On an adjustment clip they work on everything below it. Effects can be copied to another clip.
+- As nodes: "+ Node", "Effect…" on the Color page. A mask limits where the effect works, so that a mosaic follows a face or skin is evened out only there.
+- All sliders, colors and places of an effect can change over time with keyframes. Places such as the middle of a twirl are dragged in the picture on the Edit page, and tapped on the Color page.
+- "Less noise over time" follows movement from frame to frame and keeps details. It compares frames that follow each other, so a paused picture shows it only after playing.
+- Your own effects, written as text or opened from a file. EFFECTS.md explains the language. Frame says which line is wrong.
+- Motion tab: round corners, a border and a shadow for clips that do not fill the frame, and "Several clips at once…", which shares the frame between the clips on several tracks, with or without gaps.
+- Not in this version: masks for the effects on the Edit page (use a node or an adjustment clip), effects on titles, and finding faces by itself (a subject mask does that).
+- Project format 18. Older projects open as before.
+
 ## 0.14
 - The Deliver page makes files of many kinds: H.265, H.264 and AV1 video, ProRes for other programs, every frame as a PNG, TIFF or EXR picture, and only the sound as WAV, AAC or FLAC.
 - Ready-made settings for YouTube, TikTok, Instagram, X, a master file and a file for review. Your own can be kept under a name.

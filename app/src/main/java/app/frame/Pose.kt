@@ -41,8 +41,38 @@ data class Pose(val values: Map<Prop, Float> = emptyMap(), val keys: Map<Prop, A
     }
 }
 
+/**
+ * What is around a picture that does not fill the frame. [round] is a share of half its shorter side. [border], [soft] and [away] are
+ * shares of the height of the frame. The shadow falls toward [angle], where 0 is right and 90 is down.
+ */
+data class Decor(val round: Float = 0f, val border: Float = 0f, val color: Int = 0xFFFFFF, val shadow: Float = 0f, val soft: Float = .03f, val away: Float = .015f, val angle: Float = 45f) {
+    fun toJson(): JSONObject = JSONObject().put("round", round.toDouble()).put("border", border.toDouble()).put("color", color).put("shadow", shadow.toDouble()).put("soft", soft.toDouble()).put("away", away.toDouble()).put("angle", angle.toDouble())
+    companion object { fun fromJson(j: JSONObject): Decor {
+        fun f(n: String) = j.getDouble(n).toFloat()
+        return Decor(f("round"), f("border"), j.getInt("color"), f("shadow"), f("soft"), f("away"), f("angle"))
+    } }
+}
+
+/** Ways to show several clips at once: each place as left, top, width and height in the frame, from the lowest track up. */
+enum class Layout(val label: String, val places: List<Box>) {
+    BESIDE("Side by side", listOf(Box(0f, 0f, .5f, 1f), Box(.5f, 0f, .5f, 1f))), STACKED("One above the other", listOf(Box(0f, 0f, 1f, .5f), Box(0f, .5f, 1f, .5f))),
+    THREE("Three beside each other", List(3) { Box(it / 3f, 0f, 1 / 3f, 1f) }), LARGE("One large, two small", listOf(Box(0f, 0f, 2 / 3f, 1f), Box(2 / 3f, 0f, 1 / 3f, .5f), Box(2 / 3f, .5f, 1 / 3f, .5f))),
+    FOUR("Four", List(4) { Box(it % 2 * .5f, it / 2 * .5f, .5f, .5f) }), NINE("Nine", List(9) { Box(it % 3 / 3f, it / 3 / 3f, 1 / 3f, 1 / 3f) });
+}
+
+/** Puts pieces into the places of a layout, each cut so that it fills its place. [gap] is a share of the frame's height. */
+fun Timeline.laid(ids: List<String>, how: Layout, gap: Float, shape: (Segment) -> Pair<Int, Int>): Timeline = map { s ->
+    val p = how.places.getOrNull(ids.indexOf(s.id)) ?: return@map s; val g = gap / 2; val gx = g * height / width
+    // Half a gap on each side, and a whole one along the edge of the frame.
+    val l = p.x + if (p.x < .01f) gx * 2 else gx; val r = p.x + p.w - if (p.x + p.w > .99f) gx * 2 else gx; val t = p.y + if (p.y < .01f) g * 2 else g; val b = p.y + p.h - if (p.y + p.h > .99f) g * 2 else g
+    val at = app.frame.gl.Compositor.place(shape(s), width to height, s.fill); val z = maxOf((r - l) / at.w, (b - t) / at.h).coerceIn(Prop.ZOOM.lo, Prop.ZOOM.hi)
+    val x = ((1 - (r - l) / (at.w * z)) / 2).coerceIn(0f, .49f); val y = ((1 - (b - t) / (at.h * z)) / 2).coerceIn(0f, .49f)
+    val v = mapOf(Prop.ZOOM to z, Prop.X to (l + r) / 2 - .5f, Prop.Y to (t + b) / 2 - .5f, Prop.ANGLE to 0f, Prop.LEFT to x, Prop.RIGHT to x, Prop.TOP to y, Prop.BOTTOM to y)
+    s.copy(pose = s.pose.copy(values = s.pose.values + v, keys = s.pose.keys - v.keys))
+}
+
 /** A [Pose] at one moment. */
-data class Posed(val x: Float, val y: Float, val zoom: Float, val angle: Float, val left: Float, val top: Float, val right: Float, val bottom: Float, val soft: Float, val flipX: Boolean, val flipY: Boolean) {
+data class Posed(val x: Float, val y: Float, val zoom: Float, val angle: Float, val left: Float, val top: Float, val right: Float, val bottom: Float, val soft: Float, val flipX: Boolean, val flipY: Boolean, val decor: Decor? = null) {
     companion object { val REST = Posed(0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, false, false) }
 
     /** From a place in the picture to the place in the timeline's frame, both in shares from 0 to 1. [at] is where the picture lies without the pose. */
@@ -59,9 +89,9 @@ data class Posed(val x: Float, val y: Float, val zoom: Float, val angle: Float, 
 fun Segment.value(p: Prop, us: Long): Float = pose.keys[p]?.at(clock(us))?.get(0) ?: if (p == Prop.OPACITY) opacity else pose.values[p] ?: p.rest
 
 fun Segment.posed(us: Long): Posed? {
-    if (pose.plain || pose.keys.keys == setOf(Prop.OPACITY) && pose.copy(keys = emptyMap()).plain) return null
+    if (pose.plain || pose.keys.keys == setOf(Prop.OPACITY) && pose.copy(keys = emptyMap()).plain) return decor?.let { Posed.REST.copy(decor = it) }
     fun v(p: Prop) = value(p, us)
-    return Posed(v(Prop.X), v(Prop.Y), v(Prop.ZOOM), v(Prop.ANGLE), v(Prop.LEFT), v(Prop.TOP), v(Prop.RIGHT), v(Prop.BOTTOM), v(Prop.SOFT), pose.flipX, pose.flipY)
+    return Posed(v(Prop.X), v(Prop.Y), v(Prop.ZOOM), v(Prop.ANGLE), v(Prop.LEFT), v(Prop.TOP), v(Prop.RIGHT), v(Prop.BOTTOM), v(Prop.SOFT), pose.flipX, pose.flipY, decor)
 }
 
 private fun Anim.near(clock: Long) = keys.firstOrNull { abs(it.us - clock) <= Pose.NEAR }?.us

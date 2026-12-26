@@ -100,6 +100,7 @@ import app.frame.value
 import app.frame.titled
 import app.frame.trim
 import app.frame.visible
+import app.frame.color.Effects
 import app.frame.color.Corner
 import app.frame.color.Footage
 import app.frame.color.Grade
@@ -1443,7 +1444,7 @@ class MainActivity : Activity() {
         if (s == null || m == null || us !in s.startUs until s.endUs) { guides.outline = null; return }
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize()); guides.picture = f
         val q = s.posed(us) ?: Posed.REST; val w = q.forth(Compositor.place(if (s.titled) viewSize() else m.shape, viewSize(), s.fill), viewSize())
-        guides.outline = (if (text) (clipPanel.text.outline() ?: run { guides.outline = null; return }).toList().chunked(2) { it[0] to it[1] } else listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom)).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
+        guides.outline = (if (text) (clipPanel.text.outline() ?: run { guides.outline = null; return }).toList().chunked(2) { it[0] to it[1] } else if (clipPanel.part == ClipPanel.Part.EFFECTS) clipPanel.effects.outline() ?: run { guides.outline = null; return } else listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom)).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
     }
 
     private fun placeShape() {
@@ -1525,7 +1526,14 @@ class MainActivity : Activity() {
     /** Lays a still over the picture, or takes it away. */
     internal fun comparing(c: Compare?) { preview.compare = c; show() }
 
-    private fun picked(x: Float, y: Float) = if (reading) preview.pick(seg?.id ?: "", Node.START, x, y, plain = true) { read(it) } else if (warping) preview.pick(seg?.id ?: "", nodePath(), x, y, warper = true) { (h, s, v) -> shape.picking = false; warping = false; extras.found(h, s, v) } else if (forWhite) preview.pick(seg?.id ?: "", nodePath(), x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", nodePath(), x, y) { (h, s, v) ->
+    internal fun addEffect() { if (seg != null) chooseEffect(this) { grading.effect(it); openTab(0) } }
+
+    private var pointing: ((Float, Float) -> Unit)? = null
+    /** Asks for a place in the picture. */
+    internal fun point(f: (Float, Float) -> Unit) { grading.settle(); reading = false; warping = false; forWhite = false; pointing = f; shape.picking = true; shape.asks = PLACE; show() }
+
+    private fun picked(x: Float, y: Float): Unit = pointing.takeIf { shape.asks == PLACE }.let { f -> pointing = null; if (f != null) { shape.picking = false; f(x, y) } else color(x, y) }
+    private fun color(x: Float, y: Float) = if (reading) preview.pick(seg?.id ?: "", Node.START, x, y, plain = true) { read(it) } else if (warping) preview.pick(seg?.id ?: "", nodePath(), x, y, warper = true) { (h, s, v) -> shape.picking = false; warping = false; extras.found(h, s, v) } else if (forWhite) preview.pick(seg?.id ?: "", nodePath(), x, y, plain = true) { white(it) } else preview.pick(seg?.id ?: "", nodePath(), x, y) { (h, s, v) ->
         val l = grade.layers.getOrNull(layerAt) ?: return@pick
         // Several colors can be tapped one after another.
         if (l.kind != KeyKind.COLORS) shape.picking = false
@@ -1618,10 +1626,10 @@ class MainActivity : Activity() {
             // Fixed here, because the drawing thread reads them later.
             val steady = if (s.made) null else project.steadied(s, m)
             val (w, h) = if (s.made) x.shape else i.width to i.height
-            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() } || x.title?.let { it.come != null || it.go != null || it.roll } == true, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
+            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || (s.nodes + s.effects + if (s.made) x.t.nodes else emptyList()).any { it.keys.isNotEmpty() || it.use?.let { u -> Effects[u.type]?.moves } == true } || x.title?.let { it.come != null || it.go != null || it.roll } == true, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
                 { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) },
                 s.paint, s.adjusts, if (s.line == null) null else x.inside.map(::view), x::hides, { at, us ->
-                x.recipe(at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log || r.done) r.out else recorded(m)) }
+                x.recipe(at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && (n.tool == Tool.GRADE || n.tool == Tool.EFFECT) || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log || r.done) r.out else recorded(m)) }
             }, x.title?.let { w -> letters(s.id, Triple(x.canvas, w, x.ownFrom to x.ownTo)) }, x::turning)
         }
         textsNow = HashMap(); val pieces = project.document.sheets(line).map(::view); texts = textsNow
@@ -1998,5 +2006,5 @@ class MainActivity : Activity() {
 
     private val CLIPS = arrayOf("video/*", "audio/*")
 
-    private companion object { const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7; const val STABILIZE = 8 }
+    private companion object { const val PLACE = "Tap the place in the picture"; const val PICK_CLIPS = 1; const val PICK_LUT = 2; const val PICK_POOL = 3; const val PICK_FILE = 4; const val PICK_FOLDER = 5; const val WHEELS = 1; const val WARPER = 4; const val MASKS = 6; const val LOOK = 7; const val STABILIZE = 8 }
 }

@@ -43,19 +43,21 @@ internal class Grading(private val a: MainActivity) {
     val path get() = scope.path + node.id
     /** What the times of this grade's keys count from: the clip's file, or the start of the timeline. */
     private val timeUs: Long get() = a.line.rate.floor(a.posUs.coerceIn(0, maxOf(0, a.line.endUs - 1))).let { t -> if (scope == Scope.ALL) t else seg?.mediaTime(t) ?: 0 }
-    private val canKey get() = seg != null && (scope == Scope.CLIP || scope == Scope.ALL) && node.tool == Tool.GRADE
+    private val canKey get() = seg != null && (scope == Scope.CLIP || scope == Scope.ALL) && works
+    /** Whether it has settings that can change over time, and masks. */
+    private val works get() = node.tool == Tool.GRADE || node.tool == Tool.EFFECT
     val grade get() = if (seg == null) Grade() else node.gradeAt(timeUs)
     /** Times of the timeline at which the node has keys. */
     val marks: List<Long> get() { val s = seg ?: return emptyList(); return if (!canKey) emptyList() else if (scope == Scope.ALL) node.times else node.times.map(s::timeOf).filter { it >= s.startUs && it < s.endUs } }
 
     /** A control moved. Once a node has keyframes, every change makes or moves one at the playhead. */
-    fun change(g: Grade, done: Boolean) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.changed(g, timeUs, canKey && it.keys.isNotEmpty()) }, done) else a.toast("Choose a grade node first. This one is a ${node.tool.label.lowercase()} node.") }
+    fun change(g: Grade, done: Boolean) { if (node.tool == Tool.GRADE || node.tool == Tool.EFFECT && g.copy(layers = emptyList()) == node.gradeAt(timeUs).copy(layers = emptyList())) put(nodes.change(node.id) { it.changed(g, timeUs, canKey && it.keys.isNotEmpty()) }, done) else a.toast("Choose a grade node first. This one is a ${node.tool.label.lowercase()} node${if (node.tool == Tool.EFFECT) ", and its settings are on the Nodes tab" else ""}.") }
 
     /** Changes one of the node's masks at all of its keyframes. */
-    fun mask(i: Int, done: Boolean = true, f: (Layer) -> Layer) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.mask(i, f) }, done) }
+    fun mask(i: Int, done: Boolean = true, f: (Layer) -> Layer) { if (works) put(nodes.change(node.id) { it.mask(i, f) }, done) }
 
     /** Has one of the node's masks follow another subject. */
-    fun follow(i: Int, subject: Int) { if (node.tool == Tool.GRADE) put(nodes.change(node.id) { it.follow(i, subject) }, true) }
+    fun follow(i: Int, subject: Int) { if (works) put(nodes.change(node.id) { it.follow(i, subject) }, true) }
 
     /** Puts a mask that goes along with something right in this frame. */
     fun pin(i: Int, l: Layer, from: Long, done: Boolean) = put(nodes.change(node.id) { it.pinned(i, l, timeUs, from) }, done)
@@ -103,7 +105,7 @@ internal class Grading(private val a: MainActivity) {
 
     /** Everything that can be put into the graph. */
     private fun chooseNew() {
-        val all = listOfNotNull("Node after this one" to { add("after") }, ("Color space" to { add("space") }).takeIf { scope == Scope.CLIP || scope == Scope.ALL }, "White balance" to { balance() },
+        val all = listOfNotNull("Node after this one" to { add("after") }, ("Color space" to { add("space") }).takeIf { scope == Scope.CLIP || scope == Scope.ALL }, "Effect…" to { chooseEffect(a) { t -> effect(t) } }, "White balance" to { balance() },
             "Node before this one" to { add("before") }, "Parallel node" to { add("beside") }, "Layer node" to { add("layer") }, "Outside node, where this one's masks do not work" to { add("outside") })
         AlertDialog.Builder(a).setTitle("Add to node ${nodes.number(node.id)}").setItems(all.map { it.first }.toTypedArray()) { _, i -> all[i].second() }.setNegativeButton("Cancel", null).show()
     }
@@ -129,6 +131,8 @@ internal class Grading(private val a: MainActivity) {
         at = n.id
         put(next)
     }
+    fun effect(t: EffectType) { val l = nodes; val n = Node(l.free(), tool = Tool.EFFECT, use = Use(t.id)); val now = node.id; at = n.id; put(l.after(now, n))
+        if (t.remember != null) a.toast("${t.label} compares frames, so press play to see it. The export always has it.") }
     /** A node of its own ahead of all others, and straight on to picking what should be white. */
     private fun balance() { val l = nodes; val n = Node(l.free(), label = "White balance"); at = n.id; put(l.after(Node.START, n)); a.pickWhite(true) }
     private fun recipe(l: List<Node>) = Recipe(l, a.media?.footage ?: Footage(), working = a.line.color.working)
@@ -166,6 +170,8 @@ internal class Grading(private val a: MainActivity) {
     private val graph = GraphView(a, ::choose, ::toggle, ::switchOutput) { id -> choose(id); nodeMenu(graphView()) }
     private fun graphView(): View = graph
     private val strength = Slider(a, "Strength", 0f, 1f, 1f, { "%.0f%%".format(it * 100) }) { v, end -> put(nodes.change(node.id) { it.copy(strength = v) }, end) }
+    private val knobs = EffectRows(a, { k -> a.point { x, y -> knob(k.name, listOf(x, y), true) } }, ::knob)
+    private fun knob(name: String, v: List<Float>, done: Boolean) = put(nodes.change(node.id) { it.used(name, v, timeUs, canKey && it.keys.isNotEmpty()) }, done)
     private val head = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     private val rows = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
     val nodesPage = LinearLayout(a).apply {
@@ -195,7 +201,7 @@ internal class Grading(private val a: MainActivity) {
         // While the picture plays this runs for every frame, so pages out of sight are left alone.
         fun open(v: View) = (v.parent as? View)?.visibility == View.VISIBLE
         graph.nodes = nodes; graph.chosen = n.id
-        if (open(nodesPage)) fillNodes(n)
+        if (open(nodesPage)) { fillNodes(n); if (n.tool == Tool.EFFECT) knobs.fill(Effects[n.use!!.type], n.useAt(timeUs).v) }
         if (open(galleryPage)) fillGallery()
     }
 
@@ -220,6 +226,7 @@ internal class Grading(private val a: MainActivity) {
         Tool.SPACE -> "${n.from.label} to ${n.to.label}"
         Tool.PARALLEL -> "Adds up what its ${n.inputs.size} branches do"
         Tool.LAYER -> "Lays ${n.inputs.size} branches over each other" + if (n.blend == Blend.NORMAL) "" else ", ${n.blend.label.lowercase()}"
+        Tool.EFFECT -> Effects[n.use!!.type]?.says ?: "This effect is not on this phone, so the picture stays as it is"
         Tool.GRADE -> {
             val g = n.gradeAt(timeUs); val was = Grade()
             fun changed(vararg p: String) = p.any { Param[it]!!.let { p -> p.get(g) != p.get(was) } } || p.any { it in n.keys }
@@ -235,7 +242,7 @@ internal class Grading(private val a: MainActivity) {
     private fun fillNodes(n: Node) {
         val r = a.recipe(); val finished = r?.finished == true; val end = r?.end ?: Log.SLOG3_CINE; val converts = !finished && out.converts
         graph.output = converts
-        val key = listOf(nodes.map { it.copy(strength = 1f) to about(it) }, n.id, scope, group, seg?.id, seg?.out == null, out.copy(lutMix = 1f), finished, end, a.transformOn, a.line.color, scopes())
+        val key = listOf(nodes.map { it.copy(strength = 1f, use = it.use?.copy(v = emptyMap()), keys = if (it.tool == Tool.EFFECT) it.keys.mapValues { app.frame.color.Anim(emptyList()) } else it.keys) to about(it) }, n.id, scope, group, seg?.id, seg?.out == null, out.copy(lutMix = 1f), finished, end, a.transformOn, a.line.color, scopes())
         if (key == nodesShown) return
         nodesShown = key
         head.removeAllViews(); rows.removeAllViews()
@@ -262,12 +269,13 @@ internal class Grading(private val a: MainActivity) {
         }
         a.options(listOfNotNull(Triple(if (n.on) "Turn off" else "Turn on", false) { toggle(n.id) }, Triple("Name…", false) { rename(n) },
             Triple("Only in its masks", n.limit) { if (n.grade.layers.isEmpty()) a.toast("Add a mask on the Masks tab first.") else edit { it.copy(limit = !it.limit) } }.takeIf { n.tool == Tool.GRADE },
-            Triple("Areas of nodes…", n.areas.isNotEmpty()) { chooseAreas(n) }.takeIf { n.tool == Tool.GRADE },
+            Triple("Areas of nodes…", n.areas.isNotEmpty()) { chooseAreas(n) }.takeIf { works },
             Triple("Copy", false) { copiedNode = n; a.toast("Node copied") },
-            Triple("Paste", false) { val c = copiedNode; if (c == null) a.toast("Copy a node first.") else edit { it.copy(grade = c.grade, tool = c.tool, label = c.label, limit = c.limit, strength = c.strength, from = c.from, to = c.to, keys = c.keys) } },
-            Triple("Remove keyframes", false) { val g = grade; edit { it.copy(grade = g, keys = emptyMap()) } }.takeIf { n.keys.isNotEmpty() },
-            Triple("Reset", false) { edit { it.copy(grade = Grade(), keys = emptyMap(), strength = 1f) } }.takeIf { n.tool == Tool.GRADE }, Triple("Delete", false) { delete() }), rows, 3)
-        if (n.tool == Tool.GRADE) { (strength.parent as? ViewGroup)?.removeView(strength); rows.addView(strength, MATCH_PARENT, WRAP_CONTENT) }
+            Triple("Paste", false) { val c = copiedNode; if (c == null) a.toast("Copy a node first.") else edit { it.copy(grade = c.grade, tool = c.tool, label = c.label, limit = c.limit, strength = c.strength, from = c.from, to = c.to, keys = c.keys, use = c.use) } },
+            Triple("Remove keyframes", false) { val g = grade; val t = timeUs; edit { it.copy(grade = g, keys = emptyMap(), use = it.use?.let { u -> u.copy(v = n.useAt(t).v) }) } }.takeIf { n.keys.isNotEmpty() },
+            Triple("Reset", false) { edit { it.copy(grade = if (n.tool == Tool.EFFECT) it.grade else Grade(), keys = if (n.tool == Tool.EFFECT) it.keys.filterKeys { k -> !k.startsWith(Node.FX) } else emptyMap(), strength = 1f, use = it.use?.copy(v = emptyMap())) } }.takeIf { works }, Triple("Delete", false) { delete() }), rows, 3)
+        if (works) { (strength.parent as? ViewGroup)?.removeView(strength); rows.addView(strength, MATCH_PARENT, WRAP_CONTENT) }
+        if (n.tool == Tool.EFFECT) { (knobs.view.parent as? ViewGroup)?.removeView(knobs.view); rows.addView(knobs.view, MATCH_PARENT, WRAP_CONTENT); rows.addView(a.words("Masks on the Masks tab limit where it works.", 12f, Ui.DIM).apply { setPadding(dp(6), 0, dp(6), dp(4)) }) }
         nodes.filter { it.tool == Tool.LAYER }.forEach { m -> a.options(listOf(Triple("Layers blend: ${m.blend.label}", false) {
             AlertDialog.Builder(a).setTitle("Lay the branches over each other").setSingleChoiceItems(Blend.entries.map { it.label }.toTypedArray(), m.blend.ordinal) { d, i -> put(nodes.change(m.id) { it.copy(blend = Blend.entries[i]) }); d.dismiss() }.setNegativeButton("Cancel", null).show() }), rows, 1) }
         a.section("All nodes, in the order they run", rows)

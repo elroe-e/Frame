@@ -107,7 +107,7 @@ fun Timeline.replace(m: Media, at: Long): Timeline {
         val sound = s.id != old.id && s.link != null && s.link == old.link
         if (s.id == old.id || (sound && m.hasSound && laneOf(s.id)?.locked == false)) (part.first + s.startUs - old.startUs).let { from ->
             // Keys stay at their place in the piece. Grades shared between pieces belong to the old clip.
-            s.copy(media = m.id, paint = null, inUs = from, outUs = from + s.lengthUs, speed = null, pose = s.pose.timed { it + from - s.inUs }, nodes = s.nodes.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
+            s.copy(media = m.id, paint = null, inUs = from, outUs = from + s.lengthUs, speed = null, pose = s.pose.timed { it + from - s.inUs }, nodes = s.nodes.map { it.moved(from - s.inUs) }, effects = s.effects.map { it.moved(from - s.inUs) }, versions = s.versions.map { v -> v.copy(nodes = v.nodes.map { it.moved(from - s.inUs) }) })
                 .let { if (it.shared) it.copy(shared = false, version = null, versions = emptyList()) else it } } else s
     }.let { t -> // sound that reached beyond the picture keeps only what the new file has, in whole frames
         val zero = part.first - old.startUs; val length = m.info?.durationUs ?: 0

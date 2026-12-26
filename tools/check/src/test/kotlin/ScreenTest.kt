@@ -223,6 +223,37 @@ class ScreenTest {
             press(a, "WAV sound"); idle(); assertFalse("Frame rate" in words()); shot(a, "deliver-sound"); press(a, "Take off the list"); idle(); assertTrue(orders().isEmpty()); p.orders.forget("Dailies")
         }
     }
+    /** Effects on a clip and as a node, one's own effects, corners and layouts. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun effectsAndLayouts() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Edit page").performClick(); idle()
+            fun s() = p.document.timeline["s1"]!!
+            fun top() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            fun choose(n: String) { all(top().window!!.decorView).first { it.contentDescription == "Effect $n" }.performClick(); idle() }
+            fun slider(n: String) = all(a.window.decorView).filterIsInstance<Slider>().first { it.isShown && it.contentDescription.startsWith(n) }
+            a.chosen = setOf("s1", "s1.a"); a.show(); idle()
+            press(a, "Effects"); idle(); press(a, "+ Effect"); idle(); top().window!!.decorView.let { v -> val b = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888); v.draw(Canvas(b)); File("/tmp/shots/effects-list.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+            choose("Vignette"); assertEquals("Vignette", s().effects.single().use!!.type); shot(a, "effects-one")
+            // A keyframe, a change somewhere else, and back.
+            a.seekTo(0); idle(); find(a, "Keyframe for this effect").performClick(); idle(); a.seekTo(1_000_000); idle(); slider("Strength of").let { drag(it, it.width * .5f, 20f, it.width * .8f, 20f) }; slider("Strength -").let { drag(it, it.width * .5f, 20f, it.width * .8f, 20f) }; idle()
+            assertEquals(2, s().effects[0].times.size); assertTrue(s().effects[0].strength < 1.01f); assertEquals(-1.2f, s().effects[0].useAt(0).v["amount"]!![0], .01f); assertTrue(s().effects[0].useAt(1_000_000).v["amount"]!![0] > -1f); find(a, "Keyframe of the effect before").performClick(); idle(); assertEquals(0L, a.posUs)
+            // More of them, their order, off and gone.
+            press(a, "+ Effect"); idle(); choose("Mosaic"); press(a, "Hexagons"); idle(); assertEquals(1f, s().effects[1].use!!.v["shape"]!![0], 0f); find(a, "Move up Mosaic").performClick(); idle(); assertEquals(listOf("Mosaic", "Vignette"), s().effects.map { it.use!!.type }); assertEquals(listOf("1", "2"), s().effects.map { it.id })
+            find(a, "Turn off Mosaic").performClick(); idle(); assertFalse(s().effects[0].on); shot(a, "effects-two"); press(a, "Copy"); idle(); find(a, "Delete Mosaic").performClick(); idle(); assertEquals(1, s().effects.size); press(a, "Paste"); idle(); assertEquals(3, s().effects.size); find(a, "Undo").performClick(); idle(); assertEquals(1, s().effects.size)
+            // Motion: corners and a border.
+            press(a, "Motion"); idle(); slider("Round corners").let { drag(it, it.width * .1f, 20f, it.width * .6f, 20f) }; idle(); assertTrue(s().decor!!.round > .2f); all(a.window.decorView).first { it is TextView && it.text == "Several clips at once…" }.performClick(); idle(); assertTrue(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().startsWith("Put two clips"))
+            p.change { d -> d.withTimeline(d.timeline.copy(lanes = listOf(d.timeline.lanes[0].copy(items = listOf(s())), app.frame.Lane("v2", items = listOf(d.timeline["s2"]!!.copy(startUs = 0)))) + d.timeline.audio.map { it.copy(items = emptyList()) })) }; idle(); a.seekTo(0); a.chosen = setOf("s1"); a.show(); idle()
+            press(a, "Several clips at once…"); idle(); pickItem(0); assertEquals(-.25f, s().pose.values[app.frame.Prop.X]!!, .01f); assertEquals(.25f, p.document.timeline["s2"]!!.pose.values[app.frame.Prop.X]!!, .01f); shot(a, "layout")
+            // On the Color page it is a node, with masks.
+            find(a, "Color page").performClick(); idle(); press(a, "Nodes"); idle(); plus(a, "Effect"); choose("Twirl"); assertEquals("Twirl", s().nodes.last().use!!.type); shot(a, "effect-node")
+            slider("Turns").let { drag(it, it.width * .5f, 20f, it.width * .7f, 20f) }; idle(); assertTrue(s().nodes.last().use!!.v["amount"]!![0] > .5f)
+            press(a, "Middle: tap it in the picture"); idle(); val v = all(a.window.decorView).filterIsInstance<ShapeView>().single(); assertTrue(v.picking); drag(v, v.width * .4f, v.height / 2f, v.width * .4f, v.height / 2f); idle(); assertEquals("in the clip, which lies further left now", .65f, s().nodes.last().use!!.v["middle"]!![0], .05f); assertFalse(v.picking)
+            press(a, "Masks"); idle(); press(a, "+ Mask"); idle(); assertEquals(1, s().nodes.last().grade.layers.size); assertTrue(s().nodes.last().masked)
+            // One's own.
+            val dir = File(a.filesDir, "effects"); val t = app.frame.color.Effects.add(dir, "effect \"Test\" Own\npicture { return image(uv).bgr; }"); assertEquals("own:Test", t.id); app.frame.color.Effects.remove(dir, t.id)
+            app.frame.ui.OwnEffects(a).add("effect \"Test\"\npicture {"); idle(); assertTrue(all(top().window!!.decorView).filterIsInstance<TextView>().any { "never closed" in it.text }); top().dismiss()
+        }
+    }
     @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun mixesSound() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Audio page").performClick(); idle()

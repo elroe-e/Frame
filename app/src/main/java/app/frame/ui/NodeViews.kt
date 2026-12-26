@@ -22,7 +22,7 @@ import app.frame.color.places
 import kotlin.math.hypot
 
 /** What a node is called: its label, or what it does. */
-fun Node.title() = label.ifEmpty { when (tool) { Tool.SPACE -> to.label; Tool.GRADE -> if (outside != null) "Outside" else ""; else -> tool.label } }
+fun Node.title() = label.ifEmpty { when (tool) { Tool.SPACE -> to.label; Tool.GRADE -> if (outside != null) "Outside" else ""; Tool.EFFECT -> use?.type?.let { app.frame.color.Effects[it]?.label ?: it.removePrefix(app.frame.color.Effects.OWN) } ?: tool.label; else -> tool.label } }
 /** Mixers have no number. */
 fun List<Node>.number(id: String) = filter { !it.mixer }.indexOfFirst { it.id == id } + 1
 
@@ -96,7 +96,7 @@ class GraphView(c: Context, private val onChoose: (String) -> Unit, private val 
         for (n in nodes) {
             box.set(place(n.id)!!)
             val now = n.id == chosen
-            fill.color = if (n.tool == Tool.SPACE) 0xFF23364A.toInt() else Ui.RAISED
+            fill.color = if (n.tool == Tool.SPACE) 0xFF23364A.toInt() else if (n.tool == Tool.EFFECT) 0xFF3A2D4A.toInt() else Ui.RAISED
             c.drawRoundRect(box, 6 * d, 6 * d, fill)
             line.color = if (now) Ui.ACCENT else Ui.LINE; line.strokeWidth = (if (now) 2 else 1) * d
             c.drawRoundRect(box, 6 * d, 6 * d, line)

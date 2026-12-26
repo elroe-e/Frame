@@ -101,8 +101,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(17, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 18)) }
+        val j = d.toJson(); assertEquals(18, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 19)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -232,6 +232,30 @@ class DocumentTest {
         val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-16.json")!!.readText())); check(d, "0.12"); val t = d.timeline
         assertEquals(1, t.video.count { it.caps != null }); assertNotNull(t["ti"]!!.title); assertEquals(Way.WIPE, t.items.first { it.intro != null }.intro!!.way)
         assertTrue(d.timelines.all { x -> x.main.plain && x.buses.isEmpty() && x.lanes.all { it.strip.plain && it.bus == null } && x.items.all { it.sound == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    @Test fun opensVersion014Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-17.json")!!.readText())); check(d, "0.14"); val t = d.timeline
+        assertEquals("Voices", t.buses.single().name); assertTrue(t.audio.all { it.bus == "b1" && it.strip.db == -6f } && t.audio[0].items[0].sound != null && !t.main.plain)
+        assertTrue(d.timelines.all { x -> x.items.all { s -> s.effects.isEmpty() && s.decor == null && s.nodes.all { it.use == null } } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** Effects of a piece run after its grade, change with its keys, and are kept. Layouts fill their places to the pixel. */
+    @Test fun effectsCornersAndLayouts() {
+        val blur = Node("1", tool = app.frame.color.Tool.EFFECT, use = app.frame.color.Use("Blur")).used("size", listOf(0f), 0, true).used("size", listOf(1f), 2_000_000)
+        val l = listOf(blur, Node("9", tool = app.frame.color.Tool.EFFECT, use = app.frame.color.Use("Vignette"))).inRow(); assertEquals(listOf("1", "2"), l.map { it.id }); assertEquals(listOf("1"), l[1].inputs)
+        val d = start.withTimeline(start.timeline.change("s0") { it.copy(effects = l, decor = Decor(.2f, .01f, 0xff8800, .5f)) }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString()))); check(d, "effects")
+        val s = d.timeline["s0"]!!; val r = d.timeline.recipe(s, d[s.media]!!, s.timeOf(1_000_000)) { null }; assertEquals(s.nodes.size + 2, r.nodes.size); assertTrue(r.whole)
+        assertEquals(.5f, r.nodes[s.nodes.size].use!!.v["size"]!![0], .02f); assertEquals(r.nodes[s.nodes.size - 1].id, r.nodes[s.nodes.size].inputs[0]); assertFalse("round corners let through what is below", d.covers(s)); assertNotNull(s.posed(0)!!.decor)
+        val grain = listOf(Node("1", tool = app.frame.color.Tool.EFFECT, use = app.frame.color.Use("Film grain"))); val g = d.timeline.copy(groups = listOf(Group("g", "G", grain, grain))).change("s0") { it.copy(group = "g") }
+        assertEquals("grain is new in every frame for a group too", listOf(1_000_000L, 1_000_000L), g.recipe(g["s0"]!!, d[s.media]!!, s.timeOf(1_000_000)) { null }.nodes.mapNotNull { it.use }.filter { it.type == "Film grain" }.map { it.us })
+        // A cut keeps the keys at their place in the file.
+        val k = d.timeline.cut(d.timeline.rate.snap(s.startUs + 1_000_000)); assertTrue(k.video[0].items.take(2).all { it.effects == l && it.decor == s.decor })
+        val shape = { _: Segment -> 3840 to 2160 }
+        for (how in Layout.entries) for (gap in listOf(0f, .02f)) { val ids = d.timeline.video[0].items.map { it.id }; val t = d.timeline.laid(ids, how, gap, shape)
+            for ((i, id) in ids.withIndex()) { val p = how.places.getOrNull(i) ?: continue; val x = t[id]!!; val q = x.posed(x.startUs) ?: Posed.REST; val w = q.forth(app.frame.gl.Compositor.place(3840 to 2160, t.width to t.height, x.fill), t.width to t.height)
+                val a = w.x(q.left.toDouble(), q.top.toDouble()) to w.y(q.left.toDouble(), q.top.toDouble()); val b = w.x(1.0 - q.right, 1.0 - q.bottom) to w.y(1.0 - q.right, 1.0 - q.bottom); val g = gap * t.height / t.width
+                assertEquals(p.x + (if (p.x < .01f) g else g / 2).toDouble(), a.first, 1e-3); assertEquals(p.y + (if (p.y < .01f) gap else gap / 2).toDouble(), a.second, 1e-3); assertEquals(p.x + p.w - (if (p.x + p.w > .99f) g else g / 2).toDouble(), b.first, 1e-3); assertEquals(p.y + p.h - (if (p.y + p.h > .99f) gap else gap / 2).toDouble(), b.second, 1e-3) } }
     }
 
     /** Transitions borrow what the files hold beyond the cut, stand still where that is not enough, and never change the edit itself. */

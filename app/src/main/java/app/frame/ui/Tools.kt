@@ -255,7 +255,7 @@ internal class Tools(private val a: MainActivity) {
         slider("Blur", 0f, 1f, 0f, percent, { it.blur }) { copy(blur = it) }, slider("Sharpen", 0f, 1f, 0f, percent, { it.sharpen }) { copy(sharpen = it) }, slider("Sharpen size", 0f, 1f, .3f, percent, { it.sharpenSize }) { copy(sharpenSize = it) },
         slider("Midtone detail", -1f, 1f, 0f, { "%+.0f".format(it * 100) }, { it.detail }) { copy(detail = it) },
         slider("Mist", 0f, 1f, 0f, percent, { it.mist }) { copy(mist = it) }, slider("Mist size", 0f, 1f, .4f, percent, { it.mistSize }) { copy(mistSize = it) })
-    val effectsPage = column(*effects.map { it.first }.toTypedArray(), a.words("These work on the whole picture. To soften only a face, add a mask and turn on “Only in its masks” on the Nodes tab.", 12f, Ui.DIM).apply { setPadding(dp(16), dp(8), dp(16), dp(16)) })
+    val effectsPage = column(wide(a.button("Add an effect from the library…") { a.addEffect() }), *effects.map { it.first }.toTypedArray(), a.words("These work on the whole picture. To soften only a face, add a mask and turn on “Only in its masks” on the Nodes tab.", 12f, Ui.DIM).apply { setPadding(dp(16), dp(8), dp(16), dp(16)) })
 
     // ---- Warper ----
 

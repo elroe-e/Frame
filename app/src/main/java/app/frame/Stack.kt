@@ -155,7 +155,7 @@ fun List<Sheet>.seen(us: Long): List<Sheet> { val l = filter { us >= it.s.startU
 
 /** Whether a piece fills the frame and lets nothing through. */
 private fun fills(s: Segment, m: Media, t: Timeline): Boolean {
-    if (s.opacity < 1f || !s.pose.plain || s.blend != Blend.NORMAL || s.titled || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
+    if (s.opacity < 1f || !s.pose.plain || s.decor != null || s.blend != Blend.NORMAL || s.titled || s.steady?.let { it.on && it.zoom <= 1 } == true) return false
     if (s.media == Made.PAINT) return true
     val (w, h) = m.shape
     return s.fill || kotlin.math.abs(w.toDouble() * t.height / h / t.width - 1) < .002
