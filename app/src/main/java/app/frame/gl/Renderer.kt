@@ -131,6 +131,7 @@ class Renderer(with: Renderer? = null) {
         val copy by lazy { Program(Shaders.COPY) }
         val planar by lazy { Program(Shaders.PLANAR) }
         val paint by lazy { Program(Shaders.PAINT) }
+        val bare by lazy { Program(Shaders.BARE) }
     }
     private val shared: Programs = with?.shared ?: Programs()
     var source: Target? = null
@@ -220,6 +221,24 @@ class Renderer(with: Renderer? = null) {
         GL.glUseProgram(shared.same.id); shared.same.set("uTex", 0)
         texture(0, GL.GL_TEXTURE_2D, t.texture)
         draw(shared.same, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+    }
+
+    private var lettered: Pair<Any, Target>? = null
+    private var bits = 0
+    /** Text with how much of each place it covers. It is drawn and handed over only when [key] is another one than last time. */
+    fun letters(key: Any, w: Int, h: Int, draw: () -> android.graphics.Bitmap): Target {
+        lettered?.let { (k, t) -> if (k == key) return t }
+        val b = draw()
+        val t = lettered?.second?.takeIf { it.width == w && it.height == h } ?: run { lettered?.second?.release(); if (bits != 0) GL.glDeleteTextures(1, intArrayOf(bits), 0); bits = 0; Target(w, h, GL.GL_RGBA16F) }
+        val p = java.nio.ByteBuffer.allocateDirect(w * h * 4); b.copyPixelsToBuffer(p); p.position(0)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        if (bits == 0) { bits = newTexture(GL.GL_TEXTURE_2D, GL.GL_NEAREST); GL.glTexStorage2D(GL.GL_TEXTURE_2D, 1, GL.GL_RGBA8, w, h) }
+        GL.glBindTexture(GL.GL_TEXTURE_2D, bits); GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4); GL.glPixelStorei(GL.GL_UNPACK_ROW_LENGTH, 0)
+        GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, p)
+        t.bind(); GL.glUseProgram(shared.bare.id); texture(0, GL.GL_TEXTURE_2D, bits); shared.bare.set("uTex", 0)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+        lettered = key to t
+        return t
     }
 
     private var painted: Triple<app.frame.Paint, Int, Int>? = null

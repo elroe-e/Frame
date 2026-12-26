@@ -40,6 +40,13 @@ object Hdr {
     /** The PQ code of a brightness, and back. */
     fun pq(nits: Double) = (nits.coerceIn(0.0, 10000.0) / 10000).pow(2610 / 16384.0).let { ((3424 / 4096.0 + 2413 / 128.0 * it) / (1 + 2392 / 128.0 * it)).pow(2523 / 32.0) }
     fun nits(pq: Double) = pq.coerceIn(0.0, 1.0).pow(32 / 2523.0).let { ((it - 3424 / 4096.0).coerceAtLeast(0.0) / (2413 / 128.0 - 2392 / 128.0 * it)).pow(16384 / 2610.0) * 10000 }
+    /** The signal for a color of ordinary video, given as 0xRRGGBB, in a finished picture of that kind. */
+    fun signal(m: Master, rgb: Int): FloatArray {
+        val c = DoubleArray(3) { (rgb shr (16 - 8 * it) and 255) / 255.0 }
+        if (!m.hdr) return FloatArray(3) { c[it].toFloat() }
+        val l = Gamut.REC709.to(Gamut.REC2020) * DoubleArray(3) { c[it].pow(2.4) }
+        return FloatArray(3) { (if (m == Master.HLG) hlg(l[it].coerceAtLeast(0.0) * PAPER) else pq(l[it] * PAPER)).toFloat() }
+    }
     /** The HLG code of a grey that a 1000 nit screen shows this bright. */
     fun hlg(nits: Double) = Log.HLG.encode((nits / 1000).pow(1 / GAMMA) * WHITE)
 

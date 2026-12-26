@@ -3,6 +3,10 @@ package app.frame.gl
 import android.opengl.GLES30 as GL
 import app.frame.Blend
 import app.frame.Posed
+import app.frame.Turning
+import app.frame.Way
+import app.frame.color.Hdr
+import app.frame.text.Letters
 import app.frame.color.Recipe
 import app.frame.motion.Warp
 
@@ -21,12 +25,16 @@ class Picture(
     val adjusts: Boolean = false,
     /** Has nothing of its own in the renderer: it is made of these, in a frame of [width] by [height]. */
     val inside: List<Picture>? = null,
+    /** Has nothing of its own in the renderer: it is text, laid out by these and drawn for a moment of the timeline. */
+    val letters: Letters? = null, val us: Long = 0,
+    /** The transition that it is in at that moment. */
+    val turning: Turning? = null,
 ) {
-    private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i)
+    private fun with(r: Recipe, i: List<Picture>?) = if (r == recipe && i === inside) this else Picture(renderer, r, rotation, width, height, fill, opacity, blend, matte, warp, pose, adjusts, i, letters, us, turning)
     /** The same picture on a screen that shows HDR, or one that does not. */
     fun seenOn(hdr: Boolean): Picture = with(recipe.seenOn(hdr), inside?.let { l -> l.map { it.seenOn(hdr) }.let { n -> if (n.indices.all { n[it] === l[it] }) l else n } })
     /** Whether it needs the others before it can be drawn. */
-    val made get() = adjusts || inside != null
+    val made get() = adjusts || inside != null || letters != null || turning != null
 }
 
 /** What helps to judge a picture while working on it: [bands] of [Exposure] in place of its colors, and stripes from the level [zebra] on. */
@@ -50,6 +58,8 @@ class Compositor {
         return t.first.also { flat = it }
     }
     private val veil by lazy { Program(Shaders.VEIL) }
+    private val pass by lazy { Program(Shaders.PASS) }
+    private val misty = arrayOfNulls<Target>(2)
     /** Targets that are free, for putting pictures together before they are used. */
     private val free = ArrayList<Target>()
     private fun take(w: Int, h: Int) = free.indexOfLast { it.width == w && it.height == h }.let { if (it < 0) null else free.removeAt(it) } ?: Target(w, h, GL.GL_RGBA16F)
@@ -111,11 +121,11 @@ class Compositor {
     }
 
     /** Puts the picture in [t] over [under], into [to]. */
-    private fun lay(t: Target, under: Target, to: Target, p: Picture) {
+    private fun lay(t: Target, under: Target, to: Target, p: Picture, opacity: Float = p.opacity) {
         to.bind()
         GL.glUseProgram(blend.id)
         for ((i, x) in listOf(t, under).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, x.texture) }
-        blend.set("uTex", 0); blend.set("uUnder", 1); blend.set("uMode", p.blend.ordinal); blend.set("uOpacity", p.opacity); blend.set("uAtop", if (p.adjusts) 1 else 0)
+        blend.set("uTex", 0); blend.set("uUnder", 1); blend.set("uMode", p.blend.ordinal); blend.set("uOpacity", opacity); blend.set("uAtop", if (p.adjusts) 1 else 0)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
     }
 
@@ -123,27 +133,78 @@ class Compositor {
     private fun stack(l: List<Picture>, canvas: Pair<Int, Int>, w: Int, h: Int, ground: Float, chain: Int): Target {
         var under = take(w, h)
         under.bind(); GL.glClearColor(0f, 0f, 0f, ground); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-        for (p in l) {
-            if (p.opacity <= 0f) continue
-            // How much of each place is there, when it is made of others.
-            var there: Target? = null
-            if (p.adjusts) p.renderer.load(under)
-            else if (p.inside != null) {
-                // About as large as it will be seen, in steps, and never larger than it is.
-                val wide = w * place(p.width to p.height, canvas, p.fill).w * (p.pose?.zoom ?: 1f)
-                val k = (kotlin.math.ceil(wide / p.width * 8 - .05) / 8).coerceIn(.125, 1.0)
-                val t = stack(p.inside, p.width to p.height, maxOf(2, Math.round(p.width * k).toInt()), maxOf(2, Math.round(p.height * k).toInt()), 0f, chain)
-                p.renderer.load(t); there = t
-            }
+        var i = 0
+        while (i < l.size) {
+            val p = l[i++]; val t = p.turning; val n = l.getOrNull(i)
+            // Of two pictures in one transition the later one follows. While that is not there yet, the first shows as it is.
+            val pair = n?.takeIf { t != null && t.leaves && t.partner != null && n.turning?.let { !it.leaves && it.fromUs == t.fromUs && it.partner != null } == true }
             val top = take(w, h)
-            top.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
-            part(p, canvas, Box(0f, 0f, w.toFloat(), h.toFloat()), 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false, there) }
-            there?.let(::give)
+            draw(p, top, under, canvas, chain)
             val next = take(w, h)
-            lay(top, under, next, p)
+            if (pair != null) {
+                i++
+                val to = take(w, h); draw(pair, to, under, canvas, chain)
+                val both = take(w, h); pass(t!!, t.at(pair.us), top, to, both, false, p)
+                lay(both, under, next, if (t.at(pair.us) < .5f) p else pair, 1f)
+                give(to); give(both)
+            } else if (t != null && t.partner == null) {
+                val none = take(w, h); none.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+                val both = take(w, h); pass(t, t.at(p.us), if (t.leaves) top else none, if (t.leaves) none else top, both, true, p)
+                lay(both, under, next, p, 1f)
+                give(none); give(both)
+            } else lay(top, under, next, p)
             give(top); give(under); under = next
         }
         return under
+    }
+
+    /** Draws one picture by itself into [top], where nothing else is. In a transition its opacity counts already. */
+    private fun draw(p: Picture, top: Target, under: Target, canvas: Pair<Int, Int>, chain: Int) {
+        val w = top.width; val h = top.height
+        top.bind(); GL.glClearColor(0f, 0f, 0f, 0f); GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        if (p.opacity <= 0f) return
+        // How much of each place is there, when it is made of others.
+        var there: Target? = null; var mine = true
+        if (p.adjusts) p.renderer.load(under)
+        else if (p.inside != null || p.letters != null) {
+            // About as large as it will be seen, in steps, and never larger than it is. Text can be as large as it likes, up to what chips can hold.
+            val wide = w * place(p.width to p.height, canvas, p.fill).w * (p.pose?.zoom ?: 1f)
+            val k = (kotlin.math.ceil(wide / p.width * 8 - .05) / 8).coerceIn(.125, if (p.letters != null) maxOf(1.0, minOf(4.0, 4096.0 / maxOf(p.width, p.height))) else 1.0)
+            val tw = maxOf(2, Math.round(p.width * k).toInt()); val th = maxOf(2, Math.round(p.height * k).toInt())
+            val t = if (p.letters != null) p.renderer.letters(p.letters.key(p.us, tw, th), tw, th) { p.letters.draw(p.us, tw, th) }.also { mine = false } else stack(p.inside!!, p.width to p.height, tw, th, 0f, chain)
+            p.renderer.load(t); there = t
+        }
+        top.bind()
+        part(p, canvas, Box(0f, 0f, w.toFloat(), h.toFloat()), 0, 0, w, h, false) { crop -> paint(p, 0f, false, crop, chain, canvas, false, there) }
+        if (mine) there?.let(::give)
+        if (p.turning != null && p.opacity < 1) {
+            top.bind()
+            GL.glEnable(BLENDS); GL.glBlendColor(0f, 0f, 0f, p.opacity); GL.glBlendFuncSeparate(GL.GL_ZERO, GL.GL_ONE, GL.GL_ZERO, CONSTANT)
+            GL.glUseProgram(veil.id); GL.glActiveTexture(GL.GL_TEXTURE0); GL.glBindTexture(GL.GL_TEXTURE_2D, under.texture); veil.set("uTex", 0)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3); GL.glDisable(BLENDS)
+        }
+    }
+
+    private fun pass(t: Turning, part: Float, from: Target, to: Target, into: Target, lone: Boolean, p: Picture) {
+        var a = from; var b = to
+        // Blurring wants smaller copies, which only some targets hold.
+        if (t.how.way == Way.BLUR) for (i in 0..1) {
+            val m = misty[i]?.takeIf { it.width == from.width && it.height == from.height } ?: run { misty[i]?.release(); Target(from.width, from.height, GL.GL_RGBA16F, true).also { misty[i] = it } }
+            copyTo(if (i == 0) from else to, m); m.shrink(); if (i == 0) a = m else b = m
+        }
+        into.bind()
+        GL.glUseProgram(pass.id)
+        for ((i, x) in listOf(a, b).withIndex()) { GL.glActiveTexture(GL.GL_TEXTURE0 + i); GL.glBindTexture(GL.GL_TEXTURE_2D, x.texture) }
+        pass.set("uFrom", 0); pass.set("uTo", 1); pass.set("uWay", t.how.way.ordinal); pass.set("uPart", part); pass.set("uAspect", into.width.toFloat() / into.height); pass.set("uSoft", t.how.soft)
+        val r = Math.toRadians(t.how.angle.toDouble()); pass.set("uGo", Math.round(Math.cos(r) * 1e4) / 1e4f, Math.round(Math.sin(r) * 1e4) / 1e4f); pass.set("uSize", into.width.toFloat(), into.height.toFloat())
+        pass.set("uColor", *Hdr.signal(p.recipe.master, t.how.color)); pass.set("uLone", if (lone) 1 else 0)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    }
+
+    private fun copyTo(from: Target, to: Target) {
+        val f = IntArray(1); from.bind(); GL.glGetIntegerv(GL.GL_FRAMEBUFFER_BINDING, f, 0); to.bind()
+        GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, f[0]); GL.glBlitFramebuffer(0, 0, from.width, from.height, 0, 0, to.width, to.height, GL.GL_COLOR_BUFFER_BIT, GL.GL_NEAREST)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0); to.bind()
     }
 
     /** Grades the part [crop] of a picture into the viewport. [there] says how much is there of one made of others. */
@@ -250,7 +311,7 @@ class Compositor {
     }
 
     companion object {
-        private const val BLENDS = 0x0BE2; private const val SOURCE_ALPHA = 0x0302
+        private const val BLENDS = 0x0BE2; private const val SOURCE_ALPHA = 0x0302; private const val CONSTANT = 0x8003
         /** Where a picture lies in the timeline's frame, both from 0 to 1: as large as it fits, or with [fill] as small as it covers. */
         fun place(picture: Pair<Int, Int>, canvas: Pair<Int, Int>, fill: Boolean): Box {
             val kx = canvas.first.toFloat() / picture.first; val ky = canvas.second.toFloat() / picture.second

@@ -611,6 +611,33 @@ class PipelineTest {
     }
     private fun assertEquals(a: Int, b: Int, by: Int) = assertEquals(a.toDouble(), b.toDouble(), by + .01)
 
+    /** Halfway through a transition each place shows what it should, at any size and whatever lies below. */
+    @Test fun passesFromOneToTheOther() {
+        val m = Compositor(); val e = List(3) { Renderer(r) }; val f = Footage(Log.REC709, Levels.AS_IS); val colors = listOf(0x204060, 0xE0A040, 0x00FF00)
+        val w = 320; val h = 180
+        fun p(i: Int, t: app.frame.Turning?, us: Long, opacity: Float = 1f): Picture { e[i].load(app.frame.Paint(app.frame.Fill.SOLID, colors[i]), w, h); return Picture(e[i], Recipe(emptyList(), f, Output()), 0, w, h, opacity = opacity, us = us, turning = t) }
+        fun shot(way: app.frame.Way, part: Float, angle: Float = 0f, lone: Boolean = false, w: Int = 320, h: Int = 180, vararg under: Picture): FloatArray { val how = app.frame.Passing(way, 1_000_000, app.frame.color.Ease.LINEAR, angle = angle, color = 0xFF0000, soft = 0f); val us = (part * 1_000_000).toLong()
+            val a = app.frame.Turning(how, 0, 1_000_000, true, "b"); val b = app.frame.Turning(how, 0, 1_000_000, false, if (lone) null else "a")
+            val l = under.toList() + listOfNotNull(if (lone) null else p(0, a, us), p(1, b, us)); return draw(w, h) { m.draw(l, 320 to 180, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, false) } }
+        fun at(o: FloatArray, x: Float, y: Float, w: Int = 320, h: Int = 180) = List(3) { (o[((y * h).toInt() * w + (x * w).toInt()) * 4 + it] * 255).roundToInt() }
+        fun rgb(c: Int) = List(3) { c shr (16 - 8 * it) and 255 }
+        fun near(a: List<Int>, b: List<Int>, by: Int = 2) = assertTrue("$a is not $b", a.zip(b).all { (x, y) -> kotlin.math.abs(x - y) <= by })
+        val a = rgb(colors[0]); val b = rgb(colors[1])
+        for (way in app.frame.Way.entries) { near(at(shot(way, 0f), .3f, .6f), a, 3); near(at(shot(way, .9999f), .3f, .6f), b, 3); near(at(shot(way, 0f, lone = true), .3f, .6f), if (way == app.frame.Way.DIP) listOf(0, 0, 0) else listOf(0, 0, 0)) }
+        near(at(shot(app.frame.Way.DISSOLVE, .5f), .5f, .5f), a.zip(b) { x, y -> (x + y) / 2 }); near(at(shot(app.frame.Way.DIP, .5f), .5f, .5f), listOf(255, 0, 0)); near(at(shot(app.frame.Way.BLUR, .5f), .5f, .5f), a.zip(b) { x, y -> (x + y) / 2 }, 4)
+        val light = at(shot(app.frame.Way.LIGHT, .5f), .5f, .5f); assertTrue(light.zip(a.zip(b) { x, y -> (x + y) / 2 }).all { (x, y) -> x >= y }); assertTrue(light[0] > (a[0] + b[0]) / 2 + 10)
+        // The same on the way to the right and down, small and large.
+        for ((w, h) in listOf(320 to 180, 1280 to 720)) {
+            val o = shot(app.frame.Way.WIPE, .5f, 0f, false, w, h); near(at(o, .25f, .5f, w, h), b); near(at(o, .75f, .5f, w, h), a); val d = shot(app.frame.Way.WIPE, .25f, 90f, false, w, h); near(at(d, .5f, .2f, w, h), b); near(at(d, .5f, .3f, w, h), a)
+            val c = shot(app.frame.Way.ROUND, .5f, 0f, false, w, h); near(at(c, .5f, .5f, w, h), b); near(at(c, .02f, .05f, w, h), a)
+            val s = shot(app.frame.Way.PUSH, .25f, 0f, false, w, h); near(at(s, .2f, .5f, w, h), b); near(at(s, .3f, .5f, w, h), a); near(at(shot(app.frame.Way.SLIDE, .75f, 180f, false, w, h), .2f, .5f, w, h), a)
+        }
+        // Coming out of a picture below, and with half its strength.
+        near(at(shot(app.frame.Way.DISSOLVE, .5f, 0f, true, 320, 180, p(2, null, 0)), .5f, .5f), b.zip(rgb(colors[2])) { x, y -> (x + y) / 2 })
+        val how = app.frame.Passing(app.frame.Way.DISSOLVE); val two = listOf(p(0, app.frame.Turning(how, 0, 1_000_000, true, "b"), 500_000, .5f), p(1, app.frame.Turning(how, 0, 1_000_000, false, "a"), 500_000, .5f)); val half = draw(w, h) { m.draw(two, w to h, Box(0f, 0f, w.toFloat(), h.toFloat()), 0f, false) }
+        near(at(half, .5f, .5f), a.zip(b) { x, y -> (x + y) / 4 }); e.forEach { it.release() }
+    }
+
     /** Fine stripes do not turn into coarse ones when a picture is made very small. */
     @Test fun smallPicturesStayClean() {
         val e = Renderer(r); val m = Compositor(); val w = 1920; val h = 1080; val y = java.nio.ByteBuffer.allocateDirect(w * h * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN); val u = java.nio.ByteBuffer.allocateDirect(w * h).order(java.nio.ByteOrder.LITTLE_ENDIAN)

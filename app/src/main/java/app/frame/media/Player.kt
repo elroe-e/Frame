@@ -476,11 +476,11 @@ class Player(
         fun inView(l: List<Playable>, us: Long, endUs: Long): List<Playable> {
             val at = us.coerceIn(0, maxOf(0, endUs - 1))
             val now = l.filter { at >= it.startUs && at < it.endUs }.sortedBy { it.lane }
-            return now.drop(maxOf(0, now.indexOfLast { it.covers }))
+            return now.drop(maxOf(0, now.indexOfLast { it.covers(at) }))
         }
 
         /** Times at which something may come into view. */
-        fun turns(l: List<Playable>, from: Long, to: Long) = l.flatMap { listOf(it.startUs, it.endUs) }.filter { it in (from + 1)..to }.distinct().sorted()
+        fun turns(l: List<Playable>, from: Long, to: Long) = l.flatMap { p -> listOf(p.startUs, p.endUs) + p.bare.flatMap { listOf(it.first, it.second) } }.filter { it in (from + 1)..to }.distinct().sorted()
 
         fun videoTrack(e: MediaExtractor) =
             (0 until e.trackCount).firstOrNull { e.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }

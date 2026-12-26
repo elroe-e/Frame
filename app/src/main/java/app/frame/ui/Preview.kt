@@ -58,8 +58,10 @@ class PieceView(
     val paint: Paint?, val adjusts: Boolean, val inside: List<PieceView>?,
     /** Whether it hides everything under it at a time of the timeline. */
     val hides: (Long) -> Boolean, val recipe: (Long, Long) -> Recipe,
+    /** Its text, if it shows one, and the transition that it is in at a time. */
+    val letters: app.frame.text.Letters? = null, val turning: (Long) -> app.frame.Turning? = { null },
 ) {
-    val made get() = paint != null || adjusts || inside != null
+    val made get() = paint != null || adjusts || inside != null || letters != null
     fun all(): List<PieceView> = listOf(this) + (inside?.flatMap { it.all() } ?: emptyList())
     fun at(us: Long) = us in startUs..lastUs
 }
@@ -306,7 +308,7 @@ class Preview(
 
     /** The start of the timeline's frame while it plays. Pieces with keyframes and another speed change with it. */
     @Volatile var playAt = 0L
-        set(v) { if (field == v) return; val was = field; field = v; if (shown.any { i -> pieces[slots[i].piece]?.let { it.clocked && it.moves } == true } || made.any { it.at(v) != it.at(was) || it.at(v) && it.moves }) requestRender() }
+        set(v) { if (field == v) return; val was = field; field = v; if (shown.any { i -> pieces[slots[i].piece]?.let { it.clocked && it.moves } == true } || made.any { it.at(v) != it.at(was) || it.at(v) && it.moves } || pieces.values.any { it.turning(v) != null || it.turning(was) != null }) requestRender() }
 
     /** The moment of the timeline that a piece's picture is drawn for. */
     private val now get() = if (stillAt >= 0) stillAt else playAt
@@ -416,7 +418,7 @@ class Preview(
         if (inside == null && !p.at(us)) return null
         val e = engines.getOrPut(p.id) { Engine(r) }; val t = us.coerceIn(p.startUs, p.lastUs)
         p.paint?.let { e.load(it, p.width, p.height) }
-        return Picture(e, p.recipe(t, t), 0, p.width, p.height, p.fill, p.opacity(t), p.blend, if (matte?.first == p.id) matte.second to matte.third else null, null, p.pose(t), p.adjusts, inside)
+        return Picture(e, p.recipe(t, t), 0, p.width, p.height, p.fill, p.opacity(t), p.blend, if (matte?.first == p.id) matte.second to matte.third else null, null, p.pose(t), p.adjusts, inside, p.letters, t, p.turning(t))
     }
 
     private fun picture(p: PieceView, s: Slot?, close: Boolean, matte: Triple<String, String, Int>?): Picture? {
@@ -424,7 +426,7 @@ class Preview(
         if (!take(s, p, close)) return null
         s.r!!.mattes = { p.matte(it, s.mediaUs) }; s.r!!.spots = { p.spot(it, s.mediaUs) }
         val turned = p.rotation % 180 != 0
-        return Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)))
+        return Picture(s.r!!, p.now(s), p.rotation, if (turned) p.height else p.width, if (turned) p.width else p.height, p.fill, p.opacity(p.at(s)), p.blend, if (matte != null && matte.first == s.piece) matte.second to matte.third else null, p.warp(s.mediaUs), p.pose(p.at(s)), us = now, turning = p.turning(now))
     }
 
     /** The two halves of a view for comparing side by side: whichever way shows larger pictures. */

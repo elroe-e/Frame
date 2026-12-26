@@ -79,6 +79,10 @@ import app.frame.linked
 import app.frame.move
 import app.frame.nameOf
 import app.frame.near
+import app.frame.before
+import app.frame.met
+import app.frame.pass
+import app.frame.passing
 import app.frame.onTop
 import app.frame.overwrite
 import app.frame.removeLane
@@ -93,6 +97,7 @@ import app.frame.Posed
 import app.frame.Prop
 import app.frame.posed
 import app.frame.value
+import app.frame.titled
 import app.frame.trim
 import app.frame.visible
 import app.frame.color.Corner
@@ -137,7 +142,7 @@ private enum class Page(val label: String, val icon: Int, val later: String = ""
     CUT("Cut", R.drawable.ic_cut, "Fast assembly and multicam arrive in version 0.17.\n\nFor now, cut and trim on the Edit page."),
     EDIT("Edit", R.drawable.ic_edit),
     COLOR("Color", R.drawable.ic_color),
-    AUDIO("Audio", R.drawable.ic_audio, "The mixer, voice-over and sound effects arrive in version 0.12.\n\nFor now, set volumes and mix tracks on the Edit page."),
+    AUDIO("Audio", R.drawable.ic_audio, "The mixer, voice-over and sound effects arrive in version 0.13.\n\nFor now, set volumes and mix tracks on the Edit page."),
     DELIVER("Deliver", R.drawable.ic_deliver),
 }
 
@@ -233,7 +238,7 @@ class MainActivity : Activity() {
     /** The piece that the color controls work on: a chosen one if the playhead is on it, or else the topmost picture. */
     internal val seg: Segment? get() {
         val l = project.document.visible(posUs, line)
-        return l.lastOrNull { it.id in chosen } ?: l.lastOrNull()
+        return l.lastOrNull { it.id in chosen } ?: l.lastOrNull { !it.titled } ?: l.lastOrNull()
     }
     internal val media get() = project.of(seg)
     private val grading by lazy { Grading(this) }
@@ -411,7 +416,7 @@ class MainActivity : Activity() {
             setTextColor(Ui.BG); typeface = Typeface.DEFAULT_BOLD; textSize = 13f
             setOnClickListener { zoomTo(Zoom()) }
         }
-        viewer = Viewer(this, { if (seg != null) showFull(!full) }, { x, y -> if (preview.zoom.scale > 1f) zoomTo(Zoom()) else zoomBy(3f, x, y, 0f, 0f) }, ::zoomBy).apply {
+        viewer = Viewer(this, { x, y -> if (!onText(x, y) && seg != null) showFull(!full) }, { x, y -> if (preview.zoom.scale > 1f) zoomTo(Zoom()) else zoomBy(3f, x, y, 0f, 0f) }, ::zoomBy).apply {
             setBackgroundColor(0xFF000000.toInt())
             addView(preview, MATCH_PARENT, MATCH_PARENT)
             shape = ShapeView(context, { l, end -> layer(end, true) { l } }, { f -> grading.mask(layerAt, f = f) }, ::picked)
@@ -437,7 +442,7 @@ class MainActivity : Activity() {
         deleteButton = icon(R.drawable.ic_delete, "Delete this piece") { deleteHere() }
         val transport = row(playButton, clock, undoButton, redoButton, splitButton, deleteButton, icon(R.drawable.ic_add, "Import clips") { pickClips() }.also { addButton = it })
             .apply { setPadding(dp(4), 0, dp(4), 0) }
-        val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (s.paint?.fill?.label ?: project[s.media]?.name ?: "") }
+        val name = { s: Segment -> (s.speed?.let { v -> (if (v.back > 0) "◀ " else "") + (if (v.turns.size == 1) ClipPanel.percent(v.turns[0].speed) else "Speed changes") + "  " } ?: "") + (s.paint?.fill?.label ?: s.title?.name ?: project[s.media]?.name ?: "") }
         track = TimelineView(this, true, ::thumb, name, object : TimelineView.Hands { override fun seek(us: Long) = seekTo(us) })
         tracks = TimelineView(this, false, ::thumb, name, hands)
         picture = LinearLayout(this).apply {
@@ -676,7 +681,7 @@ class MainActivity : Activity() {
         if (all.isNotEmpty()) {
             tool("Start here") { cutEdge(true) }
             tool("End here") { cutEdge(false) }
-            if ((one ?: a.singleOrNull()?.takeIf { v.isEmpty() })?.let { it.paint == null && !it.adjusts } == true) tool("Trim while playing") { startJog() }
+            if ((one ?: a.singleOrNull()?.takeIf { v.isEmpty() })?.let { it.paint == null && !it.adjusts && !it.titled } == true) tool("Trim while playing") { startJog() }
             tool("Make compound") { compound() }
             tool("Lift") { edit { lift(chosen) } }
             tool("Duplicate") { edit { duplicate(chosen) } }
@@ -684,6 +689,10 @@ class MainActivity : Activity() {
             if (linked) tool("Unlink") { edit { link(chosen, false) } } else if (all.size > 1) tool("Link") { edit { link(chosen, true) } }
             tool(if (all.all { it.on }) "Turn off" else "Turn on") { val on = !all.all { it.on }; edit { map { if (it.id in chosen) it.copy(on = on) else it } } }
         }
+        tool("+ Title") { TextPanel.templates(this) { t -> lay(Segment(newId(), Made.TITLE, nodes = listOf(Node("1")), title = t)) } }
+        tool("+ Transition") { addPass() }
+        tool("+ Subtitle") { addSubtitle() }
+        tool("Subtitle files…") { subtitleFiles() }
         tool("+ Adjustment") { lay(Segment(newId(), Made.ADJUST, nodes = listOf(Node("1")))) }
         tool("+ Color") { lay(Segment(newId(), Made.PAINT, nodes = listOf(Node("1")), paint = app.frame.Paint())) }
         tool("Marker") { addMarker() }
@@ -701,7 +710,7 @@ class MainActivity : Activity() {
                     val ids = v.map { it.id }
                     AlertDialog.Builder(this).setTitle("Blend with the tracks below").setSingleChoiceItems(Blend.entries.map { it.label }.toTypedArray(), one?.blend?.ordinal ?: -1) { d, i -> edit { map { if (it.id in ids) it.copy(blend = Blend.entries[i]) else it } }; d.dismiss() }.setNegativeButton("Cancel", null).show().let { }
                 },
-                if (v.all { it.adjusts || it.paint != null }) null else Triple("Fill the frame", v.all { it.fill }) { val on = !v.all { it.fill }; val ids = v.map { it.id }; edit { map { if (it.id in ids) it.copy(fill = on) else it } } },
+                if (v.all { it.adjusts || it.paint != null || it.titled }) null else Triple("Fill the frame", v.all { it.fill }) { val on = !v.all { it.fill }; val ids = v.map { it.id }; edit { map { if (it.id in ids) it.copy(fill = on) else it } } },
             ), inspector)
         }
     }
@@ -728,8 +737,59 @@ class MainActivity : Activity() {
         edit { lay(s, from, to) }
         if (line[s.id] == null) return
         chosen = setOf(s.id)
-        if (posUs !in from until to) seekTo(from)
+        // Text that is still on its way in cannot be seen.
+        val see = from + (s.title?.come?.lengthUs ?: 0).coerceAtMost((to - from) / 2)
+        if (posUs !in from until to || s.title != null && posUs < see) seekTo(line.rate.snap(see))
         show()
+        if (s.titled) clipPanel.text.write()
+    }
+
+    // ---- Text and transitions ----
+
+    private fun addSubtitle() {
+        val at = line.rate.floor(posUs); var id = ""
+        edit { app.frame.text.Subtitles.put(this, at, "Subtitle").let { (t, i) -> id = i; t } }
+        if (line[id] == null) return
+        chosen = setOf(id); show(); clipPanel.text.write()
+    }
+
+    private fun subtitleFiles() {
+        val l = line.video.filter { it.caps != null && it.items.isNotEmpty() }
+        fun save(vtt: Boolean) {
+            fun go(x: Lane) { val lines = app.frame.text.Subtitles.of(line, x); val name = "${line.name}${if (l.size > 1) " " + line.nameOf(x) else ""}.${if (vtt) "vtt" else "srt"}"
+                runCatching { app.frame.text.Subtitles.save(this, name, if (vtt) app.frame.text.Subtitles.vtt(lines) else app.frame.text.Subtitles.srt(lines)) }.onSuccess { say("Saved to Download/Frame as $it.") }.onFailure { say("The file could not be written. ${it.message ?: ""}") } }
+            if (l.isEmpty()) toast("There are no subtitles on this timeline yet.") else if (l.size == 1) go(l[0])
+            else AlertDialog.Builder(this).setTitle("Which track?").setItems(l.map { "${line.nameOf(it)}, ${it.items.size} lines" }.toTypedArray()) { _, i -> go(l[i]) }.setNegativeButton("Cancel", null).show()
+        }
+        AlertDialog.Builder(this).setTitle("Subtitle files").setItems(arrayOf("Import an .srt or .vtt file…", "Save as .srt", "Save as .vtt")) { _, i -> when (i) {
+            0 -> pickAny { u -> runCatching { contentResolver.openInputStream(u)!!.use { it.readBytes() }.let { b -> if (b.size > 20_000_000) throw java.io.IOException("It is too large for subtitles.") else app.frame.text.Subtitles.read(decoded(b)) } }
+                .onSuccess { x -> edit { app.frame.text.Subtitles.add(this, x) }; if (x.isNotEmpty()) toast("${x.size} lines added") }.onFailure { say("That file could not be read. ${it.message ?: ""}") } }
+            else -> save(i == 2)
+        } }.setNegativeButton("Cancel", null).show()
+    }
+    /** Older files are often not in UTF-8. */
+    private fun decoded(b: ByteArray): String = when {
+        b.size > 1 && b[0] == (-1).toByte() && b[1] == (-2).toByte() || b.size > 1 && b[0] == (-2).toByte() && b[1] == (-1).toByte() -> String(b, Charsets.UTF_16)
+        else -> try { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(b)).toString() } catch (e: java.nio.charset.CharacterCodingException) { String(b, charset("windows-1252")) }
+    }
+
+    /** Puts a dissolve on the end of the chosen piece that is nearer, or on the cut nearest to the playhead, and opens its settings. */
+    private fun addPass() {
+        val one = (pictures().singleOrNull() ?: sounds().singleOrNull()?.takeIf { pictures().isEmpty() })?.takeIf { !it.adjusts && line.laneOf(it.id)?.caps == null }
+        val near = one ?: line.video.filter { it.caps == null && it.on && !it.locked }.flatMap { it.items }.filter { s -> !s.adjusts && line.before(s) != null }.minByOrNull { kotlin.math.abs(it.startUs - posUs) } ?: return toast("Choose a clip first, or put two clips next to each other.")
+        val start = one == null || kotlin.math.abs(one.startUs - posUs) <= kotlin.math.abs(one.endUs - posUs)
+        openPass(near.id, start)
+        if (line.passing(near, start) == null) edit { pass(group(near.id), start, app.frame.Passing()) }
+    }
+    private fun openPass(id: String, start: Boolean) { endJog(false); chosen = group(id); clipPanel.passes.start = start; clipPanel.part = ClipPanel.Part.PASS; show() }
+
+    /** A tap on the picture while a title is being set up. */
+    private fun onText(x: Float, y: Float): Boolean {
+        if (page != Page.EDIT || full || !clipPanel.writing) return false
+        val s = clipPanel.piece ?: return false; val us = line.rate.floor(posUs); if (us !in s.startUs until s.endUs) return false
+        val f = preview.zoom.place(viewer.width, viewer.height, viewSize()); val m = Matrix().apply { setValues((s.posed(us) ?: Posed.REST).forth(Compositor.place(viewSize(), viewSize(), false), viewSize()).even().m.let { FloatArray(9) { i -> it[i].toFloat() } }) }
+        val p = floatArrayOf((x - f.left) / f.width(), (y - f.top) / f.height()); Matrix().also { m.invert(it) }.mapPoints(p)
+        return clipPanel.text.tapped(p[0], p[1])
     }
 
     private fun compound() {
@@ -893,7 +953,10 @@ class MainActivity : Activity() {
         }
         override fun lane(l: Lane, x: Float, y: Float) = laneMenu(l, x, y)
         override fun marker(m: Marker) = markerMenu(m)
+        override fun met(t: Timeline, l: Lane) = project.document.met(t, l)
+        override fun pass(id: String, start: Boolean) = openPass(id, start)
         override fun gap(l: Lane, us: Long) {
+            if (l.caps != null) { chosen = emptySet(); return show() } // there is always room between subtitles
             chosen = emptySet(); show()
             AlertDialog.Builder(this@MainActivity).setMessage("Close this gap on ${line.nameOf(l)}? Everything after it moves earlier.")
                 .setPositiveButton("Close gap") { _, _ -> edit { closeGap(l.id, us) } }.setNegativeButton("Cancel", null).show()
@@ -916,7 +979,7 @@ class MainActivity : Activity() {
     private fun showCut(t: Timeline, id: String, start: Boolean, done: Boolean) {
         if (done) return cutView.hide()
         val s = t.items.firstOrNull { it.id in group(id, t) && t.laneOf(it.id)?.kind == Kind.VIDEO } ?: return
-        if (s.adjusts || s.paint != null) return // nothing in it changes from frame to frame
+        if (s.adjusts || s.paint != null || s.titled) return // nothing in it changes from frame to frame
         val l = t.laneOf(s.id)!!.items; val i = l.indexOf(s); val frame = t.rate.us(1)
         fun first(x: Segment?, what: String = "In") = x?.let { TrimView.Side(it, it.startUs, what) }
         fun last(x: Segment?, what: String = "Out") = x?.let { TrimView.Side(it, it.endUs - frame, what) }
@@ -954,7 +1017,7 @@ class MainActivity : Activity() {
         PopupMenu(this, at).apply {
             fun item(s: String, checked: Boolean?, f: () -> Unit) = menu.add(s).apply { if (checked != null) { isCheckable = true; isChecked = checked } }.setOnMenuItemClickListener { f(); true }
             fun set(f: (Lane) -> Lane) = edit { copy(lanes = lanes.map { if (it.id == l.id) f(it) else it }) }
-            item("New clips go here", l.target) { edit { aim(l.id) } }
+            if (l.caps == null) item("New clips go here", l.target) { edit { aim(l.id) } }
             if (l.kind == Kind.VIDEO) item("Show this track", l.on) { set { it.copy(on = !it.on) } }
             else { item("Mute", !l.on) { set { it.copy(on = !it.on) } }; item("Solo", l.solo) { set { it.copy(solo = !it.solo) } } }
             item("Lock", l.locked) { set { it.copy(locked = !it.locked) } }
@@ -1372,13 +1435,13 @@ class MainActivity : Activity() {
 
     /** Draws a line around the picture that fingers can move on the Edit page. */
     private fun placeOutline() {
-        val s = clipPanel.piece?.takeIf { page == Page.EDIT && !full && clipPanel.placing && it.on }; val m = project.of(s)
-        viewer.onPlace = if (s == null || m == null) null else { k, x, y, turn, done -> preview.zoom.place(viewer.width, viewer.height, viewSize()).let { clipPanel.placed(k, x / it.width(), y / it.height(), turn, done) } }
+        val s = clipPanel.piece?.takeIf { page == Page.EDIT && !full && clipPanel.placing && it.on }; val m = project.of(s); val text = clipPanel.writing
+        viewer.onPlace = if (s == null || m == null) null else { k, x, y, turn, done -> preview.zoom.place(viewer.width, viewer.height, viewSize()).let { if (text) clipPanel.text.placed(k, x / it.width(), y / it.height(), turn, done) else clipPanel.placed(k, x / it.width(), y / it.height(), turn, done) } }
         val us = line.rate.floor(posUs)
         if (s == null || m == null || us !in s.startUs until s.endUs) { guides.outline = null; return }
         val f = preview.zoom.place(viewer.width, viewer.height, viewSize()); guides.picture = f
-        val q = s.posed(us) ?: Posed.REST; val w = q.forth(Compositor.place(m.shape, viewSize(), s.fill), viewSize())
-        guides.outline = listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
+        val q = s.posed(us) ?: Posed.REST; val w = q.forth(Compositor.place(if (s.titled) viewSize() else m.shape, viewSize(), s.fill), viewSize())
+        guides.outline = (if (text) (clipPanel.text.outline() ?: run { guides.outline = null; return }).toList().chunked(2) { it[0] to it[1] } else listOf(q.left to q.top, 1 - q.right to q.top, 1 - q.right to 1 - q.bottom, q.left to 1 - q.bottom)).flatMap { (x, y) -> listOf(f.left + w.x(x.toDouble(), y.toDouble()).toFloat() * f.width(), f.top + w.y(x.toDouble(), y.toDouble()).toFloat() * f.height()) }.toFloatArray()
     }
 
     private fun placeShape() {
@@ -1540,6 +1603,11 @@ class MainActivity : Activity() {
     /** What is left when every transform is off. Ordinary video is a finished picture already, and would turn flat as a log. */
     internal fun recorded(m: Media) = if (m.log == Log.REC709) Output() else Output(Look.LOG)
 
+    /** Laying out text takes a moment, so what stays the same is kept. */
+    private var texts: Map<String, Pair<Any, app.frame.text.Letters>> = emptyMap()
+    private var textsNow = HashMap<String, Pair<Any, app.frame.text.Letters>>()
+    private fun letters(id: String, key: Triple<Pair<Int, Int>, app.frame.Title, Pair<Long, Long>>) = (texts[id]?.takeIf { it.first == key } ?: (key to app.frame.text.Letters(key.first, key.second, key.third.first, key.third.second))).also { textsNow[id] = it }.second
+
     /** Puts the current grade on the picture and on every control. */
     internal fun show() {
         val plain = comparing || !gradeOn; val log = !transformOn
@@ -1548,13 +1616,13 @@ class MainActivity : Activity() {
             // Fixed here, because the drawing thread reads them later.
             val steady = if (s.made) null else project.steadied(s, m)
             val (w, h) = if (s.made) x.shape else i.width to i.height
-            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() }, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
+            return PieceView(s.id, w, h, if (m.proxy) PROXY_YUV else cameraYuv(i), !m.proxy && !i.fullRange, i.rotation, s.fill, { us -> s.value(Prop.OPACITY, us) }, { us -> s.posed(us) }, s.speed != null, s.pose.keys.isNotEmpty() || s.nodes.any { it.keys.isNotEmpty() } || x.title?.let { it.come != null || it.go != null || it.roll } == true, s.startUs, maxOf(s.startUs, s.endUs - 1), s.blend,
                 { at -> t.rate.snap(s.timeOf(at).coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }, { id, us -> project.matte(m, id, us) }, { id, us -> project.motions.spot(id, us, i.fps) }, { us -> steady?.at(us) },
-                s.paint, s.adjusts, if (s.line == null) null else x.inside.map(::view), x::hides) { at, us ->
+                s.paint, s.adjusts, if (s.line == null) null else x.inside.map(::view), x::hides, { at, us ->
                 x.recipe(at, project.motions::get, us, cube = project::cube).let { r -> if (!plain && !log) r else r.copy(nodes = r.nodes.map { n -> if (plain && n.tool == Tool.GRADE || log && n.tool == Tool.SPACE) n.copy(on = false) else n }, out = if (!log || r.done) r.out else recorded(m)) }
-            }
+            }, x.title?.let { w -> letters(s.id, Triple(x.canvas, w, x.ownFrom to x.ownTo)) }, x::turning)
         }
-        val pieces = project.document.sheets(line).map(::view)
+        textsNow = HashMap(); val pieces = project.document.sheets(line).map(::view); texts = textsNow
         arrange()
         showSwitches()
         showSight()
@@ -1599,7 +1667,7 @@ class MainActivity : Activity() {
         title.text = if (page == Page.EDIT) "${line.name}  ▾" else project[peek]?.name ?: media?.name ?: "Frame"
         mediaPage.at(if (peek != null && total() > 0 && project[peek]?.info != null) posUs.toFloat() / total() else null)
         val p = Jobs.current as? Prepare
-        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else if (seg?.made == true) seg!!.let { if (it.adjusts) "Works on everything below it" else if (it.line != null) "Compound clip" else "Made by Frame" } else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
+        facts.text = if (page == Page.EDIT) (if (line.width > 0) "${line.width}×${line.height} · ${line.rate.label} fps" else "Takes its size from the first clip") else if (p != null) "Making a proxy of ${project[p.media]?.name}, ${(p.progress * 100).toInt()}%" else if (seg?.made == true) seg!!.let { if (it.adjusts) "Works on everything below it" else if (it.line != null) "Compound clip" else if (it.titled) "Title" else "Made by Frame" } else media?.let { m -> m.info?.summary?.plus(if (m.bare) " · No proxy" else "") } ?: if (media != null) "Reading…" else "Color and edit"
     }
 
     // ---- Clips ----
@@ -1657,7 +1725,7 @@ class MainActivity : Activity() {
     private fun syncPlayer() {
         val p = player ?: return
         val (v, a) = project.playables(this, line)
-        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.volume} ${it.soundShiftUs} ${it.lane} ${it.covers} ${it.speed}" } + "${total()}"
+        val key = (v + a).map { "${it.id} ${it.file} ${it.startUs} ${it.inUs} ${it.outUs} ${it.volume} ${it.soundShiftUs} ${it.lane} ${it.covers} ${it.bare} ${it.ramps} ${it.speed}" } + "${total()}"
         if (key == loaded) return
         loaded = key
         p.load(v, a, total(), posUs)
@@ -1797,6 +1865,8 @@ class MainActivity : Activity() {
     private var deliverShown: Any? = null
     /** The kind of video to export, or null for what the timeline is graded for. */
     private var making: Master? = null
+    /** Where subtitles go: into the picture, and into a file beside the video. */
+    private var burn = true; private var asFile = false
     private val exportProgress by lazy { words("", 15f) }
 
     private fun fillDeliver() {
@@ -1804,7 +1874,8 @@ class MainActivity : Activity() {
         val (w, h) = frameSize()
         exportProgress.text = if (e != null) "Exporting, ${(e.progress * 100).toInt()}%" else ""
         val c = project.document.timeline.color; val kind = making ?: c.master
-        val key = listOf(e, canExport(), w, h, c, kind)
+        val lines = line.video.any { it.caps != null && it.items.isNotEmpty() }
+        val key = listOf(e, canExport(), w, h, c, kind, lines, burn, asFile)
         if (key == deliverShown) return
         deliverShown = key
         deliverPage.removeAllViews()
@@ -1825,6 +1896,10 @@ class MainActivity : Activity() {
             Master.HDR10 -> "Up to ${c.peak} nits, for HDR phones, TVs and YouTube. Set the brightness on the Look tab."
             Master.HLG -> "For HDR phones, TVs and YouTube. Older screens show it too, a little flat."
         } + if (kind != c.master && kind.hdr) " The timeline is graded for ${c.master.label}, so look at it in ${kind.short} first: Look tab, The timeline is graded for." else "", 12f, Ui.DIM).apply { setPadding(dp(3), dp(4), 0, 0) })
+        if (lines) {
+            section("Subtitles", deliverPage)
+            options(listOf(Triple("In the picture", burn) { burn = !burn; fillDeliver() }, Triple("As an .srt file", asFile) { asFile = !asFile; fillDeliver() }), deliverPage)
+        }
         section("Export the timeline", deliverPage)
         val full = minOf(w, h)
         for (side in listOf(full, 1080).filter { it <= full }.distinct()) deliverPage.addView(
@@ -1839,11 +1914,11 @@ class MainActivity : Activity() {
     private fun export(side: Int, kind: Master) {
         val t = project.document.timeline
         val todo = project.unfollowed(t.copy(color = t.color.copy(master = kind))).distinctBy { (s, x) -> Triple(s.media, x.id, s.fromUs) }
-        if (todo.isEmpty()) return Jobs.add(this, Export(side, kind))
+        if (todo.isEmpty()) return Jobs.add(this, Export(side, kind, burn, asFile))
         val can = app.frame.ai.Subjects.known() && app.frame.ai.Subjects.ready(this)
         AlertDialog.Builder(this).setMessage("${if (todo.size == 1) "The subject of a mask has" else "The subjects of ${todo.size} masks have"} not been tracked all the way through ${todo.mapNotNull { project[it.first.media]?.name }.distinct().joinToString(", ")}. Without that the mask is empty in those frames.")
-            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.fromUs, s.toUs) } else emptyList()).toTypedArray(), Export(side, kind)) }
-            .apply { if (can) setNeutralButton("Export anyway") { _, _ -> Jobs.add(this@MainActivity, Export(side, kind)) } }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton(if (can) "Track, then export" else "Export anyway") { _, _ -> Jobs.add(this, *(if (can) todo.map { (s, x) -> app.frame.media.Follow(s.media, x.id, s.fromUs, s.toUs) } else emptyList()).toTypedArray(), Export(side, kind, burn, asFile)) }
+            .apply { if (can) setNeutralButton("Export anyway") { _, _ -> Jobs.add(this@MainActivity, Export(side, kind, burn, asFile)) } }.setNegativeButton("Cancel", null).show()
     }
 
     private fun canExport() = project.document.timeline.let { it.width > 0 && it.endUs > 0 }
@@ -1893,6 +1968,9 @@ class MainActivity : Activity() {
     private var poolBin: String? = null
 
     internal fun pickMedia(bin: String?) { poolBin = bin; pick(PICK_POOL, "*/*", true, CLIPS) }
+    /** Any file: fonts and subtitles have no kind that every phone knows. */
+    internal fun pickAny(f: (Uri) -> Unit) { picked = f; pick(PICK_FILE, "*/*", false) }
+    internal fun play(on: Boolean) = setPlaying(on)
     internal fun pickFile(f: (Uri) -> Unit) { picked = f; pick(PICK_FILE, "*/*", false, CLIPS) }
     internal fun pickFolder(write: Boolean = false, f: (Uri) -> Unit) {
         picked = f

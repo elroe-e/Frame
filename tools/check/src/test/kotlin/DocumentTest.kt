@@ -2,6 +2,7 @@ import app.frame.*
 import app.frame.ai.Tap
 import app.frame.color.*
 import app.frame.media.VideoInfo
+import app.frame.text.*
 import org.json.*
 import org.junit.*
 import org.junit.Assert.*
@@ -20,7 +21,12 @@ class DocumentTest {
         val ids = if (q.nextInt(4) > 0) t.linked(setOf(s)) else setOf(s)
         val lane = t.lanes[q.nextInt(t.lanes.size)]
         val long = { x: Segment -> d[x.media]!!.info!!.durationUs }
-        if (q.nextInt(14) == 0) when (q.nextInt(6)) {
+        if (q.nextInt(9) == 0) d.withTimeline(when (q.nextInt(6)) {
+            0, 1, 2 -> t.pass(ids, q.nextBoolean(), if (q.nextInt(5) == 0) null else Passing(Way.entries[q.nextInt(Way.entries.size)], q.nextInt(3_000_000).toLong(), Ease.SMOOTH, q.nextInt(360).toFloat(), q.nextInt(0xFFFFFF)))
+            3 -> t.lay(Segment(newId(), Made.TITLE, nodes = listOf(Node("1")), title = Title.TEMPLATES[q.nextInt(Title.TEMPLATES.size)].second), at, at + q.nextInt(4_000_000))
+            4 -> if (t.lanes.size < 8) Subtitles.add(t, List(5) { Line(Cue(at / 1000 + it * 900L, at / 1000 + it * 900L + q.nextInt(1500) + 1), "Line $it") }) else t
+            else -> t.change(s) { x -> x.title?.let { x.copy(title = it.change(it.texts[0].id) { w -> w.written("New words").dressed(1, 4) { d -> d.copy(color = 0xFF0000) } }) } ?: x }
+        }) else if (q.nextInt(14) == 0) when (q.nextInt(6)) {
             0, 1 -> if (d.timelines.size < 6) d.compound(ids, newId(), "Compound") else d; 2, 3 -> d.apart(l.filter { it.line != null }.shuffled(q).take(1).map { it.id }.toSet())
             4 -> d.withTimeline(t.lay(Segment(newId(), if (q.nextBoolean()) Made.PAINT else Made.ADJUST, nodes = listOf(Node("1")), paint = Paint()), at, at + q.nextInt(4_000_000))); else -> d.nested(d.timelines[q.nextInt(d.timelines.size)].id, at)
         } else if (q.nextInt(28) == 0) d.withMedia(m.id) { it.copy(log = Log.entries[q.nextInt(Log.entries.size)], rating = q.nextInt(6)) } else d.withTimeline(when (q.nextInt(38)) {
@@ -89,8 +95,8 @@ class DocumentTest {
         assertEquals(grades.size, d.segments.size)
         d.segments.forEachIndexed { i, s -> assertEquals("s$i", s.id); assertEquals(i * 1000L, s.inUs); assertEquals((5_000_000L + i).toDouble(), s.outUs.toDouble(), 40_000.0); assertEquals(d.timeline.audio[0].items[i].volume, .5f); JSONObject(grades[i].toString()).let { g -> if (g.optString("look") == "REC709" && !Grade.fromJson(grades[i]).neutral) g.put("look", "FILMIC"); assertEquals(Grade.fromJson(g), s.grade); assertEquals(Output.fromJson(g).look.let { if (it == Look.REC709) Look.SCREEN else it }, (s.out ?: Output()).look) } }
         assertEquals(d, d.settled())
-        val j = d.toJson(); assertEquals(15, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
-        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 16)) }
+        val j = d.toJson(); assertEquals(16, j.getInt("version")); assertEquals(d, Document.fromJson(JSONObject(j.toString())))
+        assertThrows(IllegalArgumentException::class.java) { Document.fromJson(j.put("version", 17)) }
     }
 
     @Test fun opensVersion03Projects() {
@@ -210,6 +216,62 @@ class DocumentTest {
         assertTrue(d.timelines.none { it.nest } && d.timeline.items.all { it.paint == null && !it.made }); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
     }
 
+    @Test fun opensVersion0111Projects() {
+        val d = Document.fromJson(JSONObject(javaClass.getResource("/project-format-15.json")!!.readText())); check(d, "0.11.1")
+        assertEquals(2, d.timelines.size); assertEquals("in", d.timeline["c"]!!.line); assertEquals(30f, d.timeline["pic"]!!.paint!!.angle); assertTrue(d.timeline["adj"]!!.adjusts); assertEquals(1, d.timeline["s1"]!!.pose.keys.size)
+        assertTrue(d.timelines.all { t -> t.lanes.all { it.caps == null } && t.items.all { it.intro == null && it.outro == null && it.title == null } }); assertEquals(d, d.settled()); assertEquals(d, Document.fromJson(JSONObject(d.toJson().toString())))
+    }
+
+    /** Transitions borrow what the files hold beyond the cut, stand still where that is not enough, and never change the edit itself. */
+    @Test fun transitionsUseWhatLiesBeyondTheCut() {
+        val long = { x: Segment -> start[x.media]!!.info!!.durationUs }
+        fun of(d: Document, t: Timeline) = d.withTimeline(t).let { x -> x.sheets().associateBy { it.s.id } }
+        // Both have a second to spare: half on each side of the cut.
+        val t0 = start.timeline.trim(setOf("s0", "s0.a"), false, -1_000_000, true, long).trim(setOf("s1", "s1.a"), true, 1_000_000, true, long); val cut = t0["s1"]!!.startUs
+        val t = t0.pass(t0.linked(setOf("s1")), true, Passing(Way.WIPE)); val a = of(start, t).getValue("s0"); val b = of(start, t).getValue("s1")
+        assertEquals(t0.map { it }, t.map { it.copy(intro = null) }); assertEquals(1_000_000L, a.outro!!.toUs - a.outro!!.fromUs); assertEquals(cut, t.rate.snap((a.outro!!.fromUs + a.outro!!.toUs) / 2 + 20_000 - 20_000).let { if (kotlin.math.abs(it - cut) <= 40_000) cut else it })
+        assertEquals(a.s.endUs, a.outro!!.toUs); assertEquals(b.s.startUs, b.intro!!.fromUs); assertEquals("s0", b.intro!!.partner); assertEquals("s1", a.outro!!.partner); assertTrue(a.outro!!.leaves)
+        assertEquals("the same frames at the same times", t0["s1"]!!.mediaTime(cut), b.s.mediaTime(cut)); assertTrue(b.s.inUs >= 0); assertTrue(a.s.outUs <= 5_000_000)
+        val mid = cut; val l = start.withTimeline(t).sheets(); assertEquals(listOf("s0", "s1"), l.seen(mid).map { it.s.id }); assertEquals(listOf("s0"), l.seen(a.outro!!.fromUs - 1).map { it.s.id }); assertEquals(listOf("s1"), l.seen(a.outro!!.toUs).map { it.s.id })
+        // Nothing left before the second: all of it lies after the cut, where the first goes on.
+        val u0 = start.timeline.trim(setOf("s0", "s0.a"), false, -2_000_000, true, long); val c = u0["s1"]!!.startUs; val u = u0.pass(setOf("s1"), true, Passing()); assertEquals(c to c + 1_000_000, of(start, u).getValue("s1").intro!!.let { it.fromUs to it.toUs })
+        // Nothing left on either side: around the cut, and the ends stand still.
+        val v = start.timeline.pass(setOf("s1"), true, Passing(lengthUs = 2_000_000)); val z = of(start, v); assertTrue(z.getValue("s1").s.inUs < 0); assertEquals(2_000_000L, z.getValue("s1").intro!!.let { it.toUs - it.fromUs })
+        // The end of a clip is the start of the next one, and without one it goes out.
+        assertEquals(Way.PUSH, start.timeline.pass(setOf("s0"), false, Passing(Way.PUSH))["s1"]!!.intro!!.way); val o = start.timeline.pass(setOf("s2"), false, Passing()); assertNotNull(o["s2"]!!.outro); assertNull(of(start, o).getValue("s2").outro!!.partner)
+        // Sound fades across, and the players see what is below when nothing covers it.
+        val h = start.withTimeline(t).heard().associateBy { it.s.id }; assertEquals(listOf(Ramp(a.outro!!.fromUs, a.outro!!.toUs, false)), h.getValue("s0.a").ramps); assertTrue(h.getValue("s1.a").ramps.single().up)
+        val f = start.withTimeline(t).sheets().flatMap { it.files() }.associateBy { it.sheet.s.id }; assertTrue(f.getValue("s0").bare.isEmpty()); assertEquals(1, f.getValue("s1").bare.size)
+        // Cutting keeps each transition at its end. A transition into a compound clip goes to the clip.
+        val k = t.pass(setOf("s1"), false, Passing(Way.DIP)).cut(cut + 2_000_000); val parts = k.video[0].items.filter { it.media == "m1" }; assertNotNull(parts[0].intro); assertNull(parts[1].intro)
+        val q = start.withTimeline(t).compound(t.linked(setOf("s1")), "in", "C", "c"); assertEquals(Way.WIPE, q.timeline["c"]!!.intro!!.way); assertTrue(q.timelines[1].items.all { it.intro == null }); check(q, "compound")
+        val w = q.sheets().first { it.s.id == "c" }; assertTrue(w.s.inUs < 0); assertEquals("what is inside goes on beyond its ends too", w.s.startUs, w.inside.single().s.startUs); assertEquals(b.s.mediaTime(w.s.startUs), w.inside.single().s.mediaTime(w.s.startUs))
+    }
+
+    @Test fun subtitlesComeBackAsTheyWere() {
+        val srt = "1\n00:00:01,234 --> 00:00:02,999\nHello, <i>you</i>\nSecond line\n\n2\n00:00:02,999 --> 00:00:05,001\nሰላም – “quoted” 👋🏽\n\n3\n00:00:04,000 --> 00:00:06,000\n<font color=\"#ff0000\">- Both</font> at once\n\n4\n01:02:03,004 --> 01:02:04,000\nLate\n\n"
+        val l = Subtitles.read(srt); assertEquals(4, l.size); val t = Subtitles.add(start.timeline, l); check(start.withTimeline(t), "subtitles"); assertEquals(2, t.lanes.count { it.caps != null })
+       
+        fun back(t: Timeline) = Subtitles.srt(t.video.filter { it.caps != null }.flatMap { Subtitles.of(t, it) }.sortedBy { it.cue.fromMs })
+        assertEquals(srt, back(t))
+        assertEquals(srt, back(Document.fromJson(JSONObject(start.withTimeline(t).toJson().toString())).timeline))
+        assertEquals("Windows line ends and a mark in front change nothing", l, Subtitles.read("\uFEFF" + srt.replace("\n", "\r\n")))
+        val vtt = Subtitles.vtt(l); assertTrue(vtt.startsWith("WEBVTT\n\n00:00:01.234 --> 00:00:02.999\n")); assertEquals(l, Subtitles.read(vtt)); assertEquals(1, Subtitles.read("WEBVTT\n\nintro\n01:02.500 --> 01:04.000 align:start\nHi\n").size)
+        // Its words without the tags, and those as looks.
+        val x = t.video.first { it.caps != null }; val shown = x.lettered(x.items[0])!!.texts.single(); assertEquals("Hello, you\nSecond line", shown.words); assertEquals(listOf(Dress(7, 10, italic = true)), shown.spans); assertEquals("Red", plain("{\\an8}<b>Red</b>")); assertEquals("a < b", plain("a < b"))
+        // Clips keep away from the track, and lines that were moved get new times.
+        assertEquals(t.plain.size + 1, t.addLane(Kind.VIDEO).plain.size); assertNotNull(t.addLane(Kind.VIDEO).lanes.last { it.kind == Kind.VIDEO }.caps); assertThrows(Refused::class.java) { t.aim(x.id) }
+        val moved = t.move(setOf(x.items[0].id), 400_000); assertEquals(Cue(1640, 3400), Subtitles.of(moved, moved.lanes.first { it.id == x.id }).first().cue); assertThrows(Refused::class.java) { start.withTimeline(t).compound(setOf(x.items[0].id), "a", "b") }
+        assertThrows(Refused::class.java) { Subtitles.add(t, Subtitles.read("nothing here")) }
+    }
+
+    @Test fun wordsKeepTheirLooks() {
+        val w = Words("1", "One two three").dressed(4, 7) { it.copy(color = 0xFF0000) }; assertEquals(listOf(Dress(4, 7, color = 0xFF0000)), w.spans)
+        assertEquals(listOf(Dress(8, 11, color = 0xFF0000)), w.written("Now One two three").spans); assertEquals(listOf(Dress(4, 8, color = 0xFF0000)), w.written("One twos three").spans); assertEquals(emptyList<Dress>(), w.written("One three").spans.filter { it.to - it.from > 1 })
+        val more = w.dressed(0, 13) { it.copy(weight = 800) }; assertEquals(3, more.spans.size); assertEquals(w.spans, more.dressed(0, 13) { it.copy(weight = null) }.spans)
+        for ((n, t) in Title.TEMPLATES) assertEquals(n, t, Title.fromJson(JSONObject(t.toJson().toString())))
+    }
+
     @Test fun compoundsOpenEditAndCloseWithoutLosingGrades() {
         val g = Grade(exposure = .5f)
         val s0 = start.timeline.change("s1") { it.with(g).copy(group = "g") }.copy(groups = listOf(Group("g", "Night", serial(Grade(tint = .1f))), Group("h", "Other")), nodes = serial(Grade(saturation = 1.2f)), color = Management(master = Master.HDR10))
@@ -222,14 +284,14 @@ class DocumentTest {
         fun open(l: List<Sheet>, us: Long): List<Sheet> = l.seen(us).flatMap { if (it.s.line == null) listOf(it) else open(it.inside, us) }
         fun show(d: Document, us: Long) = open(d.sheets(), us).map { h -> listOf(h.s.id.substringAfterLast('>'), h.s.startUs, h.s.mediaTime(us), h.recipe(us, { null }, h.s.mediaTime(us)) { null }.nodes.map { it.grade }) }
         for (us in 0 until d.timeline.endUs step 440_000) assertEquals("$us", show(d, us), show(a, us))
-        fun sounds(d: Document) = d.heard().map { listOf(it.id.substringAfterLast('>'), it.startUs, it.endUs, it.inUs, it.volume) }.toSet()
+        fun sounds(d: Document) = d.heard().map { it.s }.map { listOf(it.id.substringAfterLast('>'), it.startUs, it.endUs, it.inUs, it.volume) }.toSet()
         assertEquals(sounds(d), sounds(a))
         // Cut in two, moved and turned down: both halves show their part of it.
         val cut = a.withTimeline(a.timeline.cut(from + 1_000_000, setOf("c", "c.a")).map { if (it.media == c.media) it.copy(volume = .5f) else it }.let { t -> t.move(t.items.filter { it.media == c.media }.map { it.id }.toSet(), 40_000_000, 0, null) }); check(cut, "cut")
-        val at = from + 41_000_000; assertEquals(1_000_000 + d.timeline["s1"]!!.inUs, cut.sheets().flatMap { it.files() }.first { at >= it.first.s.startUs && at < it.first.s.endUs }.first.s.mediaTime(at)); assertTrue(cut.heard().filter { it.startUs >= 40_000_000 }.let { l -> l.size >= 3 && l.all { it.volume == .5f } })
+        val at = from + 41_000_000; assertEquals(1_000_000 + d.timeline["s1"]!!.inUs, cut.sheets().flatMap { it.files() }.first { at >= it.sheet.s.startUs && at < it.sheet.s.endUs }.sheet.s.mediaTime(at)); assertTrue(cut.heard().map { it.s }.filter { it.startUs >= 40_000_000 }.let { l -> l.size >= 3 && l.all { it.volume == .5f } })
         // Opened, graded and closed again. The clip on the outside follows, and so does its length.
         val inside = a.copy(open = "in").let { it.withTimeline(it.timeline.change("s1") { s -> s.with(Grade(exposure = .9f)) }) }.settled(); val back = inside.copy(open = d.open).settled()
-        assertEquals(.9f, back.sheets().flatMap { it.files() }.first { it.first.s.id == "c>s1" }.first.s.grade.exposure)
+        assertEquals(.9f, back.sheets().flatMap { it.files() }.first { it.sheet.s.id == "c>s1" }.sheet.s.grade.exposure)
         // Color management belongs to the whole family.
         assertTrue(inside.colored(Management(master = Master.HLG)).timelines.all { it.color.master == Master.HLG }); assertTrue(a.colored(Management()).timelines.all { it.color.master == Master.SDR })
         // Taken apart, everything is back in its place with its grades.

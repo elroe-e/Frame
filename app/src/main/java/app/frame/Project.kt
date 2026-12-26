@@ -10,6 +10,7 @@ import app.frame.color.Shape
 import app.frame.media.cameraYuv
 import app.frame.motion.Motions
 import app.frame.motion.Steadied
+import app.frame.text.Fonts
 import app.frame.media.FfmpegAudio
 import app.frame.media.Playable
 import org.json.JSONObject
@@ -108,16 +109,17 @@ class Project private constructor(private val dir: File, private val app: Contex
         val d = doc
         fun ready(s: Segment) = d[s.media]?.takeIf { s.on && it.info != null && s.lengthUs > 0 }
         fun original(m: Media) = { app.contentResolver.openFileDescriptor(Uri.parse(m.uri), "r") ?: throw java.io.IOException("The original clip cannot be opened.") }
-        val pictures = d.sheets(t).flatMap { it.files() }.mapIndexedNotNull { i, (x, covers) ->
+        val pictures = d.sheets(t).flatMap { it.files() }.mapIndexedNotNull { i, (x, covers, bare) ->
             val s = x.s; val m = ready(s) ?: return@mapIndexedNotNull null
             Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, 0f, "${m.id} ${if (m.proxy) m.proxySide else if (m.ready) -1 else -2}",
-                { shown(m, app) }, null, 0, i, covers, if (m.ready) null else cameraYuv(m.info), s.speed)
+                { shown(m, app) }, null, 0, i, covers, if (m.ready) null else cameraYuv(m.info), s.speed, bare, m.info.durationUs)
         }
-        val sounds = d.heard(t).mapNotNull { s ->
+        val sounds = d.heard(t).mapNotNull { h ->
+            val s = h.s
             val m = d[s.media]?.takeIf { s.on && it.info != null && it.hasSound && s.lengthUs > 0 } ?: return@mapNotNull null
             // A clip that was matched with a separate recording is heard through that.
             val link = m.sound?.let { l -> d[l.media]?.let { it to l } }
-            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed)
+            Playable(s.id, s.startUs, s.inUs, s.outUs, m.info!!.fps, s.volume, m.id, original(m), { sound(original(link?.first ?: m)) }, link?.second?.offsetUs ?: 0, speed = s.speed, ramps = h.ramps)
         }
         return pictures to sounds
     }
@@ -151,10 +153,11 @@ class Project private constructor(private val dir: File, private val app: Contex
     }
 
     /** What masks on a timeline follow but nobody followed yet, or only in part: the piece and the subject. */
-    fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = doc.sheets(t).flatMap { it.files() }.flatMap { (x, _) ->
-        val s = x.s; val m = x.m
+    fun unfollowed(t: Timeline): List<Pair<Segment, Subject>> = doc.sheets(t).flatMap { it.files() }.flatMap { (x) ->
+        // Where a transition looks beyond the ends of the file there is nothing to follow.
+        val m = x.m; val s = x.s; val from = maxOf(0, s.fromUs); val to = minOf(s.toUs, m.info!!.durationUs)
         val used = x.recipe(s.startUs, { null }, s.fromUs) { null }.nodes.filter { it.on }.flatMap { n -> n.grade.layers.filter { it.shape == Shape.SUBJECT }.map { it.subject } }.toSet()
-        m.subjects.filter { it.id in used && mattes.missing(it, s.fromUs, s.toUs, m.info!!.fps).isNotEmpty() }.map { s to it }
+        m.subjects.filter { it.id in used && mattes.missing(it, from, to, m.info.fps).isNotEmpty() }.map { s to it }
     }
 
     fun listen(l: () -> Unit) { listeners += l }
@@ -167,6 +170,13 @@ class Project private constructor(private val dir: File, private val app: Contex
     /** Small frames from all through the clip, in rows. */
     fun stripFile(id: String) = File(dir, "$id.frames.jpg")
 
+    init { Fonts.dir = File(dir, "fonts") }
+    private val titleFile = File(dir, "titles.json")
+    /** The person's own templates, the newest first. They are there in every timeline. */
+    var titles: List<Pair<String, Title>> = runCatching { org.json.JSONArray(titleFile.readText()).let { a -> List(a.length()) { i -> a.getJSONObject(i).let { it.getString("name") to Title.fromJson(it.getJSONObject("title")) } } } }.getOrDefault(emptyList())
+        private set(v) { field = v; writer.execute { runCatching { titleFile.writeText(org.json.JSONArray(v.map { (n, t) -> org.json.JSONObject().put("name", n).put("title", t.toJson()) }).toString()) } } }
+    fun keepTitle(name: String, t: Title) { titles = listOf(name to t.copy(cue = null)) + titles.filter { it.first != name } }
+    fun dropTitle(name: String) { titles = titles.filter { it.first != name } }
     private val lutDir = File(dir, "luts").apply { mkdirs() }
     private val cubes = HashMap<String, Cube>()
     fun luts() = lutDir.list()?.sorted() ?: emptyList()

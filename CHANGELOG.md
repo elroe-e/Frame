@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12
+- Transitions: dissolve, light dissolve, through a color, wipe, circle, push, slide over, zoom through and blur through. "+ Transition" puts one on the cut nearest to the playhead, or on the chosen clip. The Transitions tab sets its length, direction, color, soft edge and movement. A tap on its mark on the timeline opens it again.
+- A transition uses what the files hold beyond the cut. Where there is too little left, the first or last frame stands still. The sound of both clips fades across with the picture. At an end where no clip follows, the clip fades in or out.
+- Titles: "+ Title" shows eleven templates, among them names, a chapter, a quote, credits and text on a curve. A title can hold several texts, and each can be dragged, enlarged and turned with fingers in the picture.
+- Text: the phone's own fonts and imported .ttf and .otf files, weight, spacing, gradient, outline, shadow and background. Chosen letters can have their own color, size and weight. Android's spelling check and emoji work while writing.
+- Animated text: fade, rise, drop, from the sides, grow, shrink, sharpen and typewriter, at once or by line, word or letter, for the way in and the way out. A title can be kept as your own template.
+- Subtitles: a track of their own above everything, written by hand or imported from .srt and .vtt files. They can be saved as either again, with the times unchanged. Deliver puts them into the picture, into a file beside the video, or both.
+- Titles are drawn for the size of the video, so they are as sharp in 4K as the frame allows.
+- Not in this version: Lottie animations. In subtitles only bold, italic, underlined and colored letters are kept from a file, not places on the screen. Looks belong to the whole track of subtitles.
+- Project format 16. Older projects open as before.
+
 ## 0.11.1
 - Compound clips: choose several clips on the Edit page and press "Make compound". They become one clip that can be cut, trimmed, moved, graded, faded and put into a corner as a whole. Open shows what is inside, with every grade and mask as it was, and "Back to" or the back gesture leads out again. "Take apart" puts the clips back.
 - A timeline can also be shown as a clip in another one: tap the timeline's name, then "Put another timeline in here…".

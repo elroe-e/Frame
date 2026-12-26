@@ -20,6 +20,7 @@ import app.frame.Segment
 import app.frame.Timeline
 import app.frame.made
 import app.frame.nameOf
+import app.frame.titled
 import app.frame.tops
 import kotlin.math.abs
 
@@ -41,7 +42,10 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         fun shift(id: String, byUs: Long, done: Boolean) {}
         fun lane(l: Lane, x: Float, y: Float) {}
         fun marker(m: Marker) {}
+        fun met(t: Timeline, l: Lane): List<app.frame.Met> = emptyList()
         fun gap(l: Lane, us: Long) {}
+        /** The transition at the start or the end of a piece was tapped. */
+        fun pass(id: String, start: Boolean) {}
     }
 
     var shown: Timeline = Timeline.empty("", "")
@@ -80,7 +84,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
     })
 
     private class Row(val lane: Lane, val top: Float, val bottom: Float)
-    private fun height(l: Lane) = (if (l.kind == Kind.VIDEO) 46 else 36) * d
+    private fun height(l: Lane) = (if (l.caps != null) 30 else if (l.kind == Kind.VIDEO) 46 else 36) * d
     /** The topmost video track comes first, then the audio tracks. */
     private fun rows(): List<Row> { var y = ruler - down; return (shown.video.reversed() + shown.audio).map { l -> Row(l, y, y + height(l)).also { y = it.bottom } } }
     private fun scroll(by: Float) { down = (down + by).coerceIn(0f, maxOf(0f, shown.lanes.map(::height).sum() + ruler - height)) }
@@ -103,7 +107,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         if (box.right < head || box.left > width) return
         if (box.width() < d) box.right = box.left + d
         val r = minOf(5 * d, box.width() / 2)
-        fill.color = if (kind != Kind.VIDEO) SOUND else if (s.made) MADE else VIDEO
+        fill.color = if (kind != Kind.VIDEO) SOUND else if (s.titled) TITLE else if (s.made) MADE else VIDEO
         c.drawRoundRect(box, r, r, fill)
         val from = maxOf(box.left, head)
         if (kind == Kind.VIDEO) thumb(s)?.let { t ->
@@ -143,6 +147,13 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
                 c.drawRect(0f, r.top, width.toFloat(), r.bottom - d, fill)
                 val heard = if (r.lane.kind == Kind.VIDEO) r.lane.on else shown.heard.any { it.id == r.lane.id }
                 for (s in r.lane.items) piece(c, s, s.startUs, s.endUs, r.top + d, r.bottom - 2 * d, r.lane.kind, heard, false)
+                for (p in passes(r.lane)) {
+                    box.set(x(p.fromUs), r.bottom - 17 * d, x(p.toUs), r.bottom - 4 * d); if (box.width() < 14 * d) { val m = box.centerX(); box.left = m - 7 * d; box.right = m + 7 * d }
+                    if (box.right < head || box.left > width) continue
+                    fill.color = if (p.id in chosen) Ui.ACCENT else 0xD0E8E8EE.toInt(); c.drawRoundRect(box, 3 * d, 3 * d, fill)
+                    // Two pictures that cross.
+                    pen(1.2f, 0xFF202024.toInt()); c.drawLine(box.left + 3 * d, box.bottom - 3 * d, box.right - 3 * d, box.top + 3 * d, line); if (p.both) c.drawLine(box.left + 3 * d, box.top + 3 * d, box.right - 3 * d, box.bottom - 3 * d, line)
+                }
                 if (r.lane.locked) { fill.color = Color.argb(90, 58, 58, 66); c.drawRect(head, r.top, width.toFloat(), r.bottom - d, fill) }
             }
             for (r in rows) if (r.bottom >= ruler && r.top <= height) {
@@ -157,6 +168,16 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         }
         pen(2f, Ui.TEXT)
         c.drawLine(middle, 0f, middle, height.toFloat(), line)
+    }
+
+    /** Where a transition lies, by the piece that it belongs to. */
+    private class Pass(val id: String, val start: Boolean, val fromUs: Long, val toUs: Long, val both: Boolean)
+    private var passed: Pair<Timeline, Map<String, List<Pass>>>? = null
+    private fun passes(l: Lane): List<Pass> {
+        val all = passed?.takeIf { it.first === shown }?.second ?: shown.lanes.filter { x -> x.items.any { it.intro != null || it.outro != null } }.associate { x ->
+            x.id to hands.met(shown, x).flatMap { m -> listOfNotNull(m.intro?.let { Pass(m.s.id, true, it.fromUs, it.toUs, it.partner != null) }, m.outro?.takeIf { it.partner == null }?.let { Pass(m.s.id, false, it.fromUs, it.toUs, false) }) }
+        }.also { passed = shown to it }
+        return all[l.id] ?: emptyList()
     }
 
     private fun ruler(c: Canvas) {
@@ -267,6 +288,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
         }
         val r = rowAt(y)
         if (x < head) { r?.let { hands.lane(it.lane, x, y) }; return }
+        if (r != null && y > r.bottom - 22 * d) passes(r.lane).firstOrNull { x > minOf(x(it.fromUs), x((it.fromUs + it.toUs) / 2) - 9 * d) && x < maxOf(x(it.toUs), x((it.fromUs + it.toUs) / 2) + 9 * d) }?.let { hands.pass(it.id, it.start); return }
         val s = pieceAt(r, x)
         if (s == null && r != null && r.lane.items.any { it.startUs > t }) hands.gap(r.lane, t) else hands.choose(s?.id, false)
     }
@@ -274,6 +296,7 @@ class TimelineView(c: Context, private val slim: Boolean, private val thumb: (Se
     companion object {
         private val VIDEO = Color.parseColor("#34506B")
         private val MADE = Color.parseColor("#5A4A78")
+        private val TITLE = Color.parseColor("#6E4B52")
         private val SOUND = Color.parseColor("#2F5E4E")
         val MARKS = listOf("#5B8DEF", "#5FD07A", "#F2A33A", "#FF6B5E", "#B58CFF", "#FF8AC4").map(Color::parseColor)
         val MARK_NAMES = listOf("Blue", "Green", "Orange", "Red", "Purple", "Pink")

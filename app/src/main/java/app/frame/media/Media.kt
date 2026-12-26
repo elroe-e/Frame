@@ -42,14 +42,20 @@ class Playable(
     val soft: app.frame.color.YuvToCode? = null,
     /** See [app.frame.Segment.speed]. */
     val speed: app.frame.Speed? = null,
+    /** Times of the timeline when it does not cover what is below, because it is in a transition. */
+    val bare: List<Pair<Long, Long>> = emptyList(),
+    /** How long the file is. A transition can look beyond its ends, where the first and the last picture stand still. */
+    val fileUs: Long = Long.MAX_VALUE,
+    val ramps: List<app.frame.Ramp> = emptyList(),
 ) {
+    fun covers(us: Long) = covers && bare.none { us >= it.first && us < it.second }
     val endUs get() = startUs + outUs - inUs
     /** The time of the timeline at which a frame of the file comes on, when the piece runs forwards. */
     fun comes(fileUs: Long) = (speed?.clock(fileUs) ?: fileUs) - inUs + startUs
     val backwards get() = (speed?.back ?: 0) > 0
 
     /** The time to look for in the file: the frame less than half a frame away from it is the one that shows at [us] of the timeline. */
-    fun aim(us: Long) = aim(speed, startUs, inUs, outUs, fps, us)
+    fun aim(us: Long) = aim(speed, startUs, inUs, outUs, fps, us).coerceIn(0, maxOf(0, fileUs - (1_000_000 / fps).toLong()))
 
     companion object {
         /** How far the time of a frame may be off. */
@@ -67,6 +73,11 @@ class Playable(
 }
 
 private fun frames(us: Long) = Math.floorDiv(us * FfmpegAudio.RATE, 1_000_000L)
+
+/** How loud the cross-fades leave it at a sample. Two sounds that fade across each other stay about as loud together as each was. */
+private fun Playable.gain(i: Long): Float { var g = 1.0
+    for (r in ramps) { val t = ((i * 1e6 / FfmpegAudio.RATE - r.fromUs) / (r.toUs - r.fromUs)).coerceIn(0.0, 1.0); g *= Math.sin((if (r.up) t else 1 - t) * Math.PI / 2) }
+    return g.toFloat() }
 
 /** Reads one piece's sound block by block. */
 private class Voice(private val p: Playable, fromUs: Long, private val smoothIn: Boolean, private val smoothOut: Boolean) : java.io.Closeable {
@@ -90,6 +101,7 @@ private class Voice(private val p: Playable, fromUs: Long, private val smoothIn:
             var g = p.volume
             if (smoothIn) g *= minOf(1f, (i - first + 1f) / EDGE)
             if (smoothOut) g *= minOf(1f, (end - i).toFloat() / EDGE)
+            if (p.ramps.isNotEmpty()) g *= p.gain(i)
             val k = ((want - haveAt) * 4).toInt(); val o = ((i - pos) * 2).toInt()
             mix[o] += (have[k].toInt() and 255 or (have[k + 1].toInt() shl 8)) * g
             mix[o + 1] += (have[k + 2].toInt() and 255 or (have[k + 3].toInt() shl 8)) * g
@@ -101,7 +113,7 @@ private class Voice(private val p: Playable, fromUs: Long, private val smoothIn:
         if (over) return false
         try {
             if (a == null) {
-                a = p.sound!!.invoke().also { it.seek((p.inUs + p.soundShiftUs + maxOf(0, first - start) * 1_000_000 / FfmpegAudio.RATE)) }
+                a = p.sound!!.invoke().also { it.seek(maxOf(0, p.inUs + p.soundShiftUs + maxOf(0, first - start) * 1_000_000 / FfmpegAudio.RATE)) }
                 val (b, t) = a!!.next() ?: return false.also { over = true }
                 have = b; haveAt = frames(t)
             }
@@ -143,6 +155,7 @@ private class Tape(private val p: Playable, private val speed: app.frame.Speed) 
             var g = p.volume * gain
             if (fadeIn > 0) g *= minOf(1f, (i - first + 1f) / fadeIn)
             if (fadeOut > 0) g *= minOf(1f, (end - i).toFloat() / fadeOut)
+            if (p.ramps.isNotEmpty()) g *= p.gain(i)
             val o = ((i - pos) * 2).toInt()
             if (g > 0) for (side in 0..1) mix[o + side] += (if (step <= 1.01) between(x, side) else mean(minOf(x, y), step, side)) * g
             x = y

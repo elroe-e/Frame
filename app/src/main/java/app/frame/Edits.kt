@@ -22,7 +22,7 @@ private class Cutter(val t: Timeline) {
 
     fun split(s: Segment, us: Long): List<Segment> = if (us <= s.startUs || us >= s.endUs) listOf(s) else {
         val cut = s.inUs + us - s.startUs
-        listOf(s.copy(outUs = cut), s.copy(id = newId(), startUs = us, inUs = cut, link = s.link?.let { links.getOrPut(it, ::newId) }))
+        listOf(s.copy(outUs = cut, outro = null), s.copy(id = newId(), startUs = us, inUs = cut, intro = null, link = s.link?.let { links.getOrPut(it, ::newId) }))
     }
 
     /** Clears [a] until [b] on a lane. */
@@ -36,8 +36,11 @@ private fun Lane.shift(from: Long, by: Long) = copy(items = items.map { if (it.s
 
 private fun Timeline.free(l: Lane?) { if (l?.locked == true) throw Refused("Track ${nameOf(l)} is locked.") }
 
-/** V1, V2, A1 and so on. */
-fun Timeline.nameOf(l: Lane) = (if (l.kind == Kind.VIDEO) "V" else "A") + (lanes.filter { it.kind == l.kind }.indexOfFirst { it.id == l.id } + 1)
+/** Whether pieces of one track could lie on the other. */
+internal fun Lane.like(o: Lane) = kind == o.kind && (caps == null) == (o.caps == null)
+
+/** V1, V2, A1 and so on. Tracks of subtitles are S1, S2. */
+fun Timeline.nameOf(l: Lane) = (if (l.kind == Kind.VIDEO) "V" else "A").let { if (l.caps != null) "S" else it } + (lanes.filter { it.like(l) }.indexOfFirst { it.id == l.id } + 1)
 
 /** Pieces that belong together with the given ones. */
 fun Timeline.linked(ids: Set<String>): Set<String> {
@@ -59,7 +62,7 @@ private fun Timeline.source(m: Media, at: Long, v: Lane?, a: Lane?, name: String
     return buildMap { if (picture) put(v!!.id, s); if (sound) put(a!!.id, if (picture) s.copy(id = "$name.a") else s) }
 }
 
-private val Timeline.intoVideo get() = video.firstOrNull { it.target }
+private val Timeline.intoVideo get() = plain.firstOrNull { it.target }
 private val Timeline.intoAudio get() = audio.firstOrNull { it.target }
 /** The first picture decides the size and frame rate. Sound that is there already moves to the new frames. */
 private fun Timeline.sized(m: Media) = if (width == 0 && !m.soundOnly) shaped(m).let { at(it.rate).copy(width = it.width, height = it.height) } else this
@@ -86,7 +89,7 @@ fun Timeline.append(m: Media, name: String = newId()): Timeline = sized(m).run {
         return t.lanes { l -> if (l.id == own) l.copy(items = listOf(s)) else l }
     }
     // Clips from an import always find a lane, even if none is chosen for new clips.
-    val v = intoVideo ?: video.first(); val a = intoAudio ?: audio.firstOrNull()
+    val v = intoVideo ?: plain.first(); val a = intoAudio ?: audio.firstOrNull()
     val at = listOfNotNull(v.takeIf { !m.soundOnly }, a.takeIf { m.hasSound }).maxOfOrNull { it.items.lastOrNull()?.endUs ?: 0 } ?: 0
     val new = source(m, at, v.copy(locked = false), a?.copy(locked = false), name); val c = Cutter(this)
     lanes { l -> new[l.id]?.let { c.put(l, it) } ?: l }
@@ -122,7 +125,7 @@ fun Timeline.onTop(m: Media, at: Long): Timeline = sized(m).run {
     val s = source(m, at, Lane("?"), null).values.first()
     fun Lane.busy() = items.any { it.startUs < s.endUs && it.endUs > s.startUs }
     var t = this
-    val above = t.video.drop(t.video.indexOfLast { it.busy() } + 1).firstOrNull { !it.locked }?.id ?: newId().also { t = t.addLane(Kind.VIDEO, it) }
+    val above = t.plain.drop(t.plain.indexOfLast { it.busy() } + 1).firstOrNull { !it.locked }?.id ?: newId().also { t = t.addLane(Kind.VIDEO, it) }
     val beside = if (!m.hasSound) null else t.audio.firstOrNull { !it.busy() && !it.locked }?.id ?: newId().also { t = t.addLane(Kind.AUDIO, it) }
     val new = t.source(m, at, t.lanes.first { it.id == above }, t.lanes.firstOrNull { it.id == beside })
     val c = Cutter(t)
@@ -188,10 +191,10 @@ fun Timeline.move(ids: Set<String>, byUs: Long, up: Int = 0, held: Kind? = null)
     val kind = held?.takeIf { it in kinds } ?: if (Kind.VIDEO in kinds) Kind.VIDEO else Kind.AUDIO
     val step = if (kind == Kind.AUDIO) -up else up
     val places = HashMap<String, Int>()
-    for (l in lanes) { val i = lanes.filter { it.kind == l.kind }.indexOf(l); for (s in l.items) if (s.id in ids) places[s.id] = if (l.kind == kind) i + step else i }
+    for (l in lanes) { val i = lanes.filter { it.like(l) }.indexOf(l); for (s in l.items) if (s.id in ids) places[s.id] = if (l.kind == kind && l.caps == null) i + step else i }
     if (places.values.any { it < 0 }) return this
-    while (places.any { (id, i) -> i >= t.lanes.count { it.kind == laneOf(id)!!.kind } }) t = t.addLane(kind, newId())
-    val moving = lanes.flatMap { l -> l.items.filter { it.id in ids }.map { Triple(t.lanes.filter { x -> x.kind == l.kind }[places[it.id]!!], l, it) } }
+    while (places.any { (id, i) -> i >= t.lanes.count { it.like(laneOf(id)!!) } }) t = t.addLane(kind, newId())
+    val moving = lanes.flatMap { l -> l.items.filter { it.id in ids }.map { Triple(t.lanes.filter { x -> x.like(l) }[places[it.id]!!], l, it) } }
     moving.forEach { t.free(it.first) }
     val c = Cutter(t)
     t = t.lanes { l -> l.copy(items = l.items.filter { it.id !in ids }) }
@@ -204,7 +207,7 @@ fun Timeline.move(ids: Set<String>, byUs: Long, up: Int = 0, held: Kind? = null)
         var goal = to.id
         if (from.kind == kind) stays.lanes.first { it.id == goal }.under().mapNotNullTo(covered) { it.link }
         else if (t.lanes.first { it.id == goal }.under().any { it.link == null || it.link !in covered }) {
-            val same = t.lanes.filter { it.kind == from.kind }; val at = same.indexOfFirst { it.id == goal }
+            val same = t.lanes.filter { it.like(from) }; val at = same.indexOfFirst { it.id == goal }
             // A picture only goes up, where it still shows.
             val l = same.drop(at + 1) + if (from.kind == Kind.AUDIO) same.take(at) else emptyList()
             goal = l.firstOrNull { !it.locked && it.under().isEmpty() }?.id ?: newId().also { t = t.addLane(from.kind, it) }
@@ -365,25 +368,26 @@ fun Timeline.link(ids: Set<String>, on: Boolean): Timeline {
     return map { if (it.id in all) it.copy(link = l) else it }
 }
 
-/** A new video track goes on top, a new audio track to the bottom. */
+/** A new video track goes on top of the others, but under subtitles, and a new audio track to the bottom. */
 fun Timeline.addLane(k: Kind, id: String = newId()): Timeline {
-    val at = if (k == Kind.VIDEO) video.size else lanes.size
+    val at = if (k == Kind.VIDEO) lanes.indexOfLast { it.kind == k && it.caps == null } + 1 else lanes.size
     return copy(lanes = lanes.take(at) + Lane(id, k) + lanes.drop(at))
 }
 
 fun Timeline.removeLane(id: String): Timeline {
     val l = lanes.first { it.id == id }
     free(l)
-    if (lanes.count { it.kind == l.kind } == 1) throw Refused("A timeline keeps at least one ${if (l.kind == Kind.VIDEO) "video" else "audio"} track.")
+    if (l.caps == null && lanes.count { it.like(l) } == 1) throw Refused("A timeline keeps at least one ${if (l.kind == Kind.VIDEO) "video" else "audio"} track.")
     val left = lanes.filter { it.id != id }
     // Someone must take new clips.
-    val heir = if (l.target) left.first { it.kind == l.kind }.id else null
+    val heir = if (l.target) left.first { it.like(l) }.id else null
     return copy(lanes = left.map { if (it.id == heir) it.copy(target = true) else it })
 }
 
 /** Chooses the lane of its kind that takes new clips, or none when it was chosen already. */
 fun Timeline.aim(id: String): Timeline {
     val l = lanes.first { it.id == id }
+    if (l.caps != null) throw Refused("Clips cannot go on a track of subtitles.")
     return lanes { if (it.kind != l.kind) it else it.copy(target = it.id == id && !l.target) }
 }
 
@@ -413,7 +417,7 @@ fun Timeline.duplicate(ids: Set<String>): Timeline {
 
 /** What the topmost picture is from moment to moment: the piece with its start and end in view. */
 fun Timeline.tops(): List<Triple<Segment, Long, Long>> {
-    val v = video.filter { it.on }.map { l -> l.items.filter { it.on } }
+    val v = plain.filter { it.on }.map { l -> l.items.filter { it.on && !it.titled } }
     val out = ArrayList<Triple<Segment, Long, Long>>()
     val turns = v.flatMap { l -> l.flatMap { listOf(it.startUs, it.endUs) } }.distinct().sorted()
     val at = IntArray(v.size)
@@ -434,7 +438,7 @@ fun Timeline.tops(): List<Triple<Segment, Long, Long>> {
  */
 fun Timeline.loose(ids: Set<String>, times: Int, length: (Segment) -> Long, fps: Double): Timeline {
     val room = rate.snap(Made.LENGTH * 2)
-    val alone = copy(markers = emptyList(), lanes = lanes.map { l -> l.copy(locked = false, on = l.on || l.kind == Kind.VIDEO, items = l.items.filter { it.id in ids }.map { it.copy(startUs = it.startUs + room, on = true) }) })
+    val alone = copy(markers = emptyList(), lanes = lanes.map { l -> l.copy(locked = false, on = l.on || l.kind == Kind.VIDEO, items = l.items.filter { it.id in ids }.map { it.copy(startUs = it.startUs + room, on = true, intro = null, outro = null) }) })
     val all = alone.trim(ids, true, -room, false, length).trim(ids, false, room, false, length)
     val run = if (times == 1) all else all.retime(ids, false) { s -> Speed(kotlin.math.abs(times).toFloat()).let { if (times < 0) it.turned(length(s), fps) else it } }
     val from = run.items.minOfOrNull { it.startUs } ?: 0

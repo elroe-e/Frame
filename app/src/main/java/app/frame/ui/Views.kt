@@ -401,7 +401,7 @@ fun timecode(us: Long, fps: Double): String {
 /** Holds the picture. Two fingers zoom and move it, one finger moves it while it is enlarged, and a double tap zooms in or out. */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class Viewer(
-    c: Context, private val onTap: () -> Unit, private val onDoubleTap: (Float, Float) -> Unit,
+    c: Context, private val onTap: (Float, Float) -> Unit, private val onDoubleTap: (Float, Float) -> Unit,
     /** Factor, the point it is around, and the movement in pixels. */
     private val onZoom: (Float, Float, Float, Float, Float) -> Unit,
 ) : FrameLayout(c) {
@@ -416,7 +416,7 @@ class Viewer(
     }).apply { isQuickScaleEnabled = false }
     private val touch = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap(); return true }
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap(e.x, e.y); return true }
         override fun onDoubleTap(e: MotionEvent): Boolean { onDoubleTap(e.x, e.y); return true }
         override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
             if (onPlace == null && b.pointerCount == 1 && !pinch.isInProgress) onZoom(1f, b.x, b.y, -dx, -dy)

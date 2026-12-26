@@ -46,7 +46,7 @@ class Turned(private val src: FfmpegSource, private val s: Segment, private val 
 
     private fun ahead(t: Long): Planes? {
         // Hidden for a while: jump instead of decoding everything in between.
-        if (at == Long.MIN_VALUE || t - at > 2_000_000) { src.seek(maxOf(0, t - frame / 2 + slack)); put(src.next() ?: lost()); next = src.next() }
+        if (at == Long.MIN_VALUE || t - at > 2_000_000) { src.seek((t - frame / 2 + slack).coerceIn(0, maxOf(0, src.info.durationUs - 2 * frame))); put(src.next() ?: lost()); next = src.next() }
         at = t
         while (true) { val f = next?.takeIf { it.timeUs <= t + slack } ?: break; put(f); next = src.next() }
         return next

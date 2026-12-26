@@ -26,8 +26,8 @@ data class Pose(val values: Map<Prop, Float> = emptyMap(), val keys: Map<Prop, A
     /** Puts every key at another time. */
     fun timed(f: (Long) -> Long): Pose = if (keys.isEmpty()) this else copy(keys = keys.mapValues { (_, a) -> Anim(a.keys.map { it.copy(us = f(it.us)) }.distinctBy { it.us }.sortedBy { it.us }) })
 
-    fun toJson(): JSONObject = JSONObject().put("flipX", flipX).put("flipY", flipY).put("values", JSONObject().also { o -> values.forEach { (p, v) -> o.put(p.name, v.toDouble()) } })
-        .put("keys", JSONObject().also { o -> keys.forEach { (p, a) -> o.put(p.name, a.toJson()) } })
+    fun toJson(): JSONObject = JSONObject().put("flipX", flipX).put("flipY", flipY).put("values", JSONObject().also { o -> for (p in Prop.entries) values[p]?.let { o.put(p.name, it.toDouble()) } })
+        .put("keys", JSONObject().also { o -> for (p in Prop.entries) keys[p]?.let { o.put(p.name, it.toJson()) } })
 
     companion object {
         /** How near a key counts as at the playhead. Rounding to frames moves pieces by a microsecond now and then. */

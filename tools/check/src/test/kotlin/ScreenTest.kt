@@ -168,6 +168,38 @@ class ScreenTest {
         }
     }
 
+    /** Titles, subtitles and transitions, by their buttons. */
+    @Test @Config(qualifiers = "w384dp-h832dp-port-560dpi") fun titlesAndTransitions() {
+        Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
+            val a = c.get(); val p = Project.get(a); thumbs(p); seed(p); idle(); find(a, "Edit page").performClick(); idle()
+            fun pick(ids: Set<String>) { MainActivity::class.java.getDeclaredField("chosen").apply { isAccessible = true }.set(a, ids); MainActivity::class.java.declaredMethods.first { it.name.startsWith("show") && it.parameterCount == 0 && it.name.removePrefix("show").let { n -> n.isEmpty() || n.startsWith("$") } }.apply { isAccessible = true }.invoke(a); idle() }
+            fun top() = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+            fun ok() { top().getButton(-1).performClick(); idle() }
+            fun dialog(n: String) = top().window!!.decorView.let { w -> Bitmap.createBitmap(w.width, w.height, Bitmap.Config.ARGB_8888).let { b -> w.draw(Canvas(b)); File("/tmp/shots/$n.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } }
+            fun inside(n: String) = all(top().window!!.decorView).first { it.contentDescription == n }
+            fun row() = p.document.timeline.video.flatMap { it.items }.filter { it.title != null }
+            // A title from a template, with other words, letters of another color and a place that a finger chose.
+            val start = p.document; press(a, "+ Title"); idle(); dialog("title-templates"); inside("Template Title and line").performClick(); idle(); val s = row().single(); assertEquals(5_000_000L, s.lengthUs)
+            val field = inside("The words") as android.widget.EditText; assertEquals("Title", field.text.toString()); assertTrue("its spelling is checked", field.isSuggestionsEnabled); field.setText("Addis at night"); field.setSelection(0, 5); inside("Italic").performClick(); idle(); dialog("title-words"); ok()
+            fun words(i: Int = 0) = row().single().title!!.texts[i]
+            assertEquals("Addis at night", words().words); assertEquals(listOf(true), words().spans.map { it.italic }); assertEquals(5, words().spans[0].to); shot(a, "title-panel")
+            press(a, "Heavy"); idle(); assertEquals(900, words().style.weight); press(a, "Blend into another"); idle(); assertNotNull(words().style.second); press(a, "Each line"); idle(); assertEquals(app.frame.Backing.LINES, words().style.backing); press(a, "Typewriter"); idle(); assertEquals(app.frame.Act.TYPE, row().single().title!!.come!!.act)
+            val v = all(a.window.decorView).filterIsInstance<Viewer>().single(); val y = words().y; drag(v, v.width / 2f, v.height / 2f, v.width / 2f, v.height / 2f + 60); idle(); assertTrue(words().y > y); find(a, "Undo").performClick(); idle(); assertEquals("a drag is one step", y, words().y)
+            press(a, "A line below it"); idle(); press(a, "Delete this text"); idle(); assertEquals(1, row().single().title!!.texts.size); shot(a, "title-panel2")
+            press(a, "Keep as my template…"); idle(); ok(); assertEquals("Addis at night", p.titles.single().first); p.flush(); assertTrue("Addis" in File(Project::class.java.getDeclaredField("dir").apply { isAccessible = true }.get(p) as File, "titles.json").readText()); p.dropTitle("Addis at night")
+            // Cancel leaves everything as it was.
+            find(a, "Edit the words").performClick(); idle(); (inside("The words") as android.widget.EditText).setText("No"); idle(); val was = p.document; top().getButton(-2).performClick(); idle(); assertEquals(was, p.document)
+            // Subtitles by hand, whose looks belong to the track.
+            pick(emptySet()); press(a, "+ Subtitle"); idle(); (inside("The words") as android.widget.EditText).setText("Hello <i>there</i>"); ok(); val caps = p.document.timeline.video.last(); assertNotNull(caps.caps); assertEquals("Hello <i>there</i>", caps.items.single().title!!.texts[0].words)
+            press(a, "Bold"); idle(); assertEquals(700, p.document.timeline.video.last().caps!!.style.weight); assertFalse(has(a, "Speed")); assertFalse(has(a, "How it comes")); shot(a, "title-subtitle")
+            press(a, "Subtitle files…"); idle(); dialog("title-files"); top().dismiss()
+            // A transition at the cut between the clips, from the button, then its settings.
+            p.change { start }; idle(); pick(emptySet()); val (one, two) = p.segments; press(a, "+ Transition"); idle(); assertEquals(app.frame.Way.DISSOLVE, p.segments[1].intro!!.way); assertNotNull("the sound goes along", p.document.timeline.audio.flatMap { it.items }.first { it.startUs == two.startUs }.intro); shot(a, "pass-dissolve")
+            press(a, "Wipe"); idle(); press(a, "↓"); idle(); assertEquals(90f, p.segments[1].intro!!.angle); press(a, "At the end"); idle(); press(a, "Through a color"); idle(); assertEquals(app.frame.Way.DIP, p.segments[1].outro!!.way); shot(a, "pass-end")
+            press(a, "None"); idle(); assertNull(p.segments[1].outro); pick(p.document.timeline.linked(setOf(one.id))); press(a, "At the end"); idle(); assertTrue(has(a, "one after")); press(a, "None"); idle(); assertNull(p.segments[1].intro)
+        }
+    }
+
     @Test fun portrait() {
         Robolectric.buildActivity(MainActivity::class.java).setup().visible().use { c ->
             val a = c.get(); shot(a, "empty")

@@ -27,6 +27,8 @@ import app.frame.made
 import app.frame.retime
 import app.frame.set
 import app.frame.unkeyed
+import app.frame.titled
+import app.frame.adjusts
 import app.frame.value
 import kotlin.math.abs
 import kotlin.math.log2
@@ -34,9 +36,10 @@ import kotlin.math.pow
 
 /** The settings of the chosen piece under the tracks: the clip itself, where its picture goes, and its speed. */
 class ClipPanel(private val a: MainActivity, /** What was there before: volume, opacity, blending. */ private val clip: View) {
-    enum class Part(val label: String) { CLIP("Clip"), MOTION("Motion"), SPEED("Speed") }
+    enum class Part(val label: String) { CLIP("Clip"), TEXT("Text"), MOTION("Motion"), SPEED("Speed"), PASS("Transitions") }
     var part = Part.CLIP
-        private set
+    val text = TextPanel(a)
+    val passes = PassPanel(a)
     /** The property whose curve is open. */
     private var open: Prop? = null
 
@@ -45,8 +48,8 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
     private val picture: Segment? get() = a.pictures().singleOrNull()
     private val at: Long get() { val s = piece ?: return 0; return a.line.rate.floor(a.posUs.coerceIn(s.startUs, maxOf(s.startUs, s.endUs - 1))) }
 
-    private val tabs = Part.entries.map { p -> a.button(p.label) { part = p; a.show() }.apply { textSize = 13f; minimumHeight = 0; setPadding(0, 0, 0, 0) } }
-    private val head = LinearLayout(a).apply { setPadding(a.dp(8), a.dp(4), a.dp(8), a.dp(2)); tabs.forEach { addView(it, LinearLayout.LayoutParams(0, a.dp(34), 1f).apply { setMargins(a.dp(3), 0, a.dp(3), 0) }) } }
+    private val tabs = Part.entries.map { p -> a.button(p.label) { part = p; a.show() }.apply { textSize = 13f; maxLines = 1; minimumHeight = 0; setPadding(0, 0, 0, 0) } }
+    private val head = LinearLayout(a).apply { setPadding(a.dp(8), a.dp(4), a.dp(8), a.dp(2)); tabs.forEach { addView(it, LinearLayout.LayoutParams(0, a.dp(34), if (it.text.length > 8) 1.5f else 1f).apply { setMargins(a.dp(3), 0, a.dp(3), 0) }) } }
 
     // ---- Motion ----
 
@@ -135,7 +138,9 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
         if (done) from = null
     }
     /** Whether fingers on the picture move it. */
-    val placing get() = part == Part.MOTION && picture != null
+    val placing get() = part == Part.MOTION && picture != null || writing
+    /** Whether they move the text of a title. */
+    val writing get() = part == Part.TEXT && picture?.titled == true
 
     // ---- Speed ----
 
@@ -190,7 +195,7 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
 
     /** How high the whole page is. */
     var room = 0
-    private val pages = listOf(clip, motion, speed)
+    private val pages = listOf(clip, text.page, motion, speed, passes.page)
     private val holder = object : ScrollView(a) {
         /** Leaves room for the tracks. */
         override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(((room * (if (part == Part.CLIP) .5f else .56f)).toInt() - (if (curveBox.visibility == View.VISIBLE) curveBox.measuredHeight else 0)).coerceAtLeast(a.dp(110)), View.MeasureSpec.AT_MOST))
@@ -208,12 +213,20 @@ class ClipPanel(private val a: MainActivity, /** What was there before: volume, 
         val s = piece
         if (part == Part.MOTION && picture == null || s == null) part = Part.CLIP
         if (part == Part.SPEED && s?.made == true) part = Part.CLIP
+        // A title is there for its text, and that is what is wanted first.
+        if (s?.id != last) { if (picture?.titled == true && part == Part.CLIP) part = Part.TEXT; last = s?.id }
+        if (part == Part.TEXT && picture?.titled != true) part = Part.CLIP
+        val line = picture?.let { a.line.laneOf(it.id) }?.caps != null
+        if (line && part != Part.TEXT) part = Part.TEXT
         root.shown(!a.jogging && (a.pictures().isNotEmpty() || a.sounds().isNotEmpty()))
-        head.shown(s != null); tabs[1].shown(picture != null); tabs[2].shown(s?.made == false)
+        head.shown(s != null); tabs[0].shown(!line); tabs[1].shown(picture?.titled == true); tabs[2].shown(picture != null && !line); tabs[3].shown(s?.made == false); tabs[4].shown(s?.adjusts == false && !line)
         tabs.forEachIndexed { i, t -> a.mark(t, i == part.ordinal) }
         pages.forEachIndexed { i, v -> v.shown(i == part.ordinal) }
+        if (part == Part.TEXT) text.fill()
+        if (part == Part.PASS) passes.fill()
         moved()
     }
+    private var last: String? = null
 
     /** The playhead moved, or the piece changed. */
     fun moved() {

@@ -118,6 +118,68 @@ void main() {
 }
 """
 
+    /** Takes out of the colors that they were multiplied with how much is there. */
+    const val BARE = """#version 300 es
+precision highp float;
+uniform highp sampler2D uTex;
+out vec4 o;
+void main() { vec4 c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); o = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a); }
+"""
+
+    /** Gives one picture's place to another, see [app.frame.Way]. Both come with how much of each place they cover. */
+    const val PASS = """#version 300 es
+precision highp float;
+uniform highp sampler2D uFrom, uTo;
+uniform int uWay;
+uniform float uPart, uAspect, uSoft;
+uniform vec2 uGo, uSize; // where it moves to, and the size in pixels
+uniform vec3 uColor;
+uniform bool uLone; // only one of the two is there
+out vec4 o;
+vec4 full(vec4 c) { return vec4(c.rgb * c.a, c.a); }
+vec4 inside(highp sampler2D t, vec2 p) { vec2 e = min(p, 1.0 - p) * uSize + 0.5; return full(texture(t, clamp(p, 0.0, 1.0))) * clamp(min(e.x, e.y), 0.0, 1.0); }
+vec3 light(vec3 c) { return c * c * (0.6 + 0.4 * c); }
+vec3 back(vec3 l) { // undoes that, close enough within three steps
+    vec3 c = sqrt(l);
+    for (int i = 0; i < 4; i++) c -= (c * c * (0.6 + 0.4 * c) - l) / max(c * (1.2 + 1.2 * c), 1e-4);
+    return max(c, 0.0);
+}
+// A soft look through the smaller copies of the picture, several places together so that no blocks show.
+vec4 soft(highp sampler2D t, vec2 p, float r) {
+    if (r < 0.0005) return full(texture(t, p));
+    float lod = max(0.0, log2(r * uSize.y * 0.45));
+    vec4 s = vec4(0.0); float n = 0.0;
+    for (int i = 0; i < 24; i++) { float a = float(i) * 2.39996; float d = sqrt((float(i) + 0.5) / 24.0); float w = exp(-2.0 * d * d);
+        s += full(textureLod(t, clamp(p + vec2(cos(a) / uAspect, sin(a)) * d * r, 0.0, 1.0), lod)) * w; n += w; }
+    return s / n;
+}
+vec4 rush(highp sampler2D t, vec2 p, float zoom, float smear) {
+    vec4 s = vec4(0.0);
+    for (int i = 0; i < 12; i++) { float z = zoom * (1.0 + smear * (float(i) / 11.0 - 0.5)); s += full(texture(t, clamp((p - 0.5) / z + 0.5, 0.0, 1.0))); }
+    return s / 12.0;
+}
+void main() {
+    vec2 p = gl_FragCoord.xy / uSize; float t = uPart; vec4 c;
+    if (uWay == 1) { vec4 a = texture(uFrom, p); vec4 b = texture(uTo, p); float wa = a.a * (1.0 - t); float wb = b.a * t; float n = wa + wb;
+        c = vec4(n > 0.0 ? back((light(max(a.rgb, 0.0)) * wa + light(max(b.rgb, 0.0)) * wb) / n) * n : vec3(0.0), n); }
+    else if (uWay == 2) { vec4 q = vec4(uColor, 1.0);
+        c = t < 0.5 ? mix(full(texture(uFrom, p)), q, t * 2.0) : mix(q, full(texture(uTo, p)), t * 2.0 - 1.0); }
+    else if (uWay == 3 || uWay == 4) {
+        float at; float s = max(uSoft, 1.5 / uSize.y);
+        if (uWay == 3) { vec2 g = uGo / vec2(uAspect, 1.0); at = dot((p - 0.5) * vec2(uAspect, 1.0), uGo) / (abs(uGo.x) * uAspect + abs(uGo.y)) + 0.5; }
+        else at = length((p - 0.5) * vec2(uAspect, 1.0)) / length(vec2(uAspect, 1.0)) * 2.0;
+        c = mix(full(texture(uFrom, p)), full(texture(uTo, p)), 1.0 - smoothstep(0.0, 1.0, (at - (t * (1.0 + s) - s)) / s)); }
+    else if (uWay == 5) { vec4 a = inside(uFrom, p - uGo * t); vec4 b = inside(uTo, p + uGo * (1.0 - t)); c = a + b * (1.0 - a.a); }
+    else if (uWay == 6) { vec4 b = inside(uTo, p + uGo * (1.0 - t)); vec4 a = full(texture(uFrom, p)); c = b + a * (1.0 - b.a); }
+    else if (uWay == 7) { float k = smoothstep(0.35, 0.65, t); float fast = 1.0 - abs(2.0 * t - 1.0);
+        c = mix(rush(uFrom, p, 1.0 + 1.6 * t * t, fast * 0.22), rush(uTo, p, 1.0 + 1.6 * (1.0 - t) * (1.0 - t), fast * 0.22), uLone ? t : k); }
+    else if (uWay == 8) { float r = 0.09 * (1.0 - abs(2.0 * t - 1.0)); if (uLone) r = 0.09; float ra = uLone ? 0.09 * t : r; float rb = uLone ? 0.09 * (1.0 - t) : r;
+        c = mix(soft(uFrom, p, ra), soft(uTo, p, rb), smoothstep(uLone ? 0.0 : 0.3, uLone ? 1.0 : 0.7, t)); }
+    else c = full(texture(uFrom, p)) * (1.0 - t) + full(texture(uTo, p)) * t;
+    o = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a);
+}
+"""
+
     /** Only how much of each place is there, for multiplying another picture with. */
     const val VEIL = """#version 300 es
 precision highp float;
